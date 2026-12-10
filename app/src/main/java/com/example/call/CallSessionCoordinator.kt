@@ -560,25 +560,11 @@ class CallSessionCoordinator(
     fun startDirectFriendCall(friend: FriendEntity, callType: CallType) {
         scope.launch {
             val discovered = localSignaling.discoveredPeers.value[friend.friendDeviceId]
-            val targetHost = discovered?.hostAddress ?: friend.lastHostAddress ?: com.example.p2p.LocalNetworkSignaling.RELAY_HOST
-            val targetPort = discovered?.port ?: friend.lastPort
-            val isRelayRoute = targetHost == com.example.p2p.LocalNetworkSignaling.RELAY_HOST
-            if (!isRelayRoute && (targetHost.isBlank() || targetPort <= 0)) {
-                val offlineCallId = UUID.randomUUID().toString()
-                repository.recordCall(
-                    callId = offlineCallId,
-                    friendDeviceId = friend.friendDeviceId,
-                    friendUsername = friend.username,
-                    callType = callType,
-                    direction = CallDirection.OUTGOING,
-                    status = CallStatus.MISSED,
-                    startedAt = System.currentTimeMillis(),
-                    durationSeconds = 0L,
-                    pendingPeerSync = true
-                )
-                _events.tryEmit("${friend.username} is offline — missed call queued to sync when online")
-                return@launch
-            }
+            val rawHost = discovered?.hostAddress ?: friend.lastHostAddress.orEmpty()
+            val rawPort = discovered?.port ?: friend.lastPort
+            val hasValidLan = rawHost.isNotBlank() && rawHost != com.example.p2p.LocalNetworkSignaling.RELAY_HOST && rawPort > 0
+            val targetHost = if (hasValidLan) rawHost else com.example.p2p.LocalNetworkSignaling.RELAY_HOST
+            val targetPort = if (hasValidLan) rawPort else 0
 
             sessionGeneration.incrementAndGet()
             val myProfile = repository.getProfileOnce() ?: return@launch
@@ -623,7 +609,7 @@ class CallSessionCoordinator(
             )
 
             val offerSdp = webRtcEngine.createOffer(
-                waitForFullIce = isRelayRoute || targetPort <= 0,
+                waitForFullIce = true,
                 isVideoCall = callType == CallType.VIDEO
             )
             if (offerSdp == null) {
@@ -704,8 +690,7 @@ class CallSessionCoordinator(
                 noiseSuppression = settings.noiseSuppressionEnabled,
                 isInitiator = true
             )
-            val isRelay = targetHost == LocalNetworkSignaling.RELAY_HOST || targetPort <= 0
-            val offerSdp = webRtcEngine.createOffer(waitForFullIce = isRelay, isVideoCall = snapshot.callType == CallType.VIDEO)
+            val offerSdp = webRtcEngine.createOffer(waitForFullIce = true, isVideoCall = snapshot.callType == CallType.VIDEO)
             if (offerSdp == null) {
                 AppDiagnosticsLogger.logError("Call", "Failed to create rejoin WebRTC offer")
                 finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
@@ -773,10 +758,9 @@ class CallSessionCoordinator(
                 isInitiator = false,
                 pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
             )
-            val isRelayRoute = offer.callerHost == LocalNetworkSignaling.RELAY_HOST || offer.callerPort <= 0
             val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
                 remoteOfferSdp = offer.offerSdp,
-                waitForFullIce = isRelayRoute,
+                waitForFullIce = true,
                 isVideoCall = offer.callType == CallType.VIDEO
             )
             if (answerSdp == null) {

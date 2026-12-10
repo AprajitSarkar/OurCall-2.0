@@ -95,6 +95,8 @@ class InternetSignalingRelay(
         private const val CLAIM_TIMEOUT_MS = 10_000L
         private const val LOOKUP_TIMEOUT_MS = 8_000L
         private const val ROOM_SIGNAL_TTL_MS = 12_000L
+        private const val HANDSHAKE_SIGNAL_TTL_MS = 12_000L
+        private const val INBOX_STALE_DROP_MS = 45_000L
         private const val FALLBACK_RTDB_URL =
             "https://ourcall20-default-rtdb.asia-southeast1.firebasedatabase.app"
         private val USERNAME_KEY_REGEX = Regex("^[a-z0-9_]{3,24}$")
@@ -444,11 +446,14 @@ class InternetSignalingRelay(
                             return
                         }
                         val rawPayload = snapshot.child("payload").getValue(String::class.java).orEmpty()
+                        val ts = snapshot.child("ts").getValue(Long::class.java) ?: 0L
                         // INSTANT AUTO-DELETE: remove the handshake envelope immediately upon delivery
                         snapshot.ref.removeValue().addOnFailureListener { err ->
                             Log.w(TAG, "Failed to auto-delete inbox envelope $key: ${err.message}")
                         }
-                        if (rawPayload.isNotBlank()) {
+                        val now = System.currentTimeMillis()
+                        val isTooOld = ts > 0L && (now - ts) > INBOX_STALE_DROP_MS
+                        if (rawPayload.isNotBlank() && !isTooOld) {
                             val decoded = decodeWirePayload(rawPayload)
                             scope.launch(Dispatchers.IO) {
                                 runCatching { onEnvelopeReceived(decoded) }
@@ -1211,7 +1216,13 @@ class InternetSignalingRelay(
                 )
                 try {
                     val envRef = db.reference.child(NODE_INBOX).child(topic).child(envId)
+                    envRef.onDisconnect().removeValue()
                     Tasks.await(envRef.setValue(payload), OP_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    // Auto-delete ephemeral handshake after short TTL if recipient was offline
+                    scope.launch(Dispatchers.IO) {
+                        delay(HANDSHAKE_SIGNAL_TTL_MS)
+                        runCatching { envRef.removeValue() }
+                    }
                     return true
                 } catch (t: Throwable) {
                     Log.w(TAG, "RTDB publish attempt ${attempt + 1} to $topic failed: ${t.message}")
@@ -1243,6 +1254,10 @@ class InternetSignalingRelay(
             val sigRef = db.reference.child(NODE_ROOMS).child(roomTopic).child(sigId)
             sigRef.onDisconnect().removeValue()
             Tasks.await(sigRef.setValue(payload), OP_TIMEOUT_SEC, TimeUnit.SECONDS)
+            scope.launch(Dispatchers.IO) {
+                delay(ROOM_SIGNAL_TTL_MS)
+                runCatching { sigRef.removeValue() }
+            }
             true
         } catch (t: Throwable) {
             Log.d(TAG, "RTDB publish to room $roomTopic failed: ${t.message}")

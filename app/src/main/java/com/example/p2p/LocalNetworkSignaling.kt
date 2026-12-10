@@ -75,12 +75,15 @@ class LocalNetworkSignaling(
         private const val SERVICE_TYPE = "_pulsecall._tcp."
         private const val UDP_DISCOVERY_PORT = 45991
         private const val SOCKET_TIMEOUT_MS = 6000
-        private const val LAN_CONNECT_TIMEOUT_MS = 1800
+        private const val LAN_CONNECT_TIMEOUT_MS = 900
         private const val MEDIA_CHUNK_BYTES = 48 * 1024
-        private const val RELAY_MEDIA_CHUNK_BYTES = 1600
+        private const val RELAY_MEDIA_CHUNK_BYTES = 16 * 1024
         private const val PEER_STALE_TIMEOUT_MS = 32_000L
 
         private val PRIVATE_ENCRYPTED_TYPES = setOf(
+            SignalType.P2P_OFFER,
+            SignalType.P2P_ANSWER,
+            SignalType.P2P_ICE,
             SignalType.CALL_OFFER,
             SignalType.CALL_ANSWER,
             SignalType.CALL_ICE,
@@ -98,6 +101,24 @@ class LocalNetworkSignaling(
             SignalType.AVATAR_SYNC_START,
             SignalType.AVATAR_SYNC_CHUNK,
             SignalType.AVATAR_SYNC_END
+        )
+
+        /**
+         * Strict allowlist: ONLY ephemeral pairing & WebRTC setup handshakes may ever
+         * use Firebase Realtime Database `/inbox` (and are deleted immediately upon arrival).
+         * Chat texts, media, typing, receipts, and heartbeats NEVER touch Firebase.
+         */
+        private val HANDSHAKE_RELAY_TYPES = setOf(
+            SignalType.PAIR_HANDSHAKE,
+            SignalType.PAIR_HANDSHAKE_ACK,
+            SignalType.P2P_OFFER,
+            SignalType.P2P_ANSWER,
+            SignalType.P2P_ICE,
+            SignalType.CALL_OFFER,
+            SignalType.CALL_ANSWER,
+            SignalType.CALL_ICE,
+            SignalType.CALL_REJECT,
+            SignalType.CALL_END
         )
     }
 
@@ -174,6 +195,35 @@ class LocalNetworkSignaling(
         InternetSignalingRelay(context.applicationContext, scope) { rawLine ->
             processRawEnvelopeLine(rawLine, RELAY_HOST)
         }
+    }
+
+    private val p2pDataTransport: PeerP2pDataTransport by lazy {
+        PeerP2pDataTransport(
+            context = context.applicationContext,
+            scope = scope,
+            myDeviceIdProvider = { repository.getProfileOnce()?.deviceId.orEmpty() },
+            sendHandshakeSignal = { peerDeviceId, signalType, extra ->
+                val profile = repository.getProfileOnce() ?: return@PeerP2pDataTransport false
+                val peerPub = repository.getFriendByDeviceId(peerDeviceId)?.publicKeyBase64
+                    ?: _discoveredPeers.value[peerDeviceId]?.publicKeyBase64.orEmpty()
+                sendPrivateOrSigned(
+                    host = RELAY_HOST,
+                    port = 0,
+                    targetDeviceId = peerDeviceId,
+                    targetPublicKey = peerPub,
+                    type = signalType,
+                    profile = profile,
+                    extra = extra
+                )
+            },
+            onChannelMessageReceived = { _, rawEnvelope ->
+                processRawEnvelopeLine(rawEnvelope, RELAY_HOST)
+            },
+            onChannelOpened = { peerDeviceId ->
+                flushPendingForPeer(peerDeviceId)
+                syncMyAvatarToPeer(peerDeviceId)
+            }
+        )
     }
 
     private val rtdbOnlinePeers = ConcurrentHashMap<String, Boolean>()
@@ -298,6 +348,7 @@ class LocalNetworkSignaling(
         friendsPresenceJob?.cancel()
         friendsPresenceJob = null
         rtdbOnlinePeers.clear()
+        p2pDataTransport.stopAll()
         internetRelay.stopAll()
         unregisterNsd()
         stopNsdDiscovery()
@@ -405,8 +456,12 @@ class LocalNetworkSignaling(
                     pairCode = record.pairCode
                 )
             }
+            if (activeOpenChatPeerId == record.deviceId && (current == null || current.hostAddress == RELAY_HOST)) {
+                p2pDataTransport.ensureConnectedAsync(record.deviceId)
+            }
         } else {
             rtdbOnlinePeers.remove(record.deviceId)
+            p2pDataTransport.closePeer(record.deviceId)
             _discoveredPeers.update { current ->
                 val existing = current[record.deviceId]
                 if (existing != null && existing.hostAddress == RELAY_HOST) {
@@ -458,37 +513,6 @@ class LocalNetworkSignaling(
                     val latestProfile = repository.getProfileOnce() ?: myProfile
                     val settings = repository.settingsFlow.first()
                     sendSingleUdpBeacon(latestProfile, settings.publicDiscoverable)
-
-                    // Every 5th tick (~12.5s), send lightweight HELLO heartbeat over Internet Relay
-                    // to saved friends not currently seen on LAN so cross-network peers stay Online
-                    if (tick % 5 == 0) {
-                        val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
-                        val savedFriends = repository.getFriendsOnce()
-                        val livePeers = _discoveredPeers.value
-                        savedFriends.forEach { friend ->
-                            val live = livePeers[friend.friendDeviceId]
-                            val onLan = live != null && live.hostAddress != RELAY_HOST
-                            if (!onLan) {
-                                scope.launch {
-                                    sendSignedEnvelope(
-                                        host = RELAY_HOST,
-                                        port = 0,
-                                        type = SignalType.HELLO,
-                                        profile = latestProfile,
-                                        extra = JSONObject().apply {
-                                            put("listenPort", localPort)
-                                            put("publicDiscoverable", settings.publicDiscoverable)
-                                            put("pairCode", _myPairCode.value)
-                                            put("appVersion", BuildConfig.VERSION_NAME)
-                                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
-                                            put("githubRepo", repoSlug)
-                                        },
-                                        targetDeviceId = friend.friendDeviceId
-                                    )
-                                }
-                            }
-                        }
-                    }
                     tick++
 
                     // Prune stale LAN peers that haven't been heard from in 32s (keep friends confirmed online via RTDB)
@@ -756,23 +780,26 @@ class LocalNetworkSignaling(
             friends.forEach { friend ->
                 val host = friend.lastHostAddress.orEmpty()
                 val port = friend.lastPort
-                sendSignedEnvelope(
-                    host = if (host.isNotBlank() && port > 0) host else RELAY_HOST,
-                    port = if (host.isNotBlank() && port > 0) port else 0,
-                    type = SignalType.HELLO,
-                    profile = profile,
-                    extra = JSONObject().apply {
-                        put("listenPort", localPort)
-                        put("publicDiscoverable", settings.publicDiscoverable)
-                        put("pairCode", _myPairCode.value)
-                        put("appVersion", BuildConfig.VERSION_NAME)
-                        put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
-                        put("githubRepo", repoSlug)
-                        put("avatarHash", AvatarStore.getMyAvatarHash(context))
-                    },
-                    targetDeviceId = friend.friendDeviceId,
-                    preferRelayAlso = true
-                )
+                // Send HELLO only over direct LAN — cross-network online status comes from /usernames presence
+                if (host.isNotBlank() && host != RELAY_HOST && port > 0) {
+                    sendSignedEnvelope(
+                        host = host,
+                        port = port,
+                        type = SignalType.HELLO,
+                        profile = profile,
+                        extra = JSONObject().apply {
+                            put("listenPort", localPort)
+                            put("publicDiscoverable", settings.publicDiscoverable)
+                            put("pairCode", _myPairCode.value)
+                            put("appVersion", BuildConfig.VERSION_NAME)
+                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                            put("githubRepo", repoSlug)
+                            put("avatarHash", AvatarStore.getMyAvatarHash(context))
+                        },
+                        targetDeviceId = friend.friendDeviceId,
+                        preferRelayAlso = false
+                    )
+                }
             }
         }
     }
@@ -1437,7 +1464,7 @@ class LocalNetworkSignaling(
                 val progress = (chunkIndex.toFloat() / totalChunks.toFloat()).coerceIn(0.05f, 0.98f)
                 _transferProgress.update { it + (msgId to progress) }
                 if (isRelayRoute) {
-                    delay(85L)
+                    delay(15L)
                 }
             }
         }
@@ -1566,23 +1593,32 @@ class LocalNetworkSignaling(
             val target = resolvePeerTarget(peerDeviceId) ?: return@launch
             val myRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
             val myAvatarHash = AvatarStore.getMyAvatarHash(context)
-            sendSignedEnvelope(
-                host = target.first,
-                port = target.second,
-                type = SignalType.HELLO,
-                profile = profile,
-                extra = JSONObject().apply {
-                    put("listenPort", localPort)
-                    put("publicDiscoverable", settings.publicDiscoverable)
-                    put("pairCode", _myPairCode.value)
-                    put("appVersion", BuildConfig.VERSION_NAME)
-                    put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
-                    put("githubRepo", myRepoSlug)
-                    put("avatarHash", myAvatarHash)
-                },
-                targetDeviceId = peerDeviceId,
-                preferRelayAlso = true
-            )
+            val hasDirectLan = target.first.isNotBlank() && target.first != RELAY_HOST && target.second > 0
+            if (hasDirectLan) {
+                val lanOk = sendSignedEnvelope(
+                    host = target.first,
+                    port = target.second,
+                    type = SignalType.HELLO,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("listenPort", localPort)
+                        put("publicDiscoverable", settings.publicDiscoverable)
+                        put("pairCode", _myPairCode.value)
+                        put("appVersion", BuildConfig.VERSION_NAME)
+                        put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                        put("githubRepo", myRepoSlug)
+                        put("avatarHash", myAvatarHash)
+                    },
+                    targetDeviceId = peerDeviceId,
+                    preferRelayAlso = false
+                )
+                if (!lanOk) {
+                    p2pDataTransport.ensureConnectedAsync(peerDeviceId)
+                }
+            } else {
+                // Proactively open direct encrypted WebRTC P2P DataChannel before user sends a message
+                p2pDataTransport.ensureConnectedAsync(peerDeviceId)
+            }
             flushPendingForPeer(peerDeviceId)
             syncMyAvatarToPeer(peerDeviceId)
         }
@@ -1921,7 +1957,8 @@ class LocalNetworkSignaling(
                         put("ciphertext", ciphertext)
                         put("listenPort", localPort)
                     },
-                    targetDeviceId = targetDeviceId
+                    targetDeviceId = targetDeviceId,
+                    logicalType = type
                 )
             } catch (e: Exception) {
                 AppDiagnosticsLogger.logError("E2EE", "Envelope encryption failed for ${type.name}", e)
@@ -1934,7 +1971,8 @@ class LocalNetworkSignaling(
             type = type,
             profile = profile,
             extra = extra,
-            targetDeviceId = targetDeviceId
+            targetDeviceId = targetDeviceId,
+            logicalType = type
         )
     }
 
@@ -1970,14 +2008,15 @@ class LocalNetworkSignaling(
         }
     }
 
-    private fun sendSignedEnvelope(
+    private suspend fun sendSignedEnvelope(
         host: String,
         port: Int,
         type: SignalType,
         profile: LocalProfileEntity,
         extra: JSONObject,
         targetDeviceId: String = "",
-        preferRelayAlso: Boolean = false
+        preferRelayAlso: Boolean = false,
+        logicalType: SignalType = type
     ): Boolean {
         val envelopeJson = try {
             buildSignedEnvelopeJson(type, profile, extra)
@@ -1986,6 +2025,20 @@ class LocalNetworkSignaling(
             return false
         }
 
+        val isHandshakeSignal = logicalType in HANDSHAKE_RELAY_TYPES
+
+        // 1. Fastest zero-Firebase route for chat, media, typing, and receipts:
+        //    if an encrypted direct WebRTC P2P DataChannel is already open, send directly phone-to-phone.
+        //    (Ephemeral pairing/call/P2P handshakes bypass this so a backgrounded chat channel never stalls call ringing.)
+        if (targetDeviceId.isNotBlank() && !isHandshakeSignal && !preferRelayAlso &&
+            p2pDataTransport.isChannelOpen(targetDeviceId)
+        ) {
+            if (p2pDataTransport.sendIfAlreadyOpen(targetDeviceId, envelopeJson)) {
+                return true
+            }
+        }
+
+        // 2. Direct same-Wi-Fi / hotspot LAN TCP route (0 internet, 0 Firebase)
         var lanSent = false
         val canTryLan = host.isNotBlank() && host != RELAY_HOST && host != "127.0.0.1" && port > 0
         if (canTryLan) {
@@ -2001,7 +2054,10 @@ class LocalNetworkSignaling(
                 }
                 true
             } catch (e: Exception) {
-                Log.d(TAG, "LAN send ${type.name} to $host:$port failed: ${e.message}")
+                Log.d(TAG, "LAN send ${logicalType.name} to $host:$port failed: ${e.message}")
+                if (targetDeviceId.isNotBlank()) {
+                    invalidateStaleLanRoute(targetDeviceId, host)
+                }
                 false
             }
         }
@@ -2010,12 +2066,48 @@ class LocalNetworkSignaling(
             return true
         }
 
-        val relaySent = if (targetDeviceId.isNotBlank()) {
-            internetRelay.publishToDevice(targetDeviceId, envelopeJson)
-        } else {
-            false
+        if (targetDeviceId.isBlank()) {
+            return lanSent
         }
-        return lanSent || relaySent
+
+        // 3. Cross-network routing:
+        //    - Ephemeral HANDSHAKES ONLY (pairing, P2P DataChannel setup, Call setup) may use Firebase /inbox
+        //      (instantly deleted upon arrival + 12s TTL auto-delete).
+        //    - ALL chat messages, typing, receipts, media, and avatars go 100% directly phone-to-phone over
+        //      encrypted WebRTC P2P DataChannel — NEVER saved in Firebase Database!
+        val crossNetworkSent = if (logicalType in HANDSHAKE_RELAY_TYPES) {
+            internetRelay.publishToDevice(targetDeviceId, envelopeJson)
+        } else if (logicalType == SignalType.TYPING_STATUS) {
+            p2pDataTransport.sendIfAlreadyOpen(targetDeviceId, envelopeJson)
+        } else if (logicalType == SignalType.HELLO || logicalType == SignalType.HELLO_ACK) {
+            false
+        } else {
+            p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson)
+        }
+        return lanSent || crossNetworkSent
+    }
+
+    private fun invalidateStaleLanRoute(peerDeviceId: String, deadHost: String) {
+        _discoveredPeers.update { current ->
+            val existing = current[peerDeviceId] ?: return@update current
+            if (existing.hostAddress == deadHost) {
+                if (rtdbOnlinePeers[peerDeviceId] == true) {
+                    current + (peerDeviceId to existing.copy(hostAddress = RELAY_HOST, port = 0))
+                } else {
+                    current - peerDeviceId
+                }
+            } else {
+                current
+            }
+        }
+        scope.launch {
+            runCatching {
+                val friend = repository.getFriendByDeviceId(peerDeviceId)
+                if (friend != null && friend.lastHostAddress == deadHost) {
+                    repository.updateFriendEndpoint(peerDeviceId, RELAY_HOST, 0)
+                }
+            }
+        }
     }
 
     private suspend fun handleIncomingClient(client: Socket) {
@@ -2266,6 +2358,9 @@ class LocalNetworkSignaling(
                     if (!alreadyPaired) {
                         _toastEvents.tryEmit("@$senderUsername paired with your device!")
                     }
+                    if (remoteHost == RELAY_HOST) {
+                        p2pDataTransport.ensureConnectedAsync(senderDeviceId)
+                    }
                 }
 
                 SignalType.PAIR_HANDSHAKE_ACK -> {
@@ -2293,6 +2388,35 @@ class LocalNetworkSignaling(
                         githubRepoSlug = peerGithubRepo
                     )
                     _toastEvents.tryEmit("@$senderUsername is now connected on both devices!")
+                    if (remoteHost == RELAY_HOST) {
+                        p2pDataTransport.ensureConnectedAsync(senderDeviceId)
+                    }
+                }
+
+                SignalType.P2P_OFFER -> {
+                    if (existingFriend == null) return
+                    val sdp = payload.optString("sdp", "")
+                    if (sdp.isNotBlank()) {
+                        p2pDataTransport.handleRemoteOffer(senderDeviceId, sdp)
+                    }
+                }
+
+                SignalType.P2P_ANSWER -> {
+                    if (existingFriend == null) return
+                    val sdp = payload.optString("sdp", "")
+                    if (sdp.isNotBlank()) {
+                        p2pDataTransport.handleRemoteAnswer(senderDeviceId, sdp)
+                    }
+                }
+
+                SignalType.P2P_ICE -> {
+                    if (existingFriend == null) return
+                    val sdpMid = payload.optString("sdpMid", "")
+                    val sdpMLineIndex = payload.optInt("sdpMLineIndex", 0)
+                    val candidate = payload.optString("candidate", "")
+                    if (candidate.isNotBlank()) {
+                        p2pDataTransport.handleRemoteIce(senderDeviceId, sdpMid, sdpMLineIndex, candidate)
+                    }
                 }
 
                 SignalType.FRIEND_REQUEST -> {
