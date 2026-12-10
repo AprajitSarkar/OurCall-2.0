@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="ourcall_chat_media" path="ourcall_chat_media/" />
+    <external-files-path name="ourcall_logs" path="OurCallLogs/" />
+    <cache-path name="ourcall_cache" path="." />
+</paths>

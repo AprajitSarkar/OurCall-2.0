@@ -1,0 +1,150 @@
+name: Build and Release OurCall APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Resolve OurCall version
+        shell: bash
+        run: |
+          MAJOR="$(grep -E 'val appVersionMajor\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*([0-9]+).*/\1/')"
+          MINOR="$(grep -E 'val appVersionMinor\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*([0-9]+).*/\1/')"
+          PATCH="$(grep -E 'val appVersionPatch\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*([0-9]+).*/\1/')"
+          MAJOR="${MAJOR:-1}"
+          MINOR="${MINOR:-1}"
+          PATCH="${PATCH:-0}"
+          BUILD_NUM="${GITHUB_RUN_NUMBER:-1}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          FULL_VERSION="${MAJOR}.${MINOR}.${PATCH}.${BUILD_NUM}"
+          VERSION_CODE=$(( MAJOR * 10000000 + MINOR * 100000 + PATCH * 1000 + BUILD_NUM ))
+          TAG_NAME="v${FULL_VERSION}"
+          APK_NAME="OurCall-${TAG_NAME}.apk"
+
+          echo "FULL_VERSION=${FULL_VERSION}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "Resolved OurCall ${TAG_NAME} (versionCode: ${VERSION_CODE}, commit: ${SHORT_SHA})"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Set up Android SDK and accept licenses
+        shell: bash
+        run: |
+          set +o pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_DIR"
+
+          SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Downloading Android command-line tools..."
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
+            mkdir -p "$SDK_DIR/cmdline-tools/latest"
+            cp -R /tmp/cmdline-extract/cmdline-tools/* "$SDK_DIR/cmdline-tools/latest/"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
+
+      - name: Prepare debug signing keystore
+        shell: bash
+        run: |
+          if [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+          fi
+          if [ ! -s debug.keystore ]; then
+            rm -f debug.keystore
+            keytool -genkey -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          if [ ! -f .env ] && [ -f .env.example ]; then
+            cp .env.example .env
+          fi
+
+      - name: Build OurCall APK
+        shell: bash
+        run: |
+          GRADLE_ARGS="-POURCALL_GITHUB_REPO=${GITHUB_REPOSITORY} -POURCALL_BUILD_NUMBER=${GITHUB_RUN_NUMBER} -POURCALL_BUILD_SHA=${SHORT_SHA}"
+          if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x ./gradlew
+            ./gradlew :app:assembleDebug $GRADLE_ARGS --no-daemon --stacktrace
+          else
+            gradle :app:assembleDebug $GRADLE_ARGS --no-daemon --stacktrace
+          fi
+
+      - name: Prepare versioned APK file
+        shell: bash
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
+          ls -lh "${APK_NAME}"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: OurCall-${{ env.TAG_NAME }}-APK
+          path: ${{ env.APK_NAME }}
+
+      - name: Publish versioned APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          COMMIT_MSG="$(git log -1 --pretty=%s 2>/dev/null || echo 'Latest OurCall update')"
+          RELEASE_TITLE="OurCall ${TAG_NAME}"
+          {
+            echo "**OurCall ${TAG_NAME}** (versionCode:${VERSION_CODE}, build:${GITHUB_RUN_NUMBER}, commit \`${SHORT_SHA}\`)"
+            echo ""
+            echo "### What's New"
+            echo "- ${COMMIT_MSG}"
+            echo ""
+            echo "Download \`${APK_NAME}\` below on your phone and tap to install. Your friends, chats, and call logs are preserved."
+          } > release_notes.md
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" "${APK_NAME}" --clobber
+            gh release edit "${TAG_NAME}" --title "${RELEASE_TITLE}" --notes-file release_notes.md --latest
+          else
+            gh release create "${TAG_NAME}" "${APK_NAME}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release_notes.md \
+              --latest
+          fi

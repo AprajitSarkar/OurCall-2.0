@@ -1,0 +1,646 @@
+package com.example.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.PulseCallApp
+import com.example.call.ActiveCallUiState
+import com.example.call.CallSessionCoordinator
+import com.example.data.PulseCallRepository
+import com.example.data.local.ActiveCallRecoverySnapshot
+import com.example.data.local.AppBackgroundStyle
+import com.example.data.local.AppThemePreset
+import com.example.data.local.CallRecordEntity
+import com.example.data.local.CallType
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatMessageType
+import com.example.data.local.FpsOption
+import com.example.data.local.FriendEntity
+import com.example.data.local.LocalProfileEntity
+import com.example.data.local.ResolutionOption
+import com.example.data.local.ThemeMode
+import com.example.data.local.UserSettings
+import com.example.data.local.VideoQualityPreset
+import com.example.p2p.ActiveRoomLobby
+import com.example.p2p.DiscoveredPeer
+import com.example.p2p.IncomingFriendRequest
+import com.example.p2p.InviteCodeCodec
+import com.example.p2p.InviteKind
+import com.example.p2p.LocalNetworkSignaling
+import com.example.p2p.PairingCodec
+import com.example.p2p.ServerlessInvitePayload
+import com.example.update.GitHubReleaseInfo
+import com.example.update.GitHubUpdateManager
+import com.example.update.UpdateUiState
+import android.content.Context
+import android.net.Uri
+import com.example.chat.AvatarStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+data class PeerVersionUpdateNotice(
+    val peerDeviceId: String,
+    val peerUsername: String,
+    val peerVersion: String,
+    val peerVersionCode: Int,
+    val peerGithubRepo: String
+)
+
+data class InviteSessionUiState(
+    val isGenerating: Boolean = false,
+    val generatedOfferCode: String? = null,
+    val generatedAnswerCode: String? = null,
+    val pendingScannedOffer: ServerlessInvitePayload? = null,
+    val statusNote: String? = null,
+    val errorNote: String? = null
+)
+
+class PulseCallViewModel(
+    private val repository: PulseCallRepository,
+    private val localSignaling: LocalNetworkSignaling,
+    val callCoordinator: CallSessionCoordinator,
+    private val updateManager: GitHubUpdateManager
+) : ViewModel() {
+
+    val profile: StateFlow<LocalProfileEntity?> = repository.profileFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val friends: StateFlow<List<FriendEntity>> = repository.friendsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val callHistory: StateFlow<List<CallRecordEntity>> = repository.callHistoryFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val latestChatByPeer: StateFlow<Map<String, ChatMessageEntity>> = repository.latestChatByPeerFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
+    val unreadCounts: StateFlow<Map<String, Int>> = repository.unreadCountsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
+    val settings: StateFlow<UserSettings> = repository.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
+
+    val activeCallRecovery: StateFlow<ActiveCallRecoverySnapshot?> = repository.activeCallRecoveryFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val discoveredPeers: StateFlow<Map<String, DiscoveredPeer>> = localSignaling.discoveredPeers
+    val isLocalDiscoveryActive: StateFlow<Boolean> = localSignaling.isLocalActive
+    val incomingFriendRequests: StateFlow<List<IncomingFriendRequest>> = localSignaling.incomingFriendRequests
+    val typingPeers: StateFlow<Set<String>> = localSignaling.typingPeers
+    val transferProgress: StateFlow<Map<String, Float>> = localSignaling.transferProgress
+    val myPairCode: StateFlow<String> = localSignaling.myPairCode
+    val activeRoom: StateFlow<ActiveRoomLobby?> = localSignaling.activeRoom
+    val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
+    val updateState: StateFlow<UpdateUiState> = updateManager.state
+
+    private val _myPairQrUri = MutableStateFlow("")
+    val myPairQrUri: StateFlow<String> = _myPairQrUri.asStateFlow()
+
+    private val _inviteUiState = MutableStateFlow(InviteSessionUiState())
+    val inviteUiState: StateFlow<InviteSessionUiState> = _inviteUiState.asStateFlow()
+
+    private val dismissedPeerVersions = MutableStateFlow<Set<String>>(emptySet())
+
+    val peerNewerVersionPrompt: StateFlow<PeerVersionUpdateNotice?> = combine(
+        discoveredPeers,
+        activeCall,
+        dismissedPeerVersions
+    ) { peers, call, dismissed ->
+        val localCode = BuildConfig.OURCALL_VERSION_CODE
+        val callPeerNotice = if (
+            call.peerDeviceId.isNotBlank() &&
+            call.peerTelemetry.appVersionCode > localCode &&
+            call.peerTelemetry.appVersion.isNotBlank()
+        ) {
+            PeerVersionUpdateNotice(
+                peerDeviceId = call.peerDeviceId,
+                peerUsername = call.peerUsername.ifBlank { "Peer" },
+                peerVersion = call.peerTelemetry.appVersion,
+                peerVersionCode = call.peerTelemetry.appVersionCode,
+                peerGithubRepo = call.peerTelemetry.githubRepoSlug
+            )
+        } else null
+
+        val candidate = callPeerNotice ?: peers.values
+            .filter { it.appVersionCode > localCode && it.appVersion.isNotBlank() }
+            .maxByOrNull { it.appVersionCode }
+            ?.let { peer ->
+                PeerVersionUpdateNotice(
+                    peerDeviceId = peer.deviceId,
+                    peerUsername = peer.username.ifBlank { "Peer" },
+                    peerVersion = peer.appVersion,
+                    peerVersionCode = peer.appVersionCode,
+                    peerGithubRepo = peer.githubRepoSlug
+                )
+            }
+
+        if (candidate != null && "${candidate.peerDeviceId}_${candidate.peerVersionCode}" !in dismissed) {
+            candidate
+        } else {
+            null
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
+    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 24)
+    val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            localSignaling.toastEvents.collect { msg -> _snackbarMessages.tryEmit(msg) }
+        }
+        viewModelScope.launch {
+            callCoordinator.events.collect { msg -> _snackbarMessages.tryEmit(msg) }
+        }
+        viewModelScope.launch {
+            profile.collect { prof ->
+                if (prof != null) {
+                    localSignaling.startIfReady()
+                    refreshMyPairQrUri()
+                }
+            }
+        }
+        viewModelScope.launch {
+            myPairCode.collect {
+                refreshMyPairQrUri()
+            }
+        }
+        viewModelScope.launch {
+            repository.friendsFlow.collect { list ->
+                list.forEach { f ->
+                    AvatarStore.registerPeerUsername(f.friendDeviceId, f.username)
+                }
+            }
+        }
+    }
+
+    private fun refreshMyPairQrUri() {
+        viewModelScope.launch {
+            val uri = localSignaling.buildMySignedPairQrUri()
+            if (!uri.isNullOrBlank()) {
+                _myPairQrUri.value = uri
+            }
+        }
+    }
+
+    fun isValidUsername(raw: String): Boolean {
+        val trimmed = raw.trim()
+        return trimmed.length in 3..24 && trimmed.matches(Regex("^[a-zA-Z0-9_]+$"))
+    }
+
+    fun saveUsername(username: String, onSaved: () -> Unit) {
+        if (!isValidUsername(username)) return
+        viewModelScope.launch {
+            repository.createOrUpdateProfile(username.trim())
+            localSignaling.refreshAdvertising()
+            refreshMyPairQrUri()
+            onSaved()
+        }
+    }
+
+    // --- Friends, Pairing & Multi-User Call Rooms ---
+
+    fun sendFriendRequest(peer: DiscoveredPeer) = localSignaling.sendFriendRequest(peer)
+    fun acceptFriendRequest(request: IncomingFriendRequest) = localSignaling.acceptFriendRequest(request)
+    fun rejectFriendRequest(request: IncomingFriendRequest) = localSignaling.rejectFriendRequest(request)
+
+    fun toggleFavorite(friend: FriendEntity) {
+        viewModelScope.launch {
+            repository.setFriendFavorite(friend.friendDeviceId, !friend.isFavorite)
+        }
+    }
+
+    fun removeFriend(friendDeviceId: String) {
+        viewModelScope.launch {
+            repository.removeFriend(friendDeviceId)
+            _snackbarMessages.tryEmit("Friend removed from this device")
+        }
+    }
+
+    fun regeneratePairCode() {
+        localSignaling.regeneratePairCode()
+        refreshMyPairQrUri()
+    }
+
+    fun pairWithCode(code: String) {
+        localSignaling.pairByFiveDigitCode(code)
+    }
+
+    fun createRoom() {
+        localSignaling.createRoom()
+    }
+
+    fun joinRoom(roomCode: String) {
+        localSignaling.joinRoom(roomCode)
+    }
+
+    fun leaveRoom() {
+        localSignaling.leaveRoom()
+    }
+
+    fun startDirectCall(friend: FriendEntity, callType: CallType) {
+        callCoordinator.startDirectFriendCall(friend, callType)
+    }
+
+    fun rejoinRecoveredCall(snapshot: ActiveCallRecoverySnapshot) {
+        callCoordinator.rejoinCallFromRecovery(snapshot)
+    }
+
+    fun declineRecoveredCall(snapshot: ActiveCallRecoverySnapshot) {
+        callCoordinator.declineCallRecovery(snapshot)
+    }
+
+    fun deleteCallRecords(callIds: List<String>) {
+        viewModelScope.launch {
+            repository.deleteCallRecordsByIds(callIds)
+            _snackbarMessages.tryEmit("Deleted ${callIds.size} call log(s)")
+        }
+    }
+
+    fun deleteChatMessages(messageIds: List<String>) {
+        viewModelScope.launch {
+            repository.deleteChatMessagesByIds(messageIds)
+            _snackbarMessages.tryEmit("Deleted ${messageIds.size} message(s)")
+        }
+    }
+
+    fun triggerRecoveryScan() {
+        localSignaling.triggerRecoveryScan()
+    }
+
+    // --- P2P WhatsApp-Style Chat & Media ---
+
+    fun observeChatMessages(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
+        repository.observeChatMessages(peerDeviceId)
+
+    fun observeSharedMedia(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
+        repository.observeSharedMedia(peerDeviceId)
+
+    fun openChat(peerDeviceId: String) {
+        localSignaling.activeOpenChatPeerId = peerDeviceId
+        localSignaling.pingPeerAndFlush(peerDeviceId)
+        viewModelScope.launch {
+            repository.markPeerMessagesRead(peerDeviceId)
+        }
+    }
+
+    fun updateMyProfileAvatar(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            val savedHash = withContext(Dispatchers.IO) {
+                AvatarStore.saveMyAvatarFromUri(context, uri)
+            }
+            if (!savedHash.isNullOrBlank()) {
+                localSignaling.broadcastMyAvatarToOnlinePeers()
+                _snackbarMessages.tryEmit("Profile photo updated — syncing to online friends")
+            } else {
+                _snackbarMessages.tryEmit("Could not read that photo. Please try another image.")
+            }
+        }
+    }
+
+    fun removeMyProfileAvatar(context: Context) {
+        viewModelScope.launch(Dispatchers.IO) {
+            AvatarStore.clearMyAvatar(context)
+            _snackbarMessages.tryEmit("Profile photo removed")
+        }
+    }
+
+    fun closeChat(peerDeviceId: String) {
+        if (localSignaling.activeOpenChatPeerId == peerDeviceId) {
+            localSignaling.activeOpenChatPeerId = null
+        }
+        localSignaling.sendTypingStatus(peerDeviceId, false)
+    }
+
+    fun sendTypingStatus(peerDeviceId: String, isTyping: Boolean) {
+        localSignaling.sendTypingStatus(peerDeviceId, isTyping)
+    }
+
+    fun sendChatText(peerDeviceId: String, text: String) {
+        localSignaling.sendChatText(peerDeviceId, text)
+    }
+
+    fun sendChatMedia(
+        peerDeviceId: String,
+        file: File,
+        messageType: ChatMessageType,
+        mimeType: String,
+        caption: String,
+        isViewOnce: Boolean,
+        durationSeconds: Long,
+        viewOnceDurationSeconds: Long = 0L
+    ) {
+        localSignaling.sendChatMedia(
+            peerDeviceId = peerDeviceId,
+            file = file,
+            messageType = messageType,
+            mimeType = mimeType,
+            caption = caption,
+            isViewOnce = isViewOnce,
+            durationSeconds = durationSeconds,
+            viewOnceDurationSeconds = viewOnceDurationSeconds
+        )
+    }
+
+    fun cancelMediaTransfer(messageId: String) {
+        localSignaling.cancelMediaTransfer(messageId)
+    }
+
+    fun consumeViewOnce(messageId: String) {
+        viewModelScope.launch {
+            repository.consumeViewOnceMessage(messageId)
+        }
+    }
+
+    fun consumeOneClickFile(messageId: String, timerSeconds: Long) {
+        viewModelScope.launch {
+            val delayMs = timerSeconds.coerceAtLeast(10L).coerceAtMost(300L) * 1000L
+            repository.consumeViewOnceMessageDelayedDelete(messageId, delayMs)
+        }
+    }
+
+    // --- Unified QR / Code Scanner & Serverless Invite Handshake ---
+
+    fun generateServerlessOffer(callType: CallType) {
+        viewModelScope.launch {
+            _inviteUiState.value = InviteSessionUiState(
+                isGenerating = true,
+                statusNote = "Gathering direct ICE routes & signing E2EE keys…"
+            )
+            val code = callCoordinator.createServerlessInviteOffer(callType)
+            if (code != null) {
+                _inviteUiState.value = InviteSessionUiState(
+                    isGenerating = false,
+                    generatedOfferCode = code,
+                    statusNote = "Share this QR or Invite Code with your friend, then scan or paste their Reply Code."
+                )
+            } else {
+                _inviteUiState.value = InviteSessionUiState(
+                    isGenerating = false,
+                    errorNote = "Could not create WebRTC offer. Check camera/microphone permissions."
+                )
+            }
+        }
+    }
+
+    fun processScannedOrPastedCode(rawCode: String) {
+        val trimmed = rawCode.trim()
+        // 1. Signed OurCall Room QR URI (ourcall://room?d=...)
+        if (trimmed.startsWith(PairingCodec.ROOM_URI_PREFIX, ignoreCase = true)) {
+            val roomPayload = PairingCodec.decodeAndVerifyRoomUri(trimmed)
+            if (roomPayload != null) {
+                localSignaling.joinRoomByQrPayload(roomPayload)
+                return
+            } else {
+                _snackbarMessages.tryEmit("Invalid or tampered OurCall Room QR code.")
+                return
+            }
+        }
+        // 2. Signed OurCall Pair QR URI (ourcall://pair?d=...)
+        if (trimmed.startsWith(PairingCodec.PAIR_URI_PREFIX, ignoreCase = true)) {
+            val pairPayload = PairingCodec.decodeAndVerifyPairUri(trimmed)
+            if (pairPayload != null) {
+                localSignaling.pairBySignedPayload(pairPayload)
+                return
+            } else {
+                _snackbarMessages.tryEmit("Invalid or tampered OurCall Pair QR code.")
+                return
+            }
+        }
+        // 3. Direct 5-digit pairing code
+        if (trimmed.matches(Regex("^\\d{5}$"))) {
+            localSignaling.pairByFiveDigitCode(trimmed)
+            return
+        }
+        // 3. Serverless WebRTC Invite Offer / Reply Code (PC1:...)
+        val decoded = InviteCodeCodec.decodeAndVerifyInvite(trimmed)
+        if (decoded == null) {
+            _inviteUiState.value = _inviteUiState.value.copy(
+                errorNote = "Invalid or tampered OurCall code (ECDSA signature check failed)."
+            )
+            _snackbarMessages.tryEmit("Invalid OurCall code")
+            return
+        }
+
+        when (decoded.kind) {
+            InviteKind.OFFER -> {
+                _inviteUiState.value = _inviteUiState.value.copy(
+                    pendingScannedOffer = decoded,
+                    errorNote = null,
+                    statusNote = "Verified signed ${decoded.callType.name.lowercase()} invite from ${decoded.username}."
+                )
+            }
+            InviteKind.ANSWER -> {
+                viewModelScope.launch {
+                    val ok = callCoordinator.applyServerlessReplyAnswer(decoded)
+                    if (ok) {
+                        _inviteUiState.value = InviteSessionUiState(
+                            statusNote = "Verified ${decoded.username}'s reply! Opening direct E2EE tunnel…"
+                        )
+                    } else {
+                        _inviteUiState.value = _inviteUiState.value.copy(
+                            errorNote = "Reply code does not match your active offer session or failed DTLS check."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun acceptPendingInviteOffer() {
+        val offer = _inviteUiState.value.pendingScannedOffer ?: return
+        viewModelScope.launch {
+            _inviteUiState.value = _inviteUiState.value.copy(
+                isGenerating = true,
+                errorNote = null,
+                statusNote = "Creating signed E2EE Reply Code…"
+            )
+            val replyCode = callCoordinator.acceptServerlessInviteOffer(offer)
+            if (replyCode != null) {
+                _inviteUiState.value = InviteSessionUiState(
+                    isGenerating = false,
+                    generatedAnswerCode = replyCode,
+                    statusNote = "Have ${offer.username} scan or paste this Reply Code to start the encrypted call!"
+                )
+            } else {
+                _inviteUiState.value = _inviteUiState.value.copy(
+                    isGenerating = false,
+                    errorNote = "Unable to generate reply code. Please try again."
+                )
+            }
+        }
+    }
+
+    fun dismissPendingInviteOffer() {
+        _inviteUiState.value = _inviteUiState.value.copy(pendingScannedOffer = null)
+    }
+
+    fun resetInviteSession() {
+        if (callCoordinator.callState.value.isServerlessQrSession &&
+            callCoordinator.callState.value.phase != com.example.call.CallPhase.CONNECTED
+        ) {
+            callCoordinator.endActiveCall()
+        }
+        _inviteUiState.value = InviteSessionUiState()
+    }
+
+    // --- Settings ---
+
+    fun setPublicDiscoverable(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setPublicDiscoverable(enabled)
+            localSignaling.refreshAdvertising()
+        }
+    }
+
+    fun setSecureScreenEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setSecureScreenEnabled(enabled) }
+    }
+
+    fun setSaveChatMediaToGallery(enabled: Boolean) {
+        viewModelScope.launch { repository.setSaveChatMediaToGallery(enabled) }
+    }
+
+    fun setNoiseSuppressionEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setNoiseSuppressionEnabled(enabled) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { repository.setThemeMode(mode) }
+    }
+
+    fun setThemePreset(preset: AppThemePreset) {
+        viewModelScope.launch { repository.setThemePreset(preset) }
+    }
+
+    fun setBackgroundStyle(style: AppBackgroundStyle) {
+        viewModelScope.launch { repository.setBackgroundStyle(style) }
+    }
+
+    fun setSurfaceTransparency(alpha: Float) {
+        viewModelScope.launch { repository.setSurfaceTransparency(alpha) }
+    }
+
+    fun setVideoQualityPreset(preset: VideoQualityPreset) {
+        viewModelScope.launch { repository.setVideoQualityPreset(preset) }
+    }
+
+    fun setCameraResolution(option: ResolutionOption) {
+        viewModelScope.launch { repository.setCameraResolution(option) }
+    }
+
+    fun setCameraFps(option: FpsOption) {
+        viewModelScope.launch { repository.setCameraFps(option) }
+    }
+
+    fun setScreenShareResolution(option: ResolutionOption) {
+        viewModelScope.launch { repository.setScreenShareResolution(option) }
+    }
+
+    fun setScreenShareFps(option: FpsOption) {
+        viewModelScope.launch { repository.setScreenShareFps(option) }
+    }
+
+    fun setAdaptiveBitrateEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setAdaptiveBitrateEnabled(enabled) }
+    }
+
+    // --- GitHub Release Auto-Update Detection ---
+
+    fun setGithubRepoSlug(rawSlug: String) {
+        val clean = GitHubUpdateManager.normalizeRepoSlug(rawSlug)
+        viewModelScope.launch {
+            repository.setGithubRepoSlug(clean)
+            if (clean.isNotBlank()) {
+                _snackbarMessages.tryEmit("Linked GitHub repo: $clean")
+                updateManager.checkNow { msg -> _snackbarMessages.tryEmit(msg) }
+            } else {
+                _snackbarMessages.tryEmit("Unlinked GitHub repository")
+            }
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch { repository.setAutoCheckUpdates(enabled) }
+    }
+
+    fun checkForUpdatesNow() {
+        updateManager.checkNow { msg -> _snackbarMessages.tryEmit(msg) }
+    }
+
+    fun openUpdateScreen() {
+        updateManager.openUpdateScreen()
+    }
+
+    fun dismissUpdatePrompt() {
+        updateManager.dismissPromptForNow()
+    }
+
+    fun skipAvailableUpdate() {
+        updateManager.skipCurrentUpdate()
+    }
+
+    fun startInAppUpdateDownload(release: GitHubReleaseInfo) {
+        updateManager.startInAppDownload(release)
+    }
+
+    fun cancelInAppUpdateDownload() {
+        updateManager.cancelInAppDownload()
+    }
+
+    fun openDownloadedUpdatesFolder(context: Context) {
+        val opened = updateManager.openDownloadsFolder(context)
+        if (!opened) {
+            _snackbarMessages.tryEmit("Saved in Downloads/OurCall")
+        }
+    }
+
+    fun launchExternalGitHubUpdate(context: Context, release: GitHubReleaseInfo) {
+        val opened = updateManager.openExternalReleaseUrl(context, release)
+        if (!opened) {
+            _snackbarMessages.tryEmit("Unable to open GitHub release link in browser")
+        }
+    }
+
+    fun dismissPeerVersionPrompt() {
+        val notice = peerNewerVersionPrompt.value ?: return
+        dismissedPeerVersions.update { it + "${notice.peerDeviceId}_${notice.peerVersionCode}" }
+    }
+
+    fun acceptPeerVersionUpdate() {
+        val notice = peerNewerVersionPrompt.value ?: return
+        dismissedPeerVersions.update { it + "${notice.peerDeviceId}_${notice.peerVersionCode}" }
+        updateManager.startPeerSuggestedInAppUpdate(
+            peerRepoSlug = notice.peerGithubRepo,
+            fallbackLocalRepoSlug = settings.value.githubRepoSlug,
+            onError = { msg -> _snackbarMessages.tryEmit(msg) }
+        )
+    }
+
+    companion object {
+        fun factory(app: PulseCallApp): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return PulseCallViewModel(
+                    repository = app.repository,
+                    localSignaling = app.localSignaling,
+                    callCoordinator = app.callCoordinator,
+                    updateManager = app.updateManager
+                ) as T
+            }
+        }
+    }
+}

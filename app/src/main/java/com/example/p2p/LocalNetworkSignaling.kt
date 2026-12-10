@@ -1,0 +1,2602 @@
+package com.example.p2p
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.util.Base64
+import android.util.Log
+import com.example.BuildConfig
+import com.example.call.CallNotificationManager
+import com.example.chat.AvatarStore
+import com.example.chat.ChatMediaStorage
+import com.example.crypto.CryptoManager
+import com.example.data.PulseCallRepository
+import com.example.data.local.CallDirection
+import com.example.data.local.CallStatus
+import com.example.data.local.CallType
+import com.example.data.local.ChatDeliveryStatus
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatMessageType
+import com.example.data.local.LocalProfileEntity
+import com.example.diagnostics.AppDiagnosticsLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * 100% Serverless & Offline-Capable Local Network Peer Discovery & Per-Peer E2EE TCP Signaling:
+ * - Dual discovery: Android mDNS (_pulsecall._tcp.) + Offline LAN UDP Broadcast Beacon (port 45991)
+ *   so same-Wi-Fi / hotspot devices find each other instantly with ZERO internet required.
+ * - Per-connection E2EE isolation: private non-handshake peer traffic is wrapped in
+ *   SignalType.ENCRYPTED_ENVELOPE (ECDH P-256 -> AES-256-GCM with AAD `senderId|targetId|envelopeId`
+ *   + ECDSA-SHA256 signature verified against pinned friend public keys).
+ * - Mutual 5-digit pairing code, signed QR pairing, & Room QR lobbies.
+ * - Direct P2P chat, live typing, chunked per-peer isolated media/voice/file transfers, & WebRTC signaling.
+ */
+class LocalNetworkSignaling(
+    private val context: Context,
+    private val repository: PulseCallRepository
+) {
+    companion object {
+        const val RELAY_HOST = "relay"
+        private const val TAG = "LocalNetSignaling"
+        private const val SERVICE_TYPE = "_pulsecall._tcp."
+        private const val UDP_DISCOVERY_PORT = 45991
+        private const val SOCKET_TIMEOUT_MS = 6000
+        private const val LAN_CONNECT_TIMEOUT_MS = 1800
+        private const val MEDIA_CHUNK_BYTES = 48 * 1024
+        private const val RELAY_MEDIA_CHUNK_BYTES = 1600
+        private const val PEER_STALE_TIMEOUT_MS = 32_000L
+
+        private val PRIVATE_ENCRYPTED_TYPES = setOf(
+            SignalType.CALL_OFFER,
+            SignalType.CALL_ANSWER,
+            SignalType.CALL_ICE,
+            SignalType.CALL_REJECT,
+            SignalType.CALL_END,
+            SignalType.TYPING_STATUS,
+            SignalType.CHAT_TEXT,
+            SignalType.CHAT_DELIVERED,
+            SignalType.CHAT_MEDIA_START,
+            SignalType.CHAT_MEDIA_CHUNK,
+            SignalType.CHAT_MEDIA_END,
+            SignalType.CHAT_MEDIA_CANCEL,
+            SignalType.MISSED_CALL_SYNC,
+            SignalType.AVATAR_REQUEST,
+            SignalType.AVATAR_SYNC_START,
+            SignalType.AVATAR_SYNC_CHUNK,
+            SignalType.AVATAR_SYNC_END
+        )
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nsdManager: NsdManager? =
+        context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val wifiManager: WifiManager? =
+        context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var serverSocket: ServerSocket? = null
+    private var udpSocket: DatagramSocket? = null
+    private var udpListenerJob: Job? = null
+    private var udpBroadcastJob: Job? = null
+
+    var localPort: Int = 0
+        private set
+    private var isRunning = false
+    private var registeredServiceName: String? = null
+
+    private var registrationListener: NsdManager.RegistrationListener? = null
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private val resolveExecutor = Executors.newSingleThreadExecutor()
+
+    private val _isLocalActive = MutableStateFlow(false)
+    val isLocalActive: StateFlow<Boolean> = _isLocalActive.asStateFlow()
+
+    private val _discoveredPeers = MutableStateFlow<Map<String, DiscoveredPeer>>(emptyMap())
+    val discoveredPeers: StateFlow<Map<String, DiscoveredPeer>> = _discoveredPeers.asStateFlow()
+
+    private val _incomingFriendRequests = MutableStateFlow<List<IncomingFriendRequest>>(emptyList())
+    val incomingFriendRequests: StateFlow<List<IncomingFriendRequest>> = _incomingFriendRequests.asStateFlow()
+
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+
+    private val _incomingCallOffers = MutableSharedFlow<IncomingLanCallOffer>(extraBufferCapacity = 8)
+    val incomingCallOffers: SharedFlow<IncomingLanCallOffer> = _incomingCallOffers.asSharedFlow()
+
+    private val _remoteCallAnswers = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8)
+    val remoteCallAnswers: SharedFlow<Pair<String, String>> = _remoteCallAnswers.asSharedFlow()
+
+    private val _remoteIceCandidates = MutableSharedFlow<Triple<String, String, Int>>(extraBufferCapacity = 64)
+    val remoteIceCandidates: SharedFlow<Triple<String, String, Int>> = _remoteIceCandidates.asSharedFlow()
+
+    // Pair(callId, "REASON|senderUsername")
+    private val _remoteCallEnded = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8)
+    val remoteCallEnded: SharedFlow<Pair<String, String>> = _remoteCallEnded.asSharedFlow()
+
+    // --- 5-Digit Pairing & Multi-User Call Rooms ---
+    private val _myPairCode = MutableStateFlow(PairingCodec.generateFiveDigitCode())
+    val myPairCode: StateFlow<String> = _myPairCode.asStateFlow()
+
+    private val _activeRoom = MutableStateFlow<ActiveRoomLobby?>(null)
+    val activeRoom: StateFlow<ActiveRoomLobby?> = _activeRoom.asStateFlow()
+
+    // --- P2P Chat Typing & Chunked Transfer State ---
+    private val _typingPeers = MutableStateFlow<Set<String>>(emptySet())
+    val typingPeers: StateFlow<Set<String>> = _typingPeers.asStateFlow()
+
+    private val _transferProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val transferProgress: StateFlow<Map<String, Float>> = _transferProgress.asStateFlow()
+
+    private val cancelledTransfers = ConcurrentHashMap.newKeySet<String>()
+    private val activeSyncPeers = ConcurrentHashMap.newKeySet<String>()
+    private val seenEnvelopeSignatures = ConcurrentHashMap<String, Long>()
+    private val internetRelay: InternetSignalingRelay by lazy {
+        InternetSignalingRelay(scope) { rawLine ->
+            processRawEnvelopeLine(rawLine, RELAY_HOST)
+        }
+    }
+
+    private data class IncomingMediaBuffer(
+        val messageId: String,
+        val peerDeviceId: String,
+        val senderUsername: String,
+        val messageType: ChatMessageType,
+        val caption: String,
+        val fileName: String,
+        val mime: String,
+        val totalChunks: Int,
+        val durationSeconds: Long,
+        val isViewOnce: Boolean,
+        val viewOnceDurationSeconds: Long = 0L,
+        val isVoiceNote: Boolean,
+        val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
+    )
+
+    private data class IncomingAvatarBuffer(
+        val peerDeviceId: String,
+        val avatarHash: String,
+        val totalChunks: Int,
+        val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
+    )
+
+    private val incomingMediaBuffers = ConcurrentHashMap<String, IncomingMediaBuffer>()
+    private val incomingAvatarBuffers = ConcurrentHashMap<String, IncomingAvatarBuffer>()
+    private val syncedAvatarHashByPeer = ConcurrentHashMap<String, String>()
+    private val activeAvatarPushPeers = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    var activeOpenChatPeerId: String? = null
+
+    fun regeneratePairCode() {
+        _myPairCode.value = PairingCodec.generateFiveDigitCode("${System.nanoTime()}-${UUID.randomUUID()}")
+        refreshAdvertising()
+    }
+
+    suspend fun buildMySignedPairQrUri(): String? {
+        val profile = repository.getProfileOnce() ?: return null
+        val host = PairingCodec.getLocalIpv4Address()
+        val port = localPort.takeIf { it > 0 } ?: 41414
+        return PairingCodec.encodeSignedPairUri(
+            pairCode = _myPairCode.value,
+            deviceId = profile.deviceId,
+            username = profile.username,
+            publicKeyBase64 = profile.publicKeyBase64,
+            privateKeyBase64 = profile.privateKeyBase64,
+            hostAddress = host,
+            port = port
+        )
+    }
+
+    @Synchronized
+    fun startIfReady() {
+        if (isRunning) return
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            startServerAndDiscovery(profile, settings.publicDiscoverable)
+        }
+    }
+
+    fun refreshAdvertising() {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            if (!isRunning) {
+                startServerAndDiscovery(profile, settings.publicDiscoverable)
+            } else {
+                unregisterNsd()
+                registerNsdService(profile, settings.publicDiscoverable)
+                sendSingleUdpBeacon(profile, settings.publicDiscoverable)
+            }
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        isRunning = false
+        _isLocalActive.value = false
+        internetRelay.stopAll()
+        unregisterNsd()
+        stopNsdDiscovery()
+        udpListenerJob?.cancel()
+        udpBroadcastJob?.cancel()
+        try {
+            udpSocket?.close()
+        } catch (_: Exception) {
+        }
+        udpSocket = null
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startServerAndDiscovery(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
+        try {
+            multicastLock = wifiManager?.createMulticastLock("ourcall_mdns")?.apply {
+                setReferenceCounted(true)
+                acquire()
+            }
+            val socket = ServerSocket(0)
+            serverSocket = socket
+            localPort = socket.localPort
+            isRunning = true
+            _isLocalActive.value = true
+
+            scope.launch {
+                while (isRunning && !socket.isClosed) {
+                    try {
+                        val client = socket.accept()
+                        scope.launch { handleIncomingClient(client) }
+                    } catch (e: Exception) {
+                        if (isRunning) Log.w(TAG, "Socket accept error: ${e.message}")
+                    }
+                }
+            }
+
+            registerNsdService(profile, publicDiscoverable)
+            startNsdDiscovery(profile)
+            startOfflineUdpDiscovery(profile)
+            internetRelay.startInbox(profile.deviceId)
+            pingKnownFriends(profile)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start local signaling", e)
+            AppDiagnosticsLogger.logError("LocalNetwork", "Failed starting LAN signaling server", e)
+            _isLocalActive.value = false
+        }
+    }
+
+    // =========================================================================
+    // 100% OFFLINE SAME-NETWORK UDP BROADCAST DISCOVERY (ZERO INTERNET REQUIRED)
+    // =========================================================================
+
+    private fun startOfflineUdpDiscovery(myProfile: LocalProfileEntity) {
+        udpListenerJob?.cancel()
+        udpBroadcastJob?.cancel()
+
+        udpListenerJob = scope.launch {
+            try {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(UDP_DISCOVERY_PORT))
+                }
+                udpSocket = sock
+                val buffer = ByteArray(4096)
+                while (isRunning && !sock.isClosed) {
+                    try {
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        sock.receive(packet)
+                        val senderIp = packet.address?.hostAddress ?: continue
+                        val raw = String(packet.data, 0, packet.length, Charsets.UTF_8)
+                        handleIncomingUdpBeacon(raw, senderIp)
+                    } catch (e: Exception) {
+                        if (isRunning) delay(300L)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "UDP discovery listener bind failed: ${e.message}")
+            }
+        }
+
+        udpBroadcastJob = scope.launch {
+            var tick = 0
+            while (isRunning) {
+                try {
+                    val latestProfile = repository.getProfileOnce() ?: myProfile
+                    val settings = repository.settingsFlow.first()
+                    sendSingleUdpBeacon(latestProfile, settings.publicDiscoverable)
+
+                    // Every 5th tick (~12.5s), send lightweight HELLO heartbeat over Internet Relay
+                    // to saved friends not currently seen on LAN so cross-network peers stay Online
+                    if (tick % 5 == 0) {
+                        val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                        val savedFriends = repository.getFriendsOnce()
+                        val livePeers = _discoveredPeers.value
+                        savedFriends.forEach { friend ->
+                            val live = livePeers[friend.friendDeviceId]
+                            val onLan = live != null && live.hostAddress != RELAY_HOST
+                            if (!onLan) {
+                                scope.launch {
+                                    sendSignedEnvelope(
+                                        host = RELAY_HOST,
+                                        port = 0,
+                                        type = SignalType.HELLO,
+                                        profile = latestProfile,
+                                        extra = JSONObject().apply {
+                                            put("listenPort", localPort)
+                                            put("publicDiscoverable", settings.publicDiscoverable)
+                                            put("pairCode", _myPairCode.value)
+                                            put("appVersion", BuildConfig.VERSION_NAME)
+                                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                                            put("githubRepo", repoSlug)
+                                        },
+                                        targetDeviceId = friend.friendDeviceId
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    tick++
+
+                    // Prune stale peers that haven't been heard from in 32s
+                    val now = System.currentTimeMillis()
+                    _discoveredPeers.update { current ->
+                        current.filterValues { now - it.lastSeenAt <= PEER_STALE_TIMEOUT_MS }
+                    }
+
+                    // Prune seen envelope deduplication cache
+                    if (seenEnvelopeSignatures.size > 400) {
+                        seenEnvelopeSignatures.entries.removeIf { now - it.value > 120_000L }
+                    }
+
+                    // Auto-sync any pending offline messages/media/missed-calls to peers currently online
+                    val onlinePeers = _discoveredPeers.value
+                    if (onlinePeers.isNotEmpty()) {
+                        val pendingPeerIds = repository.getPeersWithPendingOutgoingMessages()
+                        pendingPeerIds.forEach { peerId ->
+                            if (onlinePeers.containsKey(peerId)) {
+                                flushPendingForPeer(peerId)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                delay(2500L)
+            }
+        }
+    }
+
+    private suspend fun sendSingleUdpBeacon(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
+        if (localPort <= 0) return
+        try {
+            val pairCode = _myPairCode.value
+            val repoSlug = repository.settingsFlow.first().githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            val canonical = "OURCALL_BEACON|${profile.deviceId}|${profile.username}|$localPort|$publicDiscoverable|$pairCode"
+            val sig = CryptoManager.signPayload(profile.privateKeyBase64, canonical)
+            val json = JSONObject().apply {
+                put("v", 1)
+                put("deviceId", profile.deviceId)
+                put("username", profile.username)
+                put("publicKey", profile.publicKeyBase64)
+                put("tcpPort", localPort)
+                put("publicDiscoverable", publicDiscoverable)
+                put("pairCode", pairCode)
+                put("appVersion", BuildConfig.VERSION_NAME)
+                put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                put("githubRepo", repoSlug)
+                put("sig", sig)
+            }.toString()
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            val targets = PairingCodec.getAllBroadcastAddresses()
+            DatagramSocket().use { sender ->
+                sender.broadcast = true
+                targets.forEach { addr ->
+                    runCatching {
+                        sender.send(DatagramPacket(bytes, bytes.size, addr, UDP_DISCOVERY_PORT))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun handleIncomingUdpBeacon(raw: String, remoteIp: String) {
+        try {
+            val obj = JSONObject(raw)
+            if (obj.optInt("v", 0) != 1) return
+            val senderDeviceId = obj.getString("deviceId")
+            val myProfile = repository.getProfileOnce() ?: return
+            if (senderDeviceId == myProfile.deviceId) return
+
+            val senderUsername = obj.getString("username")
+            val senderPublicKey = obj.getString("publicKey")
+            val senderTcpPort = obj.getInt("tcpPort")
+            val peerPublic = obj.optBoolean("publicDiscoverable", true)
+            val peerCode = obj.optString("pairCode", "")
+            val peerAppVersion = obj.optString("appVersion", "")
+            val peerAppVersionCode = obj.optInt("appVersionCode", 0)
+            val peerGithubRepo = obj.optString("githubRepo", "")
+            val sig = obj.getString("sig")
+
+            val canonical = "OURCALL_BEACON|$senderDeviceId|$senderUsername|$senderTcpPort|$peerPublic|$peerCode"
+            if (!CryptoManager.verifySignature(senderPublicKey, canonical, sig)) return
+
+            val existingFriend = repository.getFriendByDeviceId(senderDeviceId)
+            if (existingFriend != null && senderTcpPort > 0) {
+                repository.updateFriendEndpoint(senderDeviceId, remoteIp, senderTcpPort)
+            }
+            if (peerPublic || existingFriend != null) {
+                recordDiscoveredPeer(
+                    deviceId = senderDeviceId,
+                    username = senderUsername,
+                    publicKey = senderPublicKey,
+                    host = remoteIp,
+                    port = senderTcpPort,
+                    publicDiscoverable = peerPublic,
+                    pairCode = peerCode,
+                    appVersion = peerAppVersion,
+                    appVersionCode = peerAppVersionCode,
+                    githubRepoSlug = peerGithubRepo
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    // =========================================================================
+    // mDNS / NSD SERVICE REGISTRATION & DISCOVERY
+    // =========================================================================
+
+    private fun registerNsdService(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
+        val manager = nsdManager ?: return
+        val deviceHash = CryptoManager.hashDeviceId(profile.deviceId)
+        val serviceInfo = NsdServiceInfo().apply {
+            serviceName = "OurCall_${deviceHash.take(10)}"
+            serviceType = SERVICE_TYPE
+            port = localPort
+            setAttribute("h", deviceHash)
+            setAttribute("p", if (publicDiscoverable) "1" else "0")
+            setAttribute("c", _myPairCode.value)
+        }
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo) {
+                registeredServiceName = info.serviceName
+            }
+            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+            override fun onServiceUnregistered(info: NsdServiceInfo) {}
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+        }
+        registrationListener = listener
+        try {
+            manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterNsd() {
+        val manager = nsdManager ?: return
+        registrationListener?.let {
+            try {
+                manager.unregisterService(it)
+            } catch (_: Exception) {
+            }
+        }
+        registrationListener = null
+    }
+
+    private fun startNsdDiscovery(myProfile: LocalProfileEntity) {
+        val manager = nsdManager ?: return
+        val myHash = CryptoManager.hashDeviceId(myProfile.deviceId)
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onServiceFound(service: NsdServiceInfo) {
+                if (service.serviceName == registeredServiceName) return
+                if (service.serviceName.endsWith(myHash.take(10))) return
+                resolveServiceCompat(manager, service)
+            }
+
+            override fun onServiceLost(service: NsdServiceInfo) {
+                val lostPrefix = service.serviceName
+                    .removePrefix("OurCall_")
+                    .removePrefix("PulseCall_")
+                _discoveredPeers.update { current ->
+                    current.filterValues { !CryptoManager.hashDeviceId(it.deviceId).startsWith(lostPrefix) }
+                }
+            }
+
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+        }
+        discoveryListener = listener
+        try {
+            manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveServiceCompat(manager: NsdManager, service: NsdServiceInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                manager.registerServiceInfoCallback(
+                    service,
+                    resolveExecutor,
+                    object : NsdManager.ServiceInfoCallback {
+                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
+                        override fun onServiceUpdated(info: NsdServiceInfo) {
+                            val host = info.hostAddresses.firstOrNull()?.hostAddress ?: return
+                            if (info.port > 0) onResolvedHost(host, info.port)
+                            try {
+                                manager.unregisterServiceInfoCallback(this)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        override fun onServiceLost() {}
+                        override fun onServiceInfoCallbackUnregistered() {}
+                    }
+                )
+            } catch (_: Exception) {
+            }
+        } else {
+            try {
+                manager.resolveService(service, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        val host = info.host?.hostAddress ?: return
+                        if (info.port > 0) onResolvedHost(host, info.port)
+                    }
+                })
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun stopNsdDiscovery() {
+        val manager = nsdManager ?: return
+        discoveryListener?.let {
+            try {
+                manager.stopServiceDiscovery(it)
+            } catch (_: Exception) {
+            }
+        }
+        discoveryListener = null
+    }
+
+    private fun onResolvedHost(host: String, port: Int) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            sendSignedEnvelope(
+                host = host,
+                port = port,
+                type = SignalType.HELLO,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("listenPort", localPort)
+                    put("publicDiscoverable", settings.publicDiscoverable)
+                    put("pairCode", _myPairCode.value)
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                    put("githubRepo", repoSlug)
+                }
+            )
+            sendSignedEnvelope(
+                host = host,
+                port = port,
+                type = SignalType.RECOVERY_PROBE,
+                profile = profile,
+                extra = JSONObject().apply { put("listenPort", localPort) }
+            )
+        }
+    }
+
+    private fun pingKnownFriends(profile: LocalProfileEntity) {
+        scope.launch {
+            val friends = repository.getFriendsOnce()
+            val settings = repository.settingsFlow.first()
+            val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            friends.forEach { friend ->
+                val host = friend.lastHostAddress
+                if (!host.isNullOrBlank() && friend.lastPort > 0) {
+                    sendSignedEnvelope(
+                        host = host,
+                        port = friend.lastPort,
+                        type = SignalType.HELLO,
+                        profile = profile,
+                        extra = JSONObject().apply {
+                            put("listenPort", localPort)
+                            put("publicDiscoverable", settings.publicDiscoverable)
+                            put("pairCode", _myPairCode.value)
+                            put("appVersion", BuildConfig.VERSION_NAME)
+                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                            put("githubRepo", repoSlug)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // MUTUAL 5-DIGIT CODE & QR PAIRING
+    // =========================================================================
+
+    fun pairByFiveDigitCode(code: String) {
+        val clean = code.trim()
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val match = _discoveredPeers.value.values.firstOrNull { it.pairCode == clean }
+            if (match == null) {
+                _toastEvents.tryEmit("No nearby device found with code $clean. Ensure both phones are open on the same Wi-Fi or scan QR.")
+                return@launch
+            }
+            val sent = sendSignedEnvelope(
+                host = match.hostAddress,
+                port = match.port,
+                type = SignalType.PAIR_HANDSHAKE,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("listenPort", localPort)
+                    put("targetCode", clean)
+                }
+            )
+            if (sent) {
+                repository.upsertFriend(
+                    friendDeviceId = match.deviceId,
+                    username = match.username,
+                    peerPublicKeyBase64 = match.publicKeyBase64,
+                    hostAddress = match.hostAddress,
+                    port = match.port,
+                    pairingSource = "Code paired by you"
+                )
+                _toastEvents.tryEmit("Paired mutually with ${match.username}!")
+            } else {
+                _toastEvents.tryEmit("Could not reach ${match.username}. Check Wi-Fi connection.")
+            }
+        }
+    }
+
+    fun pairBySignedPayload(payload: PairingPayload) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            if (payload.deviceId == profile.deviceId) {
+                _toastEvents.tryEmit("That is your own device QR code.")
+                return@launch
+            }
+            val liveMatch = _discoveredPeers.value[payload.deviceId]
+            val targetHost = liveMatch?.hostAddress?.takeIf { it.isNotBlank() } ?: payload.hostAddress
+            val targetPort = liveMatch?.port?.takeIf { it > 0 } ?: payload.port
+
+            repository.upsertFriend(
+                friendDeviceId = payload.deviceId,
+                username = payload.username,
+                peerPublicKeyBase64 = payload.publicKeyBase64,
+                hostAddress = targetHost,
+                port = targetPort,
+                pairingSource = "Scanned by you"
+            )
+
+            val settings = repository.settingsFlow.first()
+            val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            // Send via BOTH direct LAN TCP (if same network) AND E2EE Internet Relay (for Emulator/different networks)
+            val delivered = sendSignedEnvelope(
+                host = targetHost,
+                port = targetPort,
+                type = SignalType.PAIR_HANDSHAKE,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("listenPort", localPort)
+                    put("targetCode", payload.pairCode)
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                    put("githubRepo", repoSlug)
+                },
+                targetDeviceId = payload.deviceId,
+                preferRelayAlso = true
+            )
+            if (delivered) {
+                _toastEvents.tryEmit("Paired mutually with ${payload.username}!")
+            } else {
+                _toastEvents.tryEmit("Added ${payload.username} locally — waiting for them to come online")
+            }
+        }
+    }
+
+    // =========================================================================
+    // MULTI-USER CALL ROOMS (LAN LOBBY WITH INSTANT ROOM CODE + ROOM QR)
+    // =========================================================================
+
+    fun createRoom() {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val code = PairingCodec.generateFiveDigitCode("room-${System.nanoTime()}")
+            val localIp = PairingCodec.getLocalIpv4Address()
+            val port = localPort.takeIf { it > 0 } ?: 41414
+            val qrUri = PairingCodec.encodeSignedRoomUri(
+                roomCode = code,
+                hostDeviceId = profile.deviceId,
+                hostUsername = profile.username,
+                hostPublicKeyBase64 = profile.publicKeyBase64,
+                privateKeyBase64 = profile.privateKeyBase64,
+                hostAddress = localIp,
+                hostPort = port
+            )
+            val me = RoomParticipant(
+                deviceId = profile.deviceId,
+                username = profile.username,
+                publicKeyBase64 = profile.publicKeyBase64,
+                hostAddress = localIp,
+                port = port
+            )
+            _activeRoom.value = ActiveRoomLobby(
+                roomCode = code,
+                hostDeviceId = profile.deviceId,
+                hostUsername = profile.username,
+                participants = listOf(me),
+                roomQrUri = qrUri
+            )
+            internetRelay.subscribeRoom(code)
+            _toastEvents.tryEmit("Room $code created — share code or tap QR to enlarge")
+        }
+    }
+
+    fun joinRoom(roomCode: String) {
+        val clean = roomCode.trim()
+        if (clean.length < 4) {
+            _toastEvents.tryEmit("Enter a valid Room Code")
+            return
+        }
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val localIp = PairingCodec.getLocalIpv4Address()
+            val port = localPort.takeIf { it > 0 } ?: 41414
+            val qrUri = PairingCodec.encodeSignedRoomUri(
+                roomCode = clean,
+                hostDeviceId = profile.deviceId,
+                hostUsername = profile.username,
+                hostPublicKeyBase64 = profile.publicKeyBase64,
+                privateKeyBase64 = profile.privateKeyBase64,
+                hostAddress = localIp,
+                hostPort = port
+            )
+            val me = RoomParticipant(
+                deviceId = profile.deviceId,
+                username = profile.username,
+                publicKeyBase64 = profile.publicKeyBase64,
+                hostAddress = localIp,
+                port = port
+            )
+            _activeRoom.value = ActiveRoomLobby(
+                roomCode = clean,
+                hostDeviceId = "",
+                hostUsername = "Room $clean",
+                participants = listOf(me),
+                roomQrUri = qrUri
+            )
+            internetRelay.subscribeRoom(clean)
+            val joinExtra = JSONObject().apply {
+                put("roomCode", clean)
+                put("listenPort", localPort)
+            }
+            val targets = collectReachableEndpoints()
+            targets.forEach { (host, targetPort) ->
+                sendSignedEnvelope(
+                    host = host,
+                    port = targetPort,
+                    type = SignalType.ROOM_JOIN,
+                    profile = profile,
+                    extra = joinExtra
+                )
+            }
+            publishRoomEnvelope(clean, SignalType.ROOM_JOIN, profile, joinExtra)
+            _toastEvents.tryEmit("Joined Room $clean — discovering live participants…")
+        }
+    }
+
+    fun joinRoomByQrPayload(payload: RoomQrPayload) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val localIp = PairingCodec.getLocalIpv4Address()
+            val port = localPort.takeIf { it > 0 } ?: 41414
+            val me = RoomParticipant(
+                deviceId = profile.deviceId,
+                username = profile.username,
+                publicKeyBase64 = profile.publicKeyBase64,
+                hostAddress = localIp,
+                port = port
+            )
+            val hostParticipant = if (payload.hostDeviceId != profile.deviceId) {
+                repository.upsertFriend(
+                    friendDeviceId = payload.hostDeviceId,
+                    username = payload.hostUsername,
+                    peerPublicKeyBase64 = payload.hostPublicKeyBase64,
+                    hostAddress = payload.hostAddress,
+                    port = payload.hostPort,
+                    pairingSource = "Joined Room"
+                )
+                RoomParticipant(
+                    deviceId = payload.hostDeviceId,
+                    username = payload.hostUsername,
+                    publicKeyBase64 = payload.hostPublicKeyBase64,
+                    hostAddress = payload.hostAddress,
+                    port = payload.hostPort
+                )
+            } else null
+
+            val qrUri = PairingCodec.encodeSignedRoomUri(
+                roomCode = payload.roomCode,
+                hostDeviceId = profile.deviceId,
+                hostUsername = profile.username,
+                hostPublicKeyBase64 = profile.publicKeyBase64,
+                privateKeyBase64 = profile.privateKeyBase64,
+                hostAddress = localIp,
+                hostPort = port
+            )
+            _activeRoom.value = ActiveRoomLobby(
+                roomCode = payload.roomCode,
+                hostDeviceId = payload.hostDeviceId,
+                hostUsername = payload.hostUsername,
+                participants = listOfNotNull(me, hostParticipant),
+                roomQrUri = qrUri
+            )
+            internetRelay.subscribeRoom(payload.roomCode)
+            if (payload.hostDeviceId != profile.deviceId) {
+                val joinExtra = JSONObject().apply {
+                    put("roomCode", payload.roomCode)
+                    put("listenPort", localPort)
+                }
+                sendSignedEnvelope(
+                    host = payload.hostAddress,
+                    port = payload.hostPort,
+                    type = SignalType.ROOM_JOIN,
+                    profile = profile,
+                    extra = joinExtra,
+                    targetDeviceId = payload.hostDeviceId,
+                    preferRelayAlso = true
+                )
+                publishRoomEnvelope(payload.roomCode, SignalType.ROOM_JOIN, profile, joinExtra)
+            }
+            _toastEvents.tryEmit("Joined Room ${payload.roomCode} via QR!")
+        }
+    }
+
+    fun leaveRoom() {
+        val current = _activeRoom.value ?: return
+        _activeRoom.value = null
+        internetRelay.unsubscribeRoom()
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val leaveExtra = JSONObject().apply { put("roomCode", current.roomCode) }
+            current.participants
+                .filter { it.deviceId != profile.deviceId }
+                .forEach { p ->
+                    sendSignedEnvelope(
+                        host = p.hostAddress,
+                        port = p.port,
+                        type = SignalType.ROOM_LEAVE,
+                        profile = profile,
+                        extra = leaveExtra,
+                        targetDeviceId = p.deviceId
+                    )
+                }
+            publishRoomEnvelope(current.roomCode, SignalType.ROOM_LEAVE, profile, leaveExtra)
+        }
+    }
+
+    private suspend fun collectReachableEndpoints(): List<Pair<String, Int>> {
+        val map = linkedMapOf<String, Pair<String, Int>>()
+        _discoveredPeers.value.values.forEach { map[it.deviceId] = it.hostAddress to it.port }
+        repository.getFriendsOnce().forEach { f ->
+            if (!f.lastHostAddress.isNullOrBlank() && f.lastPort > 0 && f.friendDeviceId !in map) {
+                map[f.friendDeviceId] = f.lastHostAddress to f.lastPort
+            }
+        }
+        return map.values.toList()
+    }
+
+    // =========================================================================
+    // P2P CHAT: TYPING, TEXT, VOICE NOTES, MEDIA & CHUNKED FILE TRANSFERS
+    // =========================================================================
+
+    private suspend fun resolvePeerTarget(peerDeviceId: String): Triple<String, Int, String>? {
+        val friend = repository.getFriendByDeviceId(peerDeviceId)
+        val live = _discoveredPeers.value[peerDeviceId]
+        val pubKey = friend?.publicKeyBase64?.takeIf { it.isNotBlank() } ?: live?.publicKeyBase64.orEmpty()
+        if (live != null && (live.port > 0 || live.hostAddress == RELAY_HOST)) {
+            return Triple(live.hostAddress, live.port, pubKey)
+        }
+        if (friend != null && !friend.lastHostAddress.isNullOrBlank() && (friend.lastPort > 0 || friend.lastHostAddress == RELAY_HOST)) {
+            return Triple(friend.lastHostAddress, friend.lastPort, pubKey)
+        }
+        if (friend != null) {
+            return Triple(RELAY_HOST, 0, pubKey)
+        }
+        return null
+    }
+
+    fun sendTypingStatus(peerDeviceId: String, isTyping: Boolean) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val (host, port, peerPubKey) = resolvePeerTarget(peerDeviceId) ?: return@launch
+            sendPrivateOrSigned(
+                host = host,
+                port = port,
+                targetDeviceId = peerDeviceId,
+                targetPublicKey = peerPubKey,
+                type = SignalType.TYPING_STATUS,
+                profile = profile,
+                extra = JSONObject().apply { put("typing", isTyping) }
+            )
+        }
+    }
+
+    fun sendChatText(peerDeviceId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val msgId = UUID.randomUUID().toString()
+            val isOnline = _discoveredPeers.value.containsKey(peerDeviceId)
+            val createdAt = System.currentTimeMillis()
+            val entity = ChatMessageEntity(
+                messageId = msgId,
+                peerDeviceId = peerDeviceId,
+                senderDeviceId = profile.deviceId,
+                isOutgoing = true,
+                messageType = ChatMessageType.TEXT.name,
+                textContent = trimmed,
+                deliveryStatus = if (isOnline) ChatDeliveryStatus.SENDING.name else ChatDeliveryStatus.WAITING_FOR_ONLINE.name,
+                isUnread = false,
+                createdAt = createdAt
+            )
+            repository.saveChatMessage(entity)
+
+            val target = resolvePeerTarget(peerDeviceId)
+            if (target == null) {
+                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                return@launch
+            }
+
+            val sent = sendPrivateOrSigned(
+                host = target.first,
+                port = target.second,
+                targetDeviceId = peerDeviceId,
+                targetPublicKey = target.third,
+                type = SignalType.CHAT_TEXT,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("messageId", msgId)
+                    put("text", trimmed)
+                    put("createdAt", createdAt)
+                    put("listenPort", localPort)
+                }
+            )
+            repository.updateChatDeliveryStatus(
+                msgId,
+                if (sent) ChatDeliveryStatus.SENT else ChatDeliveryStatus.WAITING_FOR_ONLINE
+            )
+        }
+    }
+
+    fun sendChatMedia(
+        peerDeviceId: String,
+        file: File,
+        messageType: ChatMessageType,
+        mimeType: String,
+        caption: String = "",
+        isViewOnce: Boolean = false,
+        durationSeconds: Long = 0L,
+        viewOnceDurationSeconds: Long = 0L,
+        isVoiceNote: Boolean = (messageType == ChatMessageType.VOICE_NOTE)
+    ) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val msgId = UUID.randomUUID().toString()
+            val totalBytes = file.length().coerceAtLeast(1L)
+            val sanitizedTimer = if (isViewOnce && viewOnceDurationSeconds > 0L) {
+                viewOnceDurationSeconds.coerceAtLeast(2L)
+            } else {
+                0L
+            }
+            val isOnline = _discoveredPeers.value.containsKey(peerDeviceId)
+            val entity = ChatMessageEntity(
+                messageId = msgId,
+                peerDeviceId = peerDeviceId,
+                senderDeviceId = profile.deviceId,
+                isOutgoing = true,
+                messageType = messageType.name,
+                textContent = caption,
+                mediaPath = file.absolutePath,
+                mediaMime = mimeType,
+                fileName = file.name,
+                fileSizeBytes = totalBytes,
+                durationSeconds = durationSeconds,
+                isViewOnce = isViewOnce,
+                deliveryStatus = if (isOnline) ChatDeliveryStatus.SENDING.name else ChatDeliveryStatus.WAITING_FOR_ONLINE.name,
+                isUnread = false,
+                createdAt = System.currentTimeMillis(),
+                isVoiceNote = isVoiceNote,
+                viewOnceDurationSeconds = sanitizedTimer
+            )
+            repository.saveChatMessage(entity)
+
+            val target = resolvePeerTarget(peerDeviceId)
+            if (target == null) {
+                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                return@launch
+            }
+
+            // Always attempt immediate transmission (LAN if known, otherwise Internet Relay)
+            // instead of blocking on local _discoveredPeers heartbeat timing!
+            transmitQueuedMediaMessage(entity, profile, target)
+        }
+    }
+
+    private suspend fun transmitQueuedMediaMessage(
+        entity: ChatMessageEntity,
+        profile: LocalProfileEntity,
+        target: Triple<String, Int, String>
+    ): Boolean {
+        val msgId = entity.messageId
+        val path = entity.mediaPath
+        val file = if (!path.isNullOrBlank()) File(path) else null
+        if (file == null || !file.exists()) {
+            repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.FAILED)
+            return false
+        }
+
+        val isRelayRoute = target.first == RELAY_HOST || target.second <= 0
+        val chunkSize = if (isRelayRoute) RELAY_MEDIA_CHUNK_BYTES else MEDIA_CHUNK_BYTES
+        val totalBytes = file.length().coerceAtLeast(1L)
+        cancelledTransfers.remove(msgId)
+        repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENDING)
+        val totalChunks = ((totalBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
+        _transferProgress.update { it + (msgId to 0.02f) }
+
+        val startOk = sendPrivateOrSigned(
+            host = target.first,
+            port = target.second,
+            targetDeviceId = entity.peerDeviceId,
+            targetPublicKey = target.third,
+            type = SignalType.CHAT_MEDIA_START,
+            profile = profile,
+            extra = JSONObject().apply {
+                put("messageId", msgId)
+                put("messageType", entity.messageType)
+                put("caption", entity.textContent)
+                put("fileName", entity.fileName ?: file.name)
+                put("mime", entity.mediaMime ?: "application/octet-stream")
+                put("totalChunks", totalChunks)
+                put("fileSize", totalBytes)
+                put("durationSeconds", entity.durationSeconds)
+                put("isViewOnce", entity.isViewOnce)
+                put("viewOnceDurationSeconds", entity.viewOnceDurationSeconds)
+                put("isVoiceNote", entity.isVoiceNote)
+                put("createdAt", entity.createdAt)
+                put("listenPort", localPort)
+            }
+        )
+        if (!startOk) {
+            _transferProgress.update { it - msgId }
+            repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+            return false
+        }
+
+        var aborted = false
+        var userCancelled = false
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(chunkSize)
+            var chunkIndex = 0
+            while (true) {
+                if (cancelledTransfers.contains(msgId)) {
+                    aborted = true
+                    userCancelled = true
+                    sendPrivateOrSigned(
+                        host = target.first,
+                        port = target.second,
+                        targetDeviceId = entity.peerDeviceId,
+                        targetPublicKey = target.third,
+                        type = SignalType.CHAT_MEDIA_CANCEL,
+                        profile = profile,
+                        extra = JSONObject().apply { put("messageId", msgId) }
+                    )
+                    break
+                }
+                val read = input.read(buf)
+                if (read <= 0) break
+                val slice = if (read == buf.size) buf else buf.copyOf(read)
+                val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
+                var chunkOk = false
+                val maxAttempts = if (isRelayRoute) 3 else 1
+                for (attempt in 1..maxAttempts) {
+                    chunkOk = sendPrivateOrSigned(
+                        host = target.first,
+                        port = target.second,
+                        targetDeviceId = entity.peerDeviceId,
+                        targetPublicKey = target.third,
+                        type = SignalType.CHAT_MEDIA_CHUNK,
+                        profile = profile,
+                        extra = JSONObject().apply {
+                            put("messageId", msgId)
+                            put("index", chunkIndex)
+                            put("data", encoded)
+                        }
+                    )
+                    if (chunkOk) break
+                    if (attempt < maxAttempts) {
+                        delay(350L * attempt)
+                    }
+                }
+                if (!chunkOk) {
+                    aborted = true
+                    break
+                }
+                chunkIndex++
+                val progress = (chunkIndex.toFloat() / totalChunks.toFloat()).coerceIn(0.05f, 0.98f)
+                _transferProgress.update { it + (msgId to progress) }
+                if (isRelayRoute) {
+                    delay(85L)
+                }
+            }
+        }
+
+        if (aborted) {
+            _transferProgress.update { it - msgId }
+            repository.updateChatDeliveryStatus(
+                msgId,
+                if (userCancelled) ChatDeliveryStatus.FAILED else ChatDeliveryStatus.WAITING_FOR_ONLINE
+            )
+            return false
+        }
+
+        val endOk = sendPrivateOrSigned(
+            host = target.first,
+            port = target.second,
+            targetDeviceId = entity.peerDeviceId,
+            targetPublicKey = target.third,
+            type = SignalType.CHAT_MEDIA_END,
+            profile = profile,
+            extra = JSONObject().apply {
+                put("messageId", msgId)
+                put("listenPort", localPort)
+            }
+        )
+        _transferProgress.update { it - msgId }
+        repository.updateChatDeliveryStatus(
+            msgId,
+            if (endOk) ChatDeliveryStatus.SENT else ChatDeliveryStatus.WAITING_FOR_ONLINE
+        )
+        return endOk
+    }
+
+    /**
+     * Immediately flushes all queued offline messages, media/files (with live upload progress),
+     * and missed call logs to [peerDeviceId] the instant they come online.
+     */
+    fun flushPendingForPeer(peerDeviceId: String) {
+        if (!activeSyncPeers.add(peerDeviceId)) return
+        scope.launch {
+            try {
+                val pending = repository.getPendingOutgoingMessagesForPeer(peerDeviceId)
+                if (pending.isEmpty()) return@launch
+                val target = resolvePeerTarget(peerDeviceId) ?: return@launch
+                val profile = repository.getProfileOnce() ?: return@launch
+
+                for (msg in pending) {
+                    if (cancelledTransfers.contains(msg.messageId)) continue
+                    when (msg.messageType) {
+                        ChatMessageType.TEXT.name -> {
+                            repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.SENDING)
+                            val ok = sendPrivateOrSigned(
+                                host = target.first,
+                                port = target.second,
+                                targetDeviceId = peerDeviceId,
+                                targetPublicKey = target.third,
+                                type = SignalType.CHAT_TEXT,
+                                profile = profile,
+                                extra = JSONObject().apply {
+                                    put("messageId", msg.messageId)
+                                    put("text", msg.textContent)
+                                    put("createdAt", msg.createdAt)
+                                    put("listenPort", localPort)
+                                }
+                            )
+                            if (ok) {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.SENT)
+                            } else {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                                break
+                            }
+                        }
+                        ChatMessageType.CALL_LOG.name -> {
+                            val callId = msg.messageId.removePrefix("call_log_")
+                            val ok = sendPrivateOrSigned(
+                                host = target.first,
+                                port = target.second,
+                                targetDeviceId = peerDeviceId,
+                                targetPublicKey = target.third,
+                                type = SignalType.MISSED_CALL_SYNC,
+                                profile = profile,
+                                extra = JSONObject().apply {
+                                    put("callId", callId)
+                                    put("callType", msg.callType ?: CallType.VIDEO.name)
+                                    put("startedAt", msg.createdAt)
+                                    put("durationSeconds", msg.durationSeconds)
+                                    put("listenPort", localPort)
+                                }
+                            )
+                            if (ok) {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.DELIVERED)
+                            } else {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                                break
+                            }
+                        }
+                        else -> {
+                            val ok = transmitQueuedMediaMessage(msg, profile, target)
+                            if (!ok && !cancelledTransfers.contains(msg.messageId)) {
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Pending queue sync for $peerDeviceId paused: ${e.message}")
+            } finally {
+                activeSyncPeers.remove(peerDeviceId)
+            }
+        }
+    }
+
+    fun cancelMediaTransfer(messageId: String) {
+        cancelledTransfers.add(messageId)
+        _transferProgress.update { it - messageId }
+    }
+
+    /**
+     * Immediately pings a specific peer over LAN/Relay and flushes any queued outgoing messages,
+     * voice notes, files, or profile picture updates when the user opens their chat.
+     */
+    fun pingPeerAndFlush(peerDeviceId: String) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            val target = resolvePeerTarget(peerDeviceId) ?: return@launch
+            val myRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            val myAvatarHash = AvatarStore.getMyAvatarHash(context)
+            sendSignedEnvelope(
+                host = target.first,
+                port = target.second,
+                type = SignalType.HELLO,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("listenPort", localPort)
+                    put("publicDiscoverable", settings.publicDiscoverable)
+                    put("pairCode", _myPairCode.value)
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                    put("githubRepo", myRepoSlug)
+                    put("avatarHash", myAvatarHash)
+                },
+                targetDeviceId = peerDeviceId,
+                preferRelayAlso = true
+            )
+            flushPendingForPeer(peerDeviceId)
+            syncMyAvatarToPeer(peerDeviceId)
+        }
+    }
+
+    /**
+     * Broadcasts our newly uploaded profile photo to all currently online friends immediately.
+     * Offline friends will receive it automatically the instant they come online.
+     */
+    fun broadcastMyAvatarToOnlinePeers() {
+        syncedAvatarHashByPeer.clear()
+        scope.launch {
+            val onlineIds = _discoveredPeers.value.keys.toList()
+            val friendIds = repository.getFriendsOnce().map { it.friendDeviceId }.toSet()
+            onlineIds.filter { it in friendIds }.forEach { peerId ->
+                syncMyAvatarToPeer(peerId)
+            }
+        }
+    }
+
+    private fun syncMyAvatarToPeer(peerDeviceId: String, force: Boolean = false) {
+        val myHash = AvatarStore.getMyAvatarHash(context)
+        if (myHash.isBlank()) return
+        if (!force && syncedAvatarHashByPeer[peerDeviceId] == myHash) return
+        if (!activeAvatarPushPeers.add(peerDeviceId)) return
+
+        scope.launch {
+            try {
+                val bytes = AvatarStore.getMyAvatarBytes(context) ?: return@launch
+                val profile = repository.getProfileOnce() ?: return@launch
+                val target = resolvePeerTarget(peerDeviceId) ?: return@launch
+                val isRelayRoute = target.first == RELAY_HOST || target.second <= 0
+                val chunkSize = if (isRelayRoute) RELAY_MEDIA_CHUNK_BYTES else MEDIA_CHUNK_BYTES
+                val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+
+                val startOk = sendPrivateOrSigned(
+                    host = target.first,
+                    port = target.second,
+                    targetDeviceId = peerDeviceId,
+                    targetPublicKey = target.third,
+                    type = SignalType.AVATAR_SYNC_START,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("avatarHash", myHash)
+                        put("totalChunks", totalChunks)
+                        put("listenPort", localPort)
+                    }
+                )
+                if (!startOk) return@launch
+
+                for (idx in 0 until totalChunks) {
+                    val from = idx * chunkSize
+                    val to = minOf(bytes.size, from + chunkSize)
+                    val slice = bytes.copyOfRange(from, to)
+                    val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
+                    var ok = false
+                    val attempts = if (isRelayRoute) 3 else 1
+                    for (a in 1..attempts) {
+                        ok = sendPrivateOrSigned(
+                            host = target.first,
+                            port = target.second,
+                            targetDeviceId = peerDeviceId,
+                            targetPublicKey = target.third,
+                            type = SignalType.AVATAR_SYNC_CHUNK,
+                            profile = profile,
+                            extra = JSONObject().apply {
+                                put("avatarHash", myHash)
+                                put("index", idx)
+                                put("data", encoded)
+                            }
+                        )
+                        if (ok) break
+                        if (a < attempts) delay(300L * a)
+                    }
+                    if (!ok) return@launch
+                    if (isRelayRoute) delay(80L)
+                }
+
+                val endOk = sendPrivateOrSigned(
+                    host = target.first,
+                    port = target.second,
+                    targetDeviceId = peerDeviceId,
+                    targetPublicKey = target.third,
+                    type = SignalType.AVATAR_SYNC_END,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("avatarHash", myHash)
+                        put("listenPort", localPort)
+                    }
+                )
+                if (endOk) {
+                    syncedAvatarHashByPeer[peerDeviceId] = myHash
+                }
+            } catch (_: Exception) {
+            } finally {
+                activeAvatarPushPeers.remove(peerDeviceId)
+            }
+        }
+    }
+
+    // =========================================================================
+    // FRIEND REQUESTS, RECOVERY & CALL SIGNALING
+    // =========================================================================
+
+    fun triggerRecoveryScan() {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val peers = _discoveredPeers.value.values.toList()
+            if (peers.isEmpty()) {
+                _toastEvents.tryEmit("No online peers detected on local network yet. Ensure both phones are on the same Wi-Fi/hotspot.")
+                return@launch
+            }
+            peers.forEach { peer ->
+                sendSignedEnvelope(
+                    host = peer.hostAddress,
+                    port = peer.port,
+                    type = SignalType.RECOVERY_PROBE,
+                    profile = profile,
+                    extra = JSONObject().apply { put("listenPort", localPort) }
+                )
+            }
+            _toastEvents.tryEmit("Sent encrypted device recovery probe to ${peers.size} online peer(s).")
+        }
+    }
+
+    fun sendFriendRequest(peer: DiscoveredPeer) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val sent = sendSignedEnvelope(
+                host = peer.hostAddress,
+                port = peer.port,
+                type = SignalType.FRIEND_REQUEST,
+                profile = profile,
+                extra = JSONObject().apply { put("listenPort", localPort) }
+            )
+            if (sent) {
+                _toastEvents.tryEmit("Add request sent to ${peer.username}")
+            } else {
+                _toastEvents.tryEmit("${peer.username} appears offline right now")
+            }
+        }
+    }
+
+    fun acceptFriendRequest(request: IncomingFriendRequest) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            repository.upsertFriend(
+                friendDeviceId = request.fromDeviceId,
+                username = request.fromUsername,
+                peerPublicKeyBase64 = request.fromPublicKeyBase64,
+                hostAddress = request.hostAddress,
+                port = request.port,
+                pairingSource = "Local Network"
+            )
+            _incomingFriendRequests.update { list ->
+                list.filterNot { it.fromDeviceId == request.fromDeviceId }
+            }
+            sendSignedEnvelope(
+                host = request.hostAddress,
+                port = request.port,
+                type = SignalType.FRIEND_ACCEPT,
+                profile = profile,
+                extra = JSONObject().apply { put("listenPort", localPort) }
+            )
+            _toastEvents.tryEmit("Connected with ${request.fromUsername} (E2EE Verified)")
+        }
+    }
+
+    fun rejectFriendRequest(request: IncomingFriendRequest) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            _incomingFriendRequests.update { list ->
+                list.filterNot { it.fromDeviceId == request.fromDeviceId }
+            }
+            sendSignedEnvelope(
+                host = request.hostAddress,
+                port = request.port,
+                type = SignalType.FRIEND_REJECT,
+                profile = profile,
+                extra = JSONObject()
+            )
+        }
+    }
+
+    fun sendCallOffer(
+        host: String,
+        port: Int,
+        callId: String,
+        callType: CallType,
+        offerSdp: String,
+        targetDeviceId: String = "",
+        targetPublicKey: String = "",
+        isRejoin: Boolean = false
+    ) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            sendPrivateOrSigned(
+                host = host,
+                port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
+                type = SignalType.CALL_OFFER,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("callId", callId)
+                    put("callType", callType.name)
+                    put("sdp", offerSdp)
+                    put("dtlsFp", CryptoManager.extractDtlsFingerprint(offerSdp))
+                    put("listenPort", localPort)
+                    put("isRejoin", isRejoin)
+                }
+            )
+        }
+    }
+
+    fun sendCallAnswer(
+        host: String,
+        port: Int,
+        callId: String,
+        answerSdp: String,
+        targetDeviceId: String = "",
+        targetPublicKey: String = ""
+    ) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            sendPrivateOrSigned(
+                host = host,
+                port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
+                type = SignalType.CALL_ANSWER,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("callId", callId)
+                    put("sdp", answerSdp)
+                    put("dtlsFp", CryptoManager.extractDtlsFingerprint(answerSdp))
+                }
+            )
+        }
+    }
+
+    fun sendIceCandidate(
+        host: String,
+        port: Int,
+        callId: String,
+        sdpMid: String,
+        sdpMLineIndex: Int,
+        candidateSdp: String,
+        targetDeviceId: String = "",
+        targetPublicKey: String = ""
+    ) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            sendPrivateOrSigned(
+                host = host,
+                port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
+                type = SignalType.CALL_ICE,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("callId", callId)
+                    put("sdpMid", sdpMid)
+                    put("sdpMLineIndex", sdpMLineIndex)
+                    put("candidate", candidateSdp)
+                }
+            )
+        }
+    }
+
+    fun sendCallEnd(
+        host: String,
+        port: Int,
+        callId: String,
+        rejected: Boolean = false,
+        busy: Boolean = false,
+        targetDeviceId: String = "",
+        targetPublicKey: String = ""
+    ) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            sendPrivateOrSigned(
+                host = host,
+                port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
+                type = if (rejected || busy) SignalType.CALL_REJECT else SignalType.CALL_END,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("callId", callId)
+                    put("reason", if (busy) "BUSY" else if (rejected) "REJECTED" else "ENDED")
+                    put("senderUsername", profile.username)
+                }
+            )
+        }
+    }
+
+    /**
+     * Wraps private peer traffic inside a per-connection ECDH + AES-256-GCM encrypted envelope
+     * bound with AAD (`senderId|targetId|envelopeId`) when the peer's pinned public key is known.
+     */
+    private suspend fun sendPrivateOrSigned(
+        host: String,
+        port: Int,
+        targetDeviceId: String,
+        targetPublicKey: String,
+        type: SignalType,
+        profile: LocalProfileEntity,
+        extra: JSONObject
+    ): Boolean {
+        val resolvedPeerKey = targetPublicKey.ifBlank {
+            if (targetDeviceId.isNotBlank()) repository.getFriendByDeviceId(targetDeviceId)?.publicKeyBase64.orEmpty() else ""
+        }
+        if (type in PRIVATE_ENCRYPTED_TYPES && targetDeviceId.isNotBlank() && resolvedPeerKey.isNotBlank()) {
+            return try {
+                val envelopeId = UUID.randomUUID().toString()
+                val inner = JSONObject().apply {
+                    put("innerType", type.name)
+                    put("innerPayload", extra.toString())
+                }.toString()
+                val aad = "${profile.deviceId}|$targetDeviceId|$envelopeId"
+                val ciphertext = CryptoManager.encryptForPeer(
+                    myPrivateKeyBase64 = profile.privateKeyBase64,
+                    peerPublicKeyBase64 = resolvedPeerKey,
+                    plaintext = inner,
+                    aad = aad
+                )
+                sendSignedEnvelope(
+                    host = host,
+                    port = port,
+                    type = SignalType.ENCRYPTED_ENVELOPE,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("envelopeId", envelopeId)
+                        put("targetId", targetDeviceId)
+                        put("ciphertext", ciphertext)
+                        put("listenPort", localPort)
+                    },
+                    targetDeviceId = targetDeviceId
+                )
+            } catch (e: Exception) {
+                AppDiagnosticsLogger.logError("E2EE", "Envelope encryption failed for ${type.name}", e)
+                false
+            }
+        }
+        return sendSignedEnvelope(
+            host = host,
+            port = port,
+            type = type,
+            profile = profile,
+            extra = extra,
+            targetDeviceId = targetDeviceId
+        )
+    }
+
+    private fun buildSignedEnvelopeJson(
+        type: SignalType,
+        profile: LocalProfileEntity,
+        extra: JSONObject
+    ): String {
+        val payloadStr = extra.toString()
+        val canonical = "${type.name}|${profile.deviceId}|${profile.username}|$payloadStr"
+        val signature = CryptoManager.signPayload(profile.privateKeyBase64, canonical)
+        return JSONObject().apply {
+            put("type", type.name)
+            put("deviceId", profile.deviceId)
+            put("username", profile.username)
+            put("publicKey", profile.publicKeyBase64)
+            put("payload", payloadStr)
+            put("signature", signature)
+        }.toString()
+    }
+
+    private fun publishRoomEnvelope(
+        roomCode: String,
+        type: SignalType,
+        profile: LocalProfileEntity,
+        extra: JSONObject
+    ): Boolean {
+        return try {
+            val json = buildSignedEnvelopeJson(type, profile, extra)
+            internetRelay.publishToRoom(roomCode, json)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun sendSignedEnvelope(
+        host: String,
+        port: Int,
+        type: SignalType,
+        profile: LocalProfileEntity,
+        extra: JSONObject,
+        targetDeviceId: String = "",
+        preferRelayAlso: Boolean = false
+    ): Boolean {
+        val envelopeJson = try {
+            buildSignedEnvelopeJson(type, profile, extra)
+        } catch (e: Exception) {
+            Log.d(TAG, "Build ${type.name} envelope failed: ${e.message}")
+            return false
+        }
+
+        var lanSent = false
+        val canTryLan = host.isNotBlank() && host != RELAY_HOST && host != "127.0.0.1" && port > 0
+        if (canTryLan) {
+            lanSent = try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), LAN_CONNECT_TIMEOUT_MS)
+                    socket.soTimeout = SOCKET_TIMEOUT_MS
+                    OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8).use { writer ->
+                        writer.write(envelopeJson)
+                        writer.write("\n")
+                        writer.flush()
+                    }
+                }
+                true
+            } catch (e: Exception) {
+                Log.d(TAG, "LAN send ${type.name} to $host:$port failed: ${e.message}")
+                false
+            }
+        }
+
+        if (lanSent && !preferRelayAlso) {
+            return true
+        }
+
+        val relaySent = if (targetDeviceId.isNotBlank()) {
+            internetRelay.publishToDevice(targetDeviceId, envelopeJson)
+        } else {
+            false
+        }
+        return lanSent || relaySent
+    }
+
+    private suspend fun handleIncomingClient(client: Socket) {
+        try {
+            client.soTimeout = SOCKET_TIMEOUT_MS
+            val remoteHost = client.inetAddress?.hostAddress ?: return
+            val line = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8)).readLine()
+                ?: return
+            processRawEnvelopeLine(line, remoteHost)
+        } catch (e: Exception) {
+            Log.d(TAG, "Incoming client read error: ${e.message}")
+        } finally {
+            try {
+                client.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private suspend fun processRawEnvelopeLine(line: String, remoteHost: String) {
+        try {
+            val obj = JSONObject(line)
+            val outerTypeName = obj.getString("type")
+            val outerType = SignalType.entries.firstOrNull { it.name == outerTypeName } ?: return
+            val senderDeviceId = obj.getString("deviceId")
+            val senderUsername = obj.getString("username")
+            val senderPublicKey = obj.getString("publicKey")
+            val outerPayloadStr = obj.getString("payload")
+            val signature = obj.getString("signature")
+
+            val canonical = "$outerTypeName|$senderDeviceId|$senderUsername|$outerPayloadStr"
+            if (!CryptoManager.verifySignature(senderPublicKey, canonical, signature)) {
+                Log.w(TAG, "Dropped forged/unverified signaling packet from $remoteHost")
+                return
+            }
+
+            // Deduplicate packets that arrive via both LAN TCP and Internet Relay
+            val dedupKey = "${outerTypeName}_${senderDeviceId}_${signature.take(36)}"
+            val nowMs = System.currentTimeMillis()
+            val prevSeen = seenEnvelopeSignatures.putIfAbsent(dedupKey, nowMs)
+            if (prevSeen != null && nowMs - prevSeen < 60_000L) {
+                return
+            }
+            seenEnvelopeSignatures[dedupKey] = nowMs
+
+            val myProfile = repository.getProfileOnce() ?: return
+            if (senderDeviceId == myProfile.deviceId) return
+
+            val outerPayload = JSONObject(outerPayloadStr)
+            val existingFriend = repository.getFriendByDeviceId(senderDeviceId)
+
+            // Unwrap E2EE ENCRYPTED_ENVELOPE if present, verifying against pinned friend key & AAD
+            val type: SignalType
+            val payload: JSONObject
+            val senderPort: Int
+
+            if (outerType == SignalType.ENCRYPTED_ENVELOPE) {
+                val targetId = outerPayload.optString("targetId", "")
+                val envelopeId = outerPayload.optString("envelopeId", "")
+                val ciphertext = outerPayload.optString("ciphertext", "")
+                if (targetId != myProfile.deviceId || ciphertext.isBlank()) return
+
+                // Enforce pinned-key isolation for known friends
+                val pinnedKey = existingFriend?.publicKeyBase64?.takeIf { it.isNotBlank() }
+                if (pinnedKey != null && pinnedKey != senderPublicKey) {
+                    Log.w(TAG, "Dropped encrypted envelope: pinned key mismatch for $senderDeviceId")
+                    AppDiagnosticsLogger.logError("E2EE", "Pinned key mismatch from $senderUsername", details = "Rejected packet from $remoteHost")
+                    return
+                }
+                val aad = "$senderDeviceId|${myProfile.deviceId}|$envelopeId"
+                val decrypted = CryptoManager.decryptFromPeer(
+                    myPrivateKeyBase64 = myProfile.privateKeyBase64,
+                    peerPublicKeyBase64 = pinnedKey ?: senderPublicKey,
+                    encodedCiphertext = ciphertext,
+                    aad = aad
+                ) ?: run {
+                    Log.w(TAG, "Failed to decrypt per-peer envelope from $senderUsername")
+                    return
+                }
+                val innerObj = JSONObject(decrypted)
+                val innerTypeName = innerObj.getString("innerType")
+                type = SignalType.entries.firstOrNull { it.name == innerTypeName } ?: return
+                payload = JSONObject(innerObj.getString("innerPayload"))
+                senderPort = payload.optInt("listenPort", outerPayload.optInt("listenPort", 0))
+            } else {
+                type = outerType
+                payload = outerPayload
+                senderPort = payload.optInt("listenPort", 0)
+            }
+
+            val effectivePort = if (remoteHost == RELAY_HOST) 0 else senderPort
+            if (existingFriend != null) {
+                AvatarStore.registerPeerUsername(senderDeviceId, existingFriend.username)
+                if (effectivePort > 0 || (remoteHost == RELAY_HOST && existingFriend.lastHostAddress.isNullOrBlank())) {
+                    repository.updateFriendEndpoint(senderDeviceId, remoteHost, effectivePort)
+                }
+                // Any verified signed packet from a known friend proves they are online right now!
+                if (type != SignalType.HELLO && type != SignalType.HELLO_ACK &&
+                    type != SignalType.PAIR_HANDSHAKE && type != SignalType.PAIR_HANDSHAKE_ACK
+                ) {
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = existingFriend.username,
+                        publicKey = existingFriend.publicKeyBase64.ifBlank { senderPublicKey },
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true
+                    )
+                }
+            }
+
+            when (type) {
+                SignalType.ENCRYPTED_ENVELOPE -> return
+
+                SignalType.HELLO -> {
+                    val peerPublic = payload.optBoolean("publicDiscoverable", true)
+                    val peerCode = payload.optString("pairCode", "")
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
+                    val peerAvatarHash = payload.optString("avatarHash", "")
+                    if (peerPublic || existingFriend != null) {
+                        recordDiscoveredPeer(
+                            deviceId = senderDeviceId,
+                            username = senderUsername,
+                            publicKey = senderPublicKey,
+                            host = remoteHost,
+                            port = effectivePort,
+                            publicDiscoverable = peerPublic,
+                            pairCode = peerCode,
+                            appVersion = peerAppVersion,
+                            appVersionCode = peerAppVersionCode,
+                            githubRepoSlug = peerGithubRepo
+                        )
+                    }
+                    if (existingFriend != null && peerAvatarHash.isNotBlank() &&
+                        AvatarStore.getPeerAvatarHash(context, senderDeviceId) != peerAvatarHash
+                    ) {
+                        sendPrivateOrSigned(
+                            host = remoteHost,
+                            port = effectivePort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
+                            type = SignalType.AVATAR_REQUEST,
+                            profile = myProfile,
+                            extra = JSONObject().apply { put("listenPort", localPort) }
+                        )
+                    }
+                    val mySettings = repository.settingsFlow.first()
+                    val myRepoSlug = mySettings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                    if ((mySettings.publicDiscoverable || existingFriend != null) && (senderPort > 0 || remoteHost == RELAY_HOST)) {
+                        sendSignedEnvelope(
+                            host = remoteHost,
+                            port = effectivePort,
+                            type = SignalType.HELLO_ACK,
+                            profile = myProfile,
+                            extra = JSONObject().apply {
+                                put("listenPort", localPort)
+                                put("publicDiscoverable", mySettings.publicDiscoverable)
+                                put("pairCode", _myPairCode.value)
+                                put("appVersion", BuildConfig.VERSION_NAME)
+                                put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                                put("githubRepo", myRepoSlug)
+                                put("avatarHash", AvatarStore.getMyAvatarHash(context))
+                            },
+                            targetDeviceId = senderDeviceId
+                        )
+                    }
+                }
+
+                SignalType.HELLO_ACK -> {
+                    val peerPublic = payload.optBoolean("publicDiscoverable", true)
+                    val peerCode = payload.optString("pairCode", "")
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
+                    val peerAvatarHash = payload.optString("avatarHash", "")
+                    if (peerPublic || existingFriend != null) {
+                        recordDiscoveredPeer(
+                            deviceId = senderDeviceId,
+                            username = senderUsername,
+                            publicKey = senderPublicKey,
+                            host = remoteHost,
+                            port = effectivePort,
+                            publicDiscoverable = peerPublic,
+                            pairCode = peerCode,
+                            appVersion = peerAppVersion,
+                            appVersionCode = peerAppVersionCode,
+                            githubRepoSlug = peerGithubRepo
+                        )
+                    }
+                    if (existingFriend != null && peerAvatarHash.isNotBlank() &&
+                        AvatarStore.getPeerAvatarHash(context, senderDeviceId) != peerAvatarHash
+                    ) {
+                        sendPrivateOrSigned(
+                            host = remoteHost,
+                            port = effectivePort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
+                            type = SignalType.AVATAR_REQUEST,
+                            profile = myProfile,
+                            extra = JSONObject().apply { put("listenPort", localPort) }
+                        )
+                    }
+                }
+
+                SignalType.PAIR_HANDSHAKE -> {
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
+                    repository.upsertFriend(
+                        friendDeviceId = senderDeviceId,
+                        username = senderUsername,
+                        peerPublicKeyBase64 = senderPublicKey,
+                        hostAddress = remoteHost,
+                        port = effectivePort,
+                        pairingSource = "Scanned your QR / Code"
+                    )
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = senderUsername,
+                        publicKey = senderPublicKey,
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true,
+                        appVersion = peerAppVersion,
+                        appVersionCode = peerAppVersionCode,
+                        githubRepoSlug = peerGithubRepo
+                    )
+                    val mySettings = repository.settingsFlow.first()
+                    val myRepoSlug = mySettings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                    sendSignedEnvelope(
+                        host = remoteHost,
+                        port = effectivePort,
+                        type = SignalType.PAIR_HANDSHAKE_ACK,
+                        profile = myProfile,
+                        extra = JSONObject().apply {
+                            put("listenPort", localPort)
+                            put("appVersion", BuildConfig.VERSION_NAME)
+                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                            put("githubRepo", myRepoSlug)
+                        },
+                        targetDeviceId = senderDeviceId,
+                        preferRelayAlso = true
+                    )
+                    _toastEvents.tryEmit("$senderUsername paired with your device!")
+                }
+
+                SignalType.PAIR_HANDSHAKE_ACK -> {
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
+                    repository.upsertFriend(
+                        friendDeviceId = senderDeviceId,
+                        username = senderUsername,
+                        peerPublicKeyBase64 = senderPublicKey,
+                        hostAddress = remoteHost,
+                        port = effectivePort
+                    )
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = senderUsername,
+                        publicKey = senderPublicKey,
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true,
+                        appVersion = peerAppVersion,
+                        appVersionCode = peerAppVersionCode,
+                        githubRepoSlug = peerGithubRepo
+                    )
+                    _toastEvents.tryEmit("$senderUsername is now connected!")
+                }
+
+                SignalType.FRIEND_REQUEST -> {
+                    val mySettings = repository.settingsFlow.first()
+                    if (!mySettings.publicDiscoverable && existingFriend == null) {
+                        if (senderPort > 0) {
+                            sendSignedEnvelope(remoteHost, senderPort, SignalType.FRIEND_REJECT, myProfile, JSONObject())
+                        }
+                        return
+                    }
+                    if (existingFriend != null) {
+                        if (senderPort > 0) {
+                            sendSignedEnvelope(
+                                remoteHost,
+                                senderPort,
+                                SignalType.FRIEND_ACCEPT,
+                                myProfile,
+                                JSONObject().apply { put("listenPort", localPort) }
+                            )
+                        }
+                        return
+                    }
+                    val req = IncomingFriendRequest(
+                        fromDeviceId = senderDeviceId,
+                        fromUsername = senderUsername,
+                        fromPublicKeyBase64 = senderPublicKey,
+                        hostAddress = remoteHost,
+                        port = senderPort
+                    )
+                    _incomingFriendRequests.update { list ->
+                        list.filterNot { it.fromDeviceId == senderDeviceId } + req
+                    }
+                }
+
+                SignalType.FRIEND_ACCEPT -> {
+                    repository.upsertFriend(
+                        friendDeviceId = senderDeviceId,
+                        username = senderUsername,
+                        peerPublicKeyBase64 = senderPublicKey,
+                        hostAddress = remoteHost,
+                        port = senderPort,
+                        pairingSource = "Local Network"
+                    )
+                    _toastEvents.tryEmit("$senderUsername accepted your add request!")
+                }
+
+                SignalType.FRIEND_REJECT -> {
+                    _toastEvents.tryEmit("$senderUsername declined your add request")
+                }
+
+                SignalType.ROOM_JOIN -> {
+                    val roomCode = payload.optString("roomCode", "")
+                    val current = _activeRoom.value ?: return
+                    if (current.roomCode != roomCode) return
+                    val joiner = RoomParticipant(
+                        deviceId = senderDeviceId,
+                        username = senderUsername,
+                        publicKeyBase64 = senderPublicKey,
+                        hostAddress = remoteHost,
+                        port = senderPort
+                    )
+                    val updatedList = (current.participants.filterNot { it.deviceId == senderDeviceId } + joiner)
+                    val updatedRoom = current.copy(participants = updatedList)
+                    _activeRoom.value = updatedRoom
+
+                    repository.upsertFriend(
+                        friendDeviceId = senderDeviceId,
+                        username = senderUsername,
+                        peerPublicKeyBase64 = senderPublicKey,
+                        hostAddress = remoteHost,
+                        port = effectivePort,
+                        pairingSource = "Joined Room"
+                    )
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = senderUsername,
+                        publicKey = senderPublicKey,
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true
+                    )
+
+                    val rosterArr = JSONArray()
+                    updatedList.forEach { p ->
+                        rosterArr.put(
+                            JSONObject().apply {
+                                put("deviceId", p.deviceId)
+                                put("username", p.username)
+                                put("publicKey", p.publicKeyBase64)
+                                put("host", p.hostAddress)
+                                put("port", p.port)
+                            }
+                        )
+                    }
+                    sendSignedEnvelope(
+                        host = remoteHost,
+                        port = effectivePort,
+                        type = SignalType.ROOM_ROSTER,
+                        profile = myProfile,
+                        extra = JSONObject().apply {
+                            put("roomCode", roomCode)
+                            put("roster", rosterArr)
+                        },
+                        targetDeviceId = senderDeviceId,
+                        preferRelayAlso = true
+                    )
+                }
+
+                SignalType.ROOM_ROSTER -> {
+                    val roomCode = payload.optString("roomCode", "")
+                    val current = _activeRoom.value ?: return
+                    if (current.roomCode != roomCode) return
+                    val arr = payload.optJSONArray("roster") ?: return
+                    val merged = current.participants.associateBy { it.deviceId }.toMutableMap()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        val p = RoomParticipant(
+                            deviceId = item.getString("deviceId"),
+                            username = item.getString("username"),
+                            publicKeyBase64 = item.getString("publicKey"),
+                            hostAddress = item.getString("host"),
+                            port = item.getInt("port")
+                        )
+                        merged[p.deviceId] = p
+                        if (p.deviceId != myProfile.deviceId) {
+                            repository.upsertFriend(
+                                friendDeviceId = p.deviceId,
+                                username = p.username,
+                                peerPublicKeyBase64 = p.publicKeyBase64,
+                                hostAddress = p.hostAddress,
+                                port = p.port,
+                                pairingSource = "Joined Room"
+                            )
+                        }
+                    }
+                    _activeRoom.value = current.copy(participants = merged.values.toList())
+                }
+
+                SignalType.ROOM_LEAVE -> {
+                    val roomCode = payload.optString("roomCode", "")
+                    _activeRoom.update { cur ->
+                        if (cur != null && cur.roomCode == roomCode) {
+                            cur.copy(participants = cur.participants.filterNot { it.deviceId == senderDeviceId })
+                        } else cur
+                    }
+                }
+
+                SignalType.TYPING_STATUS -> {
+                    val typing = payload.optBoolean("typing", false)
+                    _typingPeers.update { current ->
+                        if (typing) current + senderDeviceId else current - senderDeviceId
+                    }
+                    if (typing) {
+                        scope.launch {
+                            delay(5000L)
+                            _typingPeers.update { it - senderDeviceId }
+                        }
+                    }
+                }
+
+                SignalType.CHAT_TEXT -> {
+                    val msgId = payload.getString("messageId")
+                    val text = payload.getString("text")
+                    val createdAt = payload.optLong("createdAt", System.currentTimeMillis())
+                    val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                    val alreadyExists = repository.getChatMessageById(msgId) != null
+                    if (!alreadyExists) {
+                        val entity = ChatMessageEntity(
+                            messageId = msgId,
+                            peerDeviceId = senderDeviceId,
+                            senderDeviceId = senderDeviceId,
+                            isOutgoing = false,
+                            messageType = ChatMessageType.TEXT.name,
+                            textContent = text,
+                            deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                            isUnread = !isChatCurrentlyOpen,
+                            createdAt = createdAt
+                        )
+                        repository.saveChatMessage(entity)
+                    }
+                    _typingPeers.update { it - senderDeviceId }
+
+                    if (senderPort > 0 || remoteHost == RELAY_HOST) {
+                        sendPrivateOrSigned(
+                            host = remoteHost,
+                            port = effectivePort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
+                            type = SignalType.CHAT_DELIVERED,
+                            profile = myProfile,
+                            extra = JSONObject().apply { put("messageId", msgId) }
+                        )
+                    }
+                    if (!alreadyExists && !isChatCurrentlyOpen) {
+                        CallNotificationManager.showChatMessageNotification(
+                            context = context,
+                            peerDeviceId = senderDeviceId,
+                            peerUsername = existingFriend?.username ?: senderUsername,
+                            previewText = text
+                        )
+                    }
+                }
+
+                SignalType.CHAT_DELIVERED -> {
+                    val msgId = payload.optString("messageId", "")
+                    if (msgId.isNotBlank()) {
+                        repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.DELIVERED)
+                    }
+                }
+
+                SignalType.MISSED_CALL_SYNC -> {
+                    val callId = payload.optString("callId", "")
+                    if (callId.isBlank()) return
+                    val callType = CallType.entries.firstOrNull { it.name == payload.optString("callType") }
+                        ?: CallType.VIDEO
+                    val startedAt = payload.optLong("startedAt", System.currentTimeMillis())
+                    val durationSeconds = payload.optLong("durationSeconds", 0L)
+                    val logId = "call_log_$callId"
+                    val alreadyExists = repository.getChatMessageById(logId) != null
+                    if (!alreadyExists) {
+                        val peerName = existingFriend?.username ?: senderUsername
+                        val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                        repository.recordCall(
+                            callId = callId,
+                            friendDeviceId = senderDeviceId,
+                            friendUsername = peerName,
+                            callType = callType,
+                            direction = CallDirection.INCOMING,
+                            status = CallStatus.MISSED,
+                            startedAt = startedAt,
+                            durationSeconds = durationSeconds,
+                            pendingPeerSync = false,
+                            isUnreadLog = !isChatCurrentlyOpen
+                        )
+                        if (!isChatCurrentlyOpen) {
+                            CallNotificationManager.showChatMessageNotification(
+                                context = context,
+                                peerDeviceId = senderDeviceId,
+                                peerUsername = peerName,
+                                previewText = if (callType == CallType.VIDEO) "Missed video call" else "Missed voice call"
+                            )
+                        }
+                    }
+                }
+
+                SignalType.CHAT_MEDIA_START -> {
+                    val msgId = payload.getString("messageId")
+                    val mType = ChatMessageType.entries.firstOrNull { it.name == payload.optString("messageType") }
+                        ?: ChatMessageType.FILE
+                    incomingMediaBuffers[msgId] = IncomingMediaBuffer(
+                        messageId = msgId,
+                        peerDeviceId = senderDeviceId,
+                        senderUsername = existingFriend?.username ?: senderUsername,
+                        messageType = mType,
+                        caption = payload.optString("caption", ""),
+                        fileName = payload.optString("fileName", "attachment"),
+                        mime = payload.optString("mime", "application/octet-stream"),
+                        totalChunks = payload.optInt("totalChunks", 1).coerceAtLeast(1),
+                        durationSeconds = payload.optLong("durationSeconds", 0L),
+                        isViewOnce = payload.optBoolean("isViewOnce", false),
+                        viewOnceDurationSeconds = payload.optLong("viewOnceDurationSeconds", 0L),
+                        isVoiceNote = payload.optBoolean("isVoiceNote", mType == ChatMessageType.VOICE_NOTE)
+                    )
+                    _transferProgress.update { it + (msgId to 0.05f) }
+                }
+
+                SignalType.CHAT_MEDIA_CHUNK -> {
+                    val msgId = payload.getString("messageId")
+                    val idx = payload.getInt("index")
+                    val data = Base64.decode(payload.getString("data"), Base64.NO_WRAP)
+                    val buffer = incomingMediaBuffers[msgId] ?: return
+                    if (buffer.peerDeviceId != senderDeviceId) return
+                    buffer.chunks[idx] = data
+                    val pct = (buffer.chunks.size.toFloat() / buffer.totalChunks.toFloat()).coerceIn(0.05f, 0.98f)
+                    _transferProgress.update { it + (msgId to pct) }
+                }
+
+                SignalType.CHAT_MEDIA_CANCEL -> {
+                    val msgId = payload.optString("messageId", "")
+                    incomingMediaBuffers.remove(msgId)
+                    _transferProgress.update { it - msgId }
+                }
+
+                SignalType.CHAT_MEDIA_END -> {
+                    val msgId = payload.getString("messageId")
+                    val buffer = incomingMediaBuffers.remove(msgId) ?: return
+                    if (buffer.peerDeviceId != senderDeviceId) return
+                    _transferProgress.update { it - msgId }
+
+                    val alreadyExists = repository.getChatMessageById(msgId) != null
+                    if (!alreadyExists) {
+                        val out = ByteArrayOutputStream()
+                        for (i in 0 until buffer.totalChunks) {
+                            buffer.chunks[i]?.let { out.write(it) }
+                        }
+                        val bytes = out.toByteArray()
+                        val ext = when {
+                            buffer.mime.equals("image/gif", ignoreCase = true) -> "gif"
+                            buffer.messageType == ChatMessageType.IMAGE -> "jpg"
+                            buffer.messageType == ChatMessageType.VIDEO -> "mp4"
+                            buffer.messageType == ChatMessageType.VOICE_NOTE -> "m4a"
+                            buffer.messageType == ChatMessageType.AUDIO -> "mp3"
+                            else -> "bin"
+                        }
+                        // Strictly isolated per-peer subfolder!
+                        val savedFile = ChatMediaStorage.saveBytesToPrivateFile(
+                            context = context,
+                            bytes = bytes,
+                            fileName = buffer.fileName,
+                            fallbackExt = ext,
+                            peerId = senderDeviceId
+                        )
+
+                        val mySettings = repository.settingsFlow.first()
+                        if (mySettings.saveChatMediaToGallery && !buffer.isViewOnce) {
+                            ChatMediaStorage.saveFileToPublicGallery(context, savedFile, buffer.mime)
+                        }
+
+                        val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                        val entity = ChatMessageEntity(
+                            messageId = msgId,
+                            peerDeviceId = senderDeviceId,
+                            senderDeviceId = senderDeviceId,
+                            isOutgoing = false,
+                            messageType = buffer.messageType.name,
+                            textContent = buffer.caption,
+                            mediaPath = savedFile.absolutePath,
+                            mediaMime = buffer.mime,
+                            fileName = buffer.fileName,
+                            fileSizeBytes = savedFile.length(),
+                            durationSeconds = buffer.durationSeconds,
+                            isViewOnce = buffer.isViewOnce,
+                            deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                            isUnread = !isChatCurrentlyOpen,
+                            createdAt = System.currentTimeMillis(),
+                            isVoiceNote = buffer.isVoiceNote,
+                            viewOnceDurationSeconds = buffer.viewOnceDurationSeconds
+                        )
+                        repository.saveChatMessage(entity)
+
+                        if (!isChatCurrentlyOpen) {
+                            val label = when {
+                                buffer.isViewOnce && buffer.messageType == ChatMessageType.FILE -> "One-click file"
+                                buffer.isViewOnce -> "View-once media"
+                                buffer.mime.equals("image/gif", ignoreCase = true) -> "GIF"
+                                buffer.messageType == ChatMessageType.IMAGE -> "Photo"
+                                buffer.messageType == ChatMessageType.VIDEO -> "Video"
+                                buffer.isVoiceNote || buffer.messageType == ChatMessageType.VOICE_NOTE -> "Voice note"
+                                buffer.messageType == ChatMessageType.AUDIO -> "Audio track"
+                                else -> "File: ${buffer.fileName}"
+                            }
+                            CallNotificationManager.showChatMessageNotification(
+                                context = context,
+                                peerDeviceId = senderDeviceId,
+                                peerUsername = buffer.senderUsername,
+                                previewText = label
+                            )
+                        }
+                    }
+
+                    if (senderPort > 0 || remoteHost == RELAY_HOST) {
+                        sendPrivateOrSigned(
+                            host = remoteHost,
+                            port = effectivePort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
+                            type = SignalType.CHAT_DELIVERED,
+                            profile = myProfile,
+                            extra = JSONObject().apply { put("messageId", msgId) }
+                        )
+                    }
+                }
+
+                SignalType.RECOVERY_PROBE -> {
+                    val rawBundle = repository.buildRecoveryBundleIfMatched(
+                        probeDeviceId = senderDeviceId,
+                        probeUsername = senderUsername,
+                        probeNewPublicKey = senderPublicKey
+                    ) ?: return
+                    if (senderPort > 0) {
+                        val encryptedBundle = CryptoManager.encryptForPeer(
+                            myPrivateKeyBase64 = myProfile.privateKeyBase64,
+                            peerPublicKeyBase64 = senderPublicKey,
+                            plaintext = rawBundle,
+                            aad = "pulsecall-recovery"
+                        )
+                        sendSignedEnvelope(
+                            host = remoteHost,
+                            port = senderPort,
+                            type = SignalType.RECOVERY_BUNDLE,
+                            profile = myProfile,
+                            extra = JSONObject().apply {
+                                put("ciphertext", encryptedBundle)
+                                put("listenPort", localPort)
+                            }
+                        )
+                    }
+                }
+
+                SignalType.RECOVERY_BUNDLE -> {
+                    val ciphertext = payload.optString("ciphertext", "")
+                    if (ciphertext.isBlank()) return
+                    val plaintext = CryptoManager.decryptFromPeer(
+                        myPrivateKeyBase64 = myProfile.privateKeyBase64,
+                        peerPublicKeyBase64 = senderPublicKey,
+                        encodedCiphertext = ciphertext,
+                        aad = "pulsecall-recovery"
+                    ) ?: return
+                    val restored = repository.ingestRecoveryBundle(plaintext, remoteHost, senderPort)
+                    if (restored != null) {
+                        val (friendName, callCount) = restored
+                        _toastEvents.tryEmit("Recovered friendship with $friendName and $callCount call record(s)!")
+                    }
+                }
+
+                SignalType.CALL_OFFER -> {
+                    if (existingFriend == null) {
+                        if (senderPort > 0 || remoteHost == RELAY_HOST) {
+                            sendSignedEnvelope(
+                                host = remoteHost,
+                                port = effectivePort,
+                                type = SignalType.CALL_REJECT,
+                                profile = myProfile,
+                                extra = JSONObject().apply {
+                                    put("callId", payload.optString("callId"))
+                                    put("reason", "REJECTED")
+                                    put("senderUsername", myProfile.username)
+                                },
+                                targetDeviceId = senderDeviceId
+                            )
+                        }
+                        return
+                    }
+                    if (existingFriend.publicKeyBase64.isNotBlank() &&
+                        existingFriend.publicKeyBase64 != senderPublicKey
+                    ) {
+                        Log.w(TAG, "Rejected call offer: public key mismatch for ${existingFriend.username}")
+                        return
+                    }
+                    val callId = payload.getString("callId")
+                    val callType = CallType.entries.firstOrNull { it.name == payload.optString("callType") }
+                        ?: CallType.VIDEO
+                    val sdp = payload.getString("sdp")
+                    val dtlsFp = payload.optString("dtlsFp", CryptoManager.extractDtlsFingerprint(sdp))
+                    val isRejoin = payload.optBoolean("isRejoin", false)
+                    _incomingCallOffers.tryEmit(
+                        IncomingLanCallOffer(
+                            callId = callId,
+                            callType = callType,
+                            callerDeviceId = senderDeviceId,
+                            callerUsername = existingFriend.username,
+                            callerPublicKeyBase64 = senderPublicKey,
+                            callerHost = remoteHost,
+                            callerPort = effectivePort,
+                            offerSdp = sdp,
+                            dtlsFingerprint = dtlsFp,
+                            isRejoin = isRejoin
+                        )
+                    )
+                }
+
+                SignalType.CALL_ANSWER -> {
+                    val callId = payload.getString("callId")
+                    val sdp = payload.getString("sdp")
+                    _remoteCallAnswers.tryEmit(callId to sdp)
+                }
+
+                SignalType.CALL_ICE -> {
+                    val callId = payload.getString("callId")
+                    val sdpMid = payload.getString("sdpMid")
+                    val sdpMLineIndex = payload.getInt("sdpMLineIndex")
+                    val candidate = payload.getString("candidate")
+                    _remoteIceCandidates.tryEmit(Triple("$callId|$sdpMid", candidate, sdpMLineIndex))
+                }
+
+                SignalType.CALL_REJECT -> {
+                    val reason = payload.optString("reason", "REJECTED")
+                    val endedBy = payload.optString("senderUsername", existingFriend?.username ?: senderUsername)
+                    _remoteCallEnded.tryEmit(payload.optString("callId") to "$reason|$endedBy")
+                }
+
+                SignalType.CALL_END -> {
+                    val endedBy = payload.optString("senderUsername", existingFriend?.username ?: senderUsername)
+                    _remoteCallEnded.tryEmit(payload.optString("callId") to "ENDED|$endedBy")
+                }
+
+                SignalType.AVATAR_REQUEST -> {
+                    if (existingFriend != null) {
+                        syncMyAvatarToPeer(senderDeviceId, force = true)
+                    }
+                }
+
+                SignalType.AVATAR_SYNC_START -> {
+                    if (existingFriend == null) return
+                    val hash = payload.optString("avatarHash", "")
+                    val total = payload.optInt("totalChunks", 1).coerceIn(1, 256)
+                    if (hash.isNotBlank() && AvatarStore.getPeerAvatarHash(context, senderDeviceId) == hash) {
+                        return
+                    }
+                    incomingAvatarBuffers[senderDeviceId] = IncomingAvatarBuffer(
+                        peerDeviceId = senderDeviceId,
+                        avatarHash = hash,
+                        totalChunks = total
+                    )
+                }
+
+                SignalType.AVATAR_SYNC_CHUNK -> {
+                    val buf = incomingAvatarBuffers[senderDeviceId] ?: return
+                    val hash = payload.optString("avatarHash", "")
+                    if (buf.avatarHash.isNotBlank() && hash != buf.avatarHash) return
+                    val idx = payload.optInt("index", -1)
+                    if (idx !in 0 until buf.totalChunks) return
+                    val data = Base64.decode(payload.optString("data", ""), Base64.NO_WRAP)
+                    buf.chunks[idx] = data
+                }
+
+                SignalType.AVATAR_SYNC_END -> {
+                    val buf = incomingAvatarBuffers.remove(senderDeviceId) ?: return
+                    if (buf.chunks.size < buf.totalChunks) return
+                    val out = ByteArrayOutputStream()
+                    for (i in 0 until buf.totalChunks) {
+                        buf.chunks[i]?.let { out.write(it) }
+                    }
+                    AvatarStore.savePeerAvatarBytes(
+                        context = context,
+                        peerDeviceId = senderDeviceId,
+                        expectedHash = buf.avatarHash,
+                        bytes = out.toByteArray()
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "Failed to process incoming packet: ${e.message}")
+        }
+    }
+
+    private fun recordDiscoveredPeer(
+        deviceId: String,
+        username: String,
+        publicKey: String,
+        host: String,
+        port: Int,
+        publicDiscoverable: Boolean,
+        pairCode: String = "",
+        appVersion: String = "",
+        appVersionCode: Int = 0,
+        githubRepoSlug: String = ""
+    ) {
+        val isRelay = host == RELAY_HOST
+        if (!isRelay && port <= 0) return
+        val now = System.currentTimeMillis()
+        AvatarStore.registerPeerUsername(deviceId, username)
+        _discoveredPeers.update { current ->
+            val prev = current[deviceId]
+            // Prefer keeping a fresh direct LAN IP over a relay route when both are available
+            val keepPrevLan = isRelay && prev != null && prev.hostAddress != RELAY_HOST &&
+                prev.port > 0 && (now - prev.lastSeenAt) < 12_000L
+            current + (deviceId to DiscoveredPeer(
+                deviceId = deviceId,
+                username = username,
+                publicKeyBase64 = publicKey,
+                hostAddress = if (keepPrevLan) prev!!.hostAddress else host,
+                port = if (keepPrevLan) prev!!.port else port,
+                publicDiscoverable = publicDiscoverable,
+                pairCode = pairCode.ifBlank { prev?.pairCode.orEmpty() },
+                lastSeenAt = now,
+                appVersion = appVersion.ifBlank { prev?.appVersion.orEmpty() },
+                appVersionCode = if (appVersionCode > 0) appVersionCode else (prev?.appVersionCode ?: 0),
+                githubRepoSlug = githubRepoSlug.ifBlank { prev?.githubRepoSlug.orEmpty() }
+            ))
+        }
+        // Immediately flush any queued offline messages, media/files, missed calls, and profile photo to this peer!
+        flushPendingForPeer(deviceId)
+        syncMyAvatarToPeer(deviceId)
+    }
+}

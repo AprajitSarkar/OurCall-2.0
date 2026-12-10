@@ -1,0 +1,61 @@
+<resources>
+    <string name="app_name">OurCall</string>
+    <string name="splash_tagline">End-to-End Encrypted</string>
+    <string name="onboarding_title">Welcome to OurCall</string>
+    <string name="onboarding_subtitle">Private 1-to-1 video and voice calls directly between phones. No servers, no accounts, no tracking.</string>
+    <string name="username_label">Username</string>
+    <string name="username_placeholder">Choose a username</string>
+    <string name="username_hint">3–24 letters, numbers, or underscores</string>
+    <string name="username_continue">Get Started</string>
+    <string name="error_username_invalid">Use 3–24 letters, numbers, or underscores.</string>
+
+    <string name="tab_friends">Friends</string>
+    <string name="tab_calls">Calls</string>
+    <string name="tab_connect">QR &amp; Pair</string>
+    <string name="tab_settings">Settings</string>
+
+    <string name="status_e2ee_ready">Encrypted • Wi-Fi Ready</string>
+    <string name="status_e2ee_invite_only">Encrypted • Invite Only</string>
+    <string name="search_peers_hint">Search friends or nearby usernames…</string>
+    <string name="empty_friends_title">No friends yet</string>
+    <string name="empty_friends_body">Search a username on the same Wi-Fi, or pair anywhere with a QR Invite Code.</string>
+    <string name="empty_calls_title">No recent calls</string>
+    <string name="empty_calls_body">Your call history lives only on your phone and your friend\'s phone.</string>
+
+    <string name="action_voice_call">Voice Call</string>
+    <string name="action_video_call">Video Call</string>
+    <string name="action_add_friend">Add</string>
+    <string name="action_accept">Accept</string>
+    <string name="action_reject">Decline</string>
+    <string name="action_decline">Decline</string>
+    <string name="action_end_call">End Call</string>
+    <string name="action_mute">Mute</string>
+    <string name="action_unmute">Unmute</string>
+    <string name="action_speaker">Speaker</string>
+    <string name="action_switch_camera">Flip Camera</string>
+    <string name="action_audio_devices">Audio Devices</string>
+
+    <string name="friend_request_title">Friend Request</string>
+    <string name="friend_request_body">%1$s searched your username and wants to connect privately.</string>
+
+    <string name="incoming_video_call">Incoming Video Call</string>
+    <string name="incoming_audio_call">Incoming Voice Call</string>
+    <string name="ongoing_call_channel_name">Ongoing Calls</string>
+    <string name="incoming_call_channel_name">Incoming Calls</string>
+
+    <string name="safety_code_title">Safety Number</string>
+    <string name="safety_code_desc">If these digits match on %1$s\'s phone, your 1-to-1 connection is mathematically verified end-to-end.</string>
+
+    <string name="settings_title">Settings</string>
+    <string name="settings_privacy_section">PRIVACY &amp; SECURITY</string>
+    <string name="settings_public_title">Public Wi-Fi Discovery</string>
+    <string name="settings_public_desc">Let people on your Wi-Fi find you by username</string>
+    <string name="settings_secure_screen_title">Block Call Screenshots</string>
+    <string name="settings_secure_screen_desc">Prevent screenshots and screen recording during calls</string>
+    <string name="settings_media_section">CALL QUALITY &amp; AUDIO</string>
+    <string name="settings_noise_title">Echo &amp; Noise Cancellation</string>
+    <string name="settings_noise_desc">Use hardware acoustic processing during calls</string>
+    <string name="settings_identity_section">DEVICE IDENTITY &amp; RECOVERY</string>
+    <string name="settings_recovery_button">Scan Online Friends for Recovery</string>
+    <string name="settings_appearance_section">APPEARANCE</string>
+</resources>

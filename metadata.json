@@ -1,0 +1,8 @@
+{
+  "name": "Remix PeerCall WebRTC P2P Messenger",
+  "description": "Secure serverless P2P video and audio calling app with local storage and WebRTC HD quality.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

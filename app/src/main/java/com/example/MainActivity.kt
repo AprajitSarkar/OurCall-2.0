@@ -1,0 +1,901 @@
+package com.example
+
+import android.Manifest
+import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.util.Rational
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.call.ActiveCallUiState
+import com.example.call.CallNotificationManager
+import com.example.call.CallPhase
+import com.example.data.local.CallType
+import com.example.ui.PulseCallViewModel
+import com.example.ui.components.DynamicIslandCallOverlay
+import com.example.ui.components.DynamicIslandMode
+import com.example.ui.components.HighRefreshRateHelper
+import com.example.ui.components.ModernFloatingToastHost
+import com.example.ui.components.ToastNotification
+import com.example.ui.screens.ActiveCallScreen
+import com.example.ui.screens.AppUpdateScreen
+import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.DiagnosticsLogsScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.RoomLobbyScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SplashScreen
+import com.example.ui.theme.PulseCallTheme
+import com.example.update.GitHubUpdateManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+const val ROUTE_SPLASH = "splash"
+const val ROUTE_ONBOARDING = "onboarding"
+const val ROUTE_HOME = "home"
+const val ROUTE_SETTINGS = "settings"
+const val ROUTE_DIAGNOSTICS = "diagnostics"
+const val ROUTE_CHAT = "chat/{peerId}"
+const val ROUTE_ROOM = "room"
+
+class MainActivity : ComponentActivity() {
+    private var maxRefreshRateHz by mutableFloatStateOf(60f)
+    private var expandCallIntentSignal by mutableIntStateOf(0)
+    private var deepLinkChatPeerId by mutableStateOf<String?>(null)
+    private var isInPipMode by mutableStateOf(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        configureUniversalCutoutAndCustomStatusBar()
+        maxRefreshRateHz = HighRefreshRateHelper.enableMaxRefreshRate(this)
+        handleIncomingIntent(intent)
+
+        val app = application as PulseCallApp
+        setContent {
+            val vm: PulseCallViewModel = viewModel(factory = PulseCallViewModel.factory(app))
+            val settings by vm.settings.collectAsStateWithLifecycle()
+            val activeCall by vm.activeCall.collectAsStateWithLifecycle()
+
+            // Dynamically enable FLAG_SECURE during calls when Privacy Shield / Secure Screen is enabled
+            LaunchedEffect(settings.secureScreenEnabled, activeCall.isPrivacyShieldActive, activeCall.phase) {
+                val shouldBlockCapture = activeCall.phase != CallPhase.IDLE &&
+                    (settings.secureScreenEnabled || activeCall.isPrivacyShieldActive)
+                val isCurrentlySecure = (window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+                if (shouldBlockCapture && !isCurrentlySecure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else if (!shouldBlockCapture && isCurrentlySecure) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            PulseCallTheme(
+                themeMode = settings.themeMode,
+                themePreset = settings.themePreset,
+                backgroundStyle = settings.backgroundStyle,
+                surfaceTransparency = settings.surfaceTransparency
+            ) {
+                OurCallRoot(
+                    viewModel = vm,
+                    maxRefreshRateHz = maxRefreshRateHz,
+                    expandCallIntentSignal = expandCallIntentSignal,
+                    deepLinkChatPeerId = deepLinkChatPeerId,
+                    onConsumeChatDeepLink = { deepLinkChatPeerId = null },
+                    isInPipMode = isInPipMode,
+                    onEnterPipMode = { enterCallPipMode() }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(CallNotificationManager.EXTRA_OPEN_CALL, false)) {
+            expandCallIntentSignal++
+        }
+        if (intent.getBooleanExtra(GitHubUpdateManager.EXTRA_OPEN_UPDATE, false)) {
+            (application as? PulseCallApp)?.updateManager?.openUpdateScreen()
+        }
+        val chatPeer = intent.getStringExtra(CallNotificationManager.EXTRA_CHAT_PEER_ID)
+        if (!chatPeer.isNullOrBlank()) {
+            deepLinkChatPeerId = chatPeer
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        maxRefreshRateHz = HighRefreshRateHelper.enableMaxRefreshRate(this)
+        hideSystemStatusBar()
+        (application as? PulseCallApp)?.updateManager?.checkIfStale()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val app = application as PulseCallApp
+        val call = app.callCoordinator.callState.value
+        if (call.phase == CallPhase.CONNECTED || call.phase == CallPhase.CONNECTING) {
+            enterCallPipMode()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+        (application as? PulseCallApp)?.callCoordinator?.setLocalPipMode(isInPictureInPictureMode)
+        if (!isInPictureInPictureMode) {
+            hideSystemStatusBar()
+        }
+    }
+
+    fun enterCallPipMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(9, 16))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun configureUniversalCutoutAndCustomStatusBar() {
+        val targetCutoutMode = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ->
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            else -> null
+        }
+        if (targetCutoutMode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            if (attrs.layoutInDisplayCutoutMode != targetCutoutMode) {
+                attrs.layoutInDisplayCutoutMode = targetCutoutMode
+                window.attributes = attrs
+            }
+        }
+        hideSystemStatusBar()
+    }
+
+    private fun hideSystemStatusBar() {
+        window.decorView.post {
+            if (!isFinishing && !isDestroyed) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            }
+        }
+    }
+}
+
+@Composable
+private fun OurCallRoot(
+    viewModel: PulseCallViewModel,
+    maxRefreshRateHz: Float,
+    expandCallIntentSignal: Int,
+    deepLinkChatPeerId: String?,
+    onConsumeChatDeepLink: () -> Unit,
+    isInPipMode: Boolean,
+    onEnterPipMode: () -> Unit
+) {
+    val context = LocalContext.current
+    val navController = rememberNavController()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    // Instant-replace modern floating toast (never queues backlogs across clicks or after calls)
+    var activeToast by remember { mutableStateOf<ToastNotification?>(null) }
+    var toastDismissJob by remember { mutableStateOf<Job?>(null) }
+    fun showModernToast(message: String) {
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        toastDismissJob?.cancel()
+        val notification = ToastNotification(message = clean)
+        activeToast = notification
+        toastDismissJob = scope.launch {
+            delay(2200L)
+            if (activeToast?.id == notification.id) {
+                activeToast = null
+            }
+        }
+    }
+    fun clearModernToast() {
+        toastDismissJob?.cancel()
+        activeToast = null
+    }
+
+    val profile by viewModel.profile.collectAsStateWithLifecycle()
+    val friends by viewModel.friends.collectAsStateWithLifecycle()
+    val callHistory by viewModel.callHistory.collectAsStateWithLifecycle()
+    val latestChatByPeer by viewModel.latestChatByPeer.collectAsStateWithLifecycle()
+    val unreadCounts by viewModel.unreadCounts.collectAsStateWithLifecycle()
+    val typingPeers by viewModel.typingPeers.collectAsStateWithLifecycle()
+    val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val discoveredPeers by viewModel.discoveredPeers.collectAsStateWithLifecycle()
+    val incomingRequests by viewModel.incomingFriendRequests.collectAsStateWithLifecycle()
+    val isLocalActive by viewModel.isLocalDiscoveryActive.collectAsStateWithLifecycle()
+    val myPairCode by viewModel.myPairCode.collectAsStateWithLifecycle()
+    val myPairQrUri by viewModel.myPairQrUri.collectAsStateWithLifecycle()
+    val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
+    val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
+    val activeCallRecovery by viewModel.activeCallRecovery.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val peerVersionPrompt by viewModel.peerNewerVersionPrompt.collectAsStateWithLifecycle()
+    val inviteState by viewModel.inviteUiState.collectAsStateWithLifecycle()
+
+    // Navigate automatically to RoomLobbyScreen when creating or joining a Room
+    LaunchedEffect(activeRoom?.roomCode) {
+        if (activeRoom != null) {
+            val currentRoute = navController.currentDestination?.route
+            if (currentRoute != ROUTE_ROOM) {
+                navController.navigate(ROUTE_ROOM) { launchSingleTop = true }
+            }
+        }
+    }
+
+    // Deep-link from Chat notification directly into ChatScreen
+    LaunchedEffect(deepLinkChatPeerId, profile) {
+        if (!deepLinkChatPeerId.isNullOrBlank() && profile != null) {
+            navController.navigate("chat/$deepLinkChatPeerId") { launchSingleTop = true }
+            onConsumeChatDeepLink()
+        }
+    }
+
+    // MediaProjection consent launcher for high-FPS Screen Sharing
+    val screenShareLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            viewModel.callCoordinator.startScreenShare(result.data!!)
+        } else {
+            showModernToast("Screen sharing permission denied")
+        }
+    }
+
+    fun requestScreenShareConsent() {
+        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (mgr != null) {
+            screenShareLauncher.launch(mgr.createScreenCaptureIntent())
+        }
+    }
+
+    // Dynamic Island vs Full-Screen call presentation state
+    var isCallInDynamicIsland by remember { mutableStateOf(false) }
+    var isIslandExpandedControls by remember { mutableStateOf(false) }
+    var previousPhase by remember { mutableStateOf(CallPhase.IDLE) }
+
+    LaunchedEffect(activeCall.phase) {
+        when (activeCall.phase) {
+            CallPhase.IDLE -> {
+                isCallInDynamicIsland = false
+                isIslandExpandedControls = false
+                if (previousPhase != CallPhase.IDLE) {
+                    clearModernToast()
+                }
+            }
+            CallPhase.ENDED -> {
+                // Keep full screen visible briefly so remote reject / busy banner is clearly read
+                isCallInDynamicIsland = false
+                isIslandExpandedControls = false
+                clearModernToast()
+            }
+            CallPhase.INCOMING_RINGING -> {
+                if (previousPhase == CallPhase.IDLE) {
+                    isCallInDynamicIsland = true
+                    isIslandExpandedControls = false
+                }
+            }
+            CallPhase.OUTGOING_RINGING,
+            CallPhase.CONNECTING -> {
+                if (previousPhase == CallPhase.IDLE || previousPhase == CallPhase.INCOMING_RINGING) {
+                    isCallInDynamicIsland = false
+                    isIslandExpandedControls = false
+                }
+            }
+            CallPhase.CONNECTED,
+            CallPhase.RECONNECTING -> Unit
+        }
+        previousPhase = activeCall.phase
+    }
+
+    // System PiP always forces full ActiveCallScreen (which renders strictly peer-only face!)
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode && activeCall.phase != CallPhase.IDLE) {
+            isCallInDynamicIsland = false
+        }
+    }
+
+    LaunchedEffect(expandCallIntentSignal) {
+        if (expandCallIntentSignal > 0 && activeCall.phase != CallPhase.IDLE) {
+            isCallInDynamicIsland = false
+            isIslandExpandedControls = false
+        }
+    }
+
+    var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val callPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            pendingCallAction?.invoke()
+        } else {
+            showModernToast("Microphone permission is needed to place encrypted calls.")
+        }
+        pendingCallAction = null
+    }
+
+    fun runWithCallPermissions(needsCamera: Boolean, action: () -> Unit) {
+        val required = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (needsCamera) required.add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            required.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            required.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = required.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            action()
+        } else {
+            pendingCallAction = action
+            callPermissionsLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.snackbarMessages.collect { message ->
+            showModernToast(message)
+        }
+    }
+
+    var lastVisibleCallState by remember { mutableStateOf<ActiveCallUiState?>(null) }
+    val isCallPresentable = activeCall.phase != CallPhase.IDLE &&
+        !(activeCall.isServerlessQrSession &&
+            (activeCall.phase == CallPhase.OUTGOING_RINGING ||
+                (activeCall.phase == CallPhase.CONNECTING && activeCall.generatedAnswerCode != null)))
+
+    if (isCallPresentable) {
+        lastVisibleCallState = activeCall
+    }
+
+    val shouldShowFullCallScreen = isCallPresentable && (!isCallInDynamicIsland || isInPipMode)
+    val shouldShowDynamicIsland = isCallPresentable && isCallInDynamicIsland && !isInPipMode
+
+    // Process-kill 60-second Call Rejoin prompt
+    val recoverySnapshot = activeCallRecovery
+    val canOfferRecoveryRejoin = recoverySnapshot != null &&
+        activeCall.phase == CallPhase.IDLE &&
+        (System.currentTimeMillis() - recoverySnapshot.savedAtMillis) in 0L..60_000L
+
+    if (canOfferRecoveryRejoin && recoverySnapshot != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.declineRecoveredCall(recoverySnapshot) },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Rejoin call with @${recoverySnapshot.peerUsername}?") },
+            text = {
+                Text(
+                    "Your ${if (recoverySnapshot.callType == CallType.VIDEO) "video" else "voice"} call was interrupted when OurCall closed. Rejoin now before the 60-second window expires?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        runWithCallPermissions(needsCamera = recoverySnapshot.callType == CallType.VIDEO) {
+                            viewModel.rejoinRecoveredCall(recoverySnapshot)
+                        }
+                    },
+                    modifier = Modifier.testTag("rejoin_recovered_call_button")
+                ) {
+                    Text("Rejoin Call")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.declineRecoveredCall(recoverySnapshot) },
+                    modifier = Modifier.testTag("decline_recovered_call_button")
+                ) {
+                    Text("Decline")
+                }
+            }
+        )
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        NavHost(
+            navController = navController,
+            startDestination = ROUTE_SPLASH,
+            enterTransition = {
+                slideInHorizontally(
+                    initialOffsetX = { fullWidth -> fullWidth / 4 },
+                    animationSpec = tween(260, easing = FastOutSlowInEasing)
+                ) + fadeIn(animationSpec = tween(220))
+            },
+            exitTransition = {
+                slideOutHorizontally(
+                    targetOffsetX = { fullWidth -> -fullWidth / 8 },
+                    animationSpec = tween(240, easing = FastOutSlowInEasing)
+                ) + fadeOut(animationSpec = tween(180))
+            },
+            popEnterTransition = {
+                slideInHorizontally(
+                    initialOffsetX = { fullWidth -> -fullWidth / 8 },
+                    animationSpec = tween(240, easing = FastOutSlowInEasing)
+                ) + fadeIn(animationSpec = tween(200))
+            },
+            popExitTransition = {
+                slideOutHorizontally(
+                    targetOffsetX = { fullWidth -> fullWidth / 4 },
+                    animationSpec = tween(260, easing = FastOutSlowInEasing)
+                ) + fadeOut(animationSpec = tween(180))
+            }
+        ) {
+            composable(
+                route = ROUTE_SPLASH,
+                enterTransition = { fadeIn(tween(150)) },
+                exitTransition = { fadeOut(tween(220)) }
+            ) {
+                SplashScreen(
+                    onSplashFinished = {
+                        val dest = if (profile != null) ROUTE_HOME else ROUTE_ONBOARDING
+                        navController.navigate(dest) {
+                            popUpTo(ROUTE_SPLASH) { inclusive = true }
+                        }
+                    }
+                )
+            }
+
+            composable(
+                route = ROUTE_ONBOARDING,
+                enterTransition = { fadeIn(tween(260)) },
+                exitTransition = { fadeOut(tween(200)) }
+            ) {
+                OnboardingScreen(
+                    isValidUsername = viewModel::isValidUsername,
+                    onContinue = { username ->
+                        viewModel.saveUsername(username) {
+                            navController.navigate(ROUTE_HOME) {
+                                popUpTo(ROUTE_ONBOARDING) { inclusive = true }
+                            }
+                        }
+                    }
+                )
+            }
+
+            composable(ROUTE_HOME) {
+                HomeScreen(
+                    profile = profile,
+                    friends = friends,
+                    callHistory = callHistory,
+                    latestChatByPeer = latestChatByPeer,
+                    unreadCounts = unreadCounts,
+                    typingPeers = typingPeers,
+                    discoveredPeers = discoveredPeers,
+                    incomingFriendRequests = incomingRequests,
+                    isLocalDiscoveryActive = isLocalActive,
+                    myPairCode = myPairCode,
+                    myPairQrUri = myPairQrUri,
+                    settings = settings,
+                    inviteState = inviteState,
+                    snackbarHostState = snackbarHostState,
+                    onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
+                    onOpenChat = { friend -> navController.navigate("chat/${friend.friendDeviceId}") },
+                    onToggleFavorite = viewModel::toggleFavorite,
+                    onVoiceCall = { friend ->
+                        runWithCallPermissions(needsCamera = false) {
+                            viewModel.startDirectCall(friend, CallType.AUDIO)
+                        }
+                    },
+                    onVideoCall = { friend ->
+                        runWithCallPermissions(needsCamera = true) {
+                            viewModel.startDirectCall(friend, CallType.VIDEO)
+                        }
+                    },
+                    onSendFriendRequest = viewModel::sendFriendRequest,
+                    onAcceptFriendRequest = viewModel::acceptFriendRequest,
+                    onRejectFriendRequest = viewModel::rejectFriendRequest,
+                    onRemoveFriend = viewModel::removeFriend,
+                    onRegeneratePairCode = viewModel::regeneratePairCode,
+                    onPairWithCode = viewModel::pairWithCode,
+                    onCreateRoom = viewModel::createRoom,
+                    onJoinRoom = viewModel::joinRoom,
+                    onGenerateInvite = { callType ->
+                        runWithCallPermissions(needsCamera = callType == CallType.VIDEO) {
+                            viewModel.generateServerlessOffer(callType)
+                        }
+                    },
+                    onSubmitInviteCode = viewModel::processScannedOrPastedCode,
+                    onAcceptScannedOffer = {
+                        val needsCam = inviteState.pendingScannedOffer?.callType == CallType.VIDEO
+                        runWithCallPermissions(needsCamera = needsCam) {
+                            viewModel.acceptPendingInviteOffer()
+                        }
+                    },
+                    onDismissScannedOffer = viewModel::dismissPendingInviteOffer,
+                    onResetInvite = viewModel::resetInviteSession,
+                    onDeleteCallRecords = viewModel::deleteCallRecords,
+                    onShowMessage = { msg -> showModernToast(msg) }
+                )
+            }
+
+            composable(
+                route = ROUTE_CHAT,
+                arguments = listOf(navArgument("peerId") { type = NavType.StringType })
+            ) { entry ->
+                val peerId = entry.arguments?.getString("peerId").orEmpty()
+                val friend = friends.firstOrNull { it.friendDeviceId == peerId }
+                if (friend != null) {
+                    val messages by remember(peerId) { viewModel.observeChatMessages(peerId) }
+                        .collectAsStateWithLifecycle(initialValue = emptyList())
+                    val sharedMedia by remember(peerId) { viewModel.observeSharedMedia(peerId) }
+                        .collectAsStateWithLifecycle(initialValue = emptyList())
+
+                    DisposableEffect(peerId) {
+                        viewModel.openChat(peerId)
+                        CallNotificationManager.cancelChatNotification(context, peerId)
+                        onDispose { viewModel.closeChat(peerId) }
+                    }
+
+                    ChatScreen(
+                        friend = friend,
+                        isOnline = discoveredPeers.containsKey(peerId),
+                        isPeerTyping = typingPeers.contains(peerId),
+                        messages = messages,
+                        sharedMedia = sharedMedia,
+                        transferProgress = transferProgress,
+                        onBack = { navController.popBackStack() },
+                        onVoiceCall = {
+                            runWithCallPermissions(needsCamera = false) {
+                                viewModel.startDirectCall(friend, CallType.AUDIO)
+                            }
+                        },
+                        onVideoCall = {
+                            runWithCallPermissions(needsCamera = true) {
+                                viewModel.startDirectCall(friend, CallType.VIDEO)
+                            }
+                        },
+                        onTypingChanged = { typing -> viewModel.sendTypingStatus(peerId, typing) },
+                        onSendText = { text -> viewModel.sendChatText(peerId, text) },
+                        onSendMedia = { file, type, mime, caption, viewOnce, duration, viewOnceTimer ->
+                            viewModel.sendChatMedia(
+                                peerDeviceId = peerId,
+                                file = file,
+                                messageType = type,
+                                mimeType = mime,
+                                caption = caption,
+                                isViewOnce = viewOnce,
+                                durationSeconds = duration,
+                                viewOnceDurationSeconds = viewOnceTimer
+                            )
+                        },
+                        onCancelTransfer = viewModel::cancelMediaTransfer,
+                        onConsumeViewOnce = viewModel::consumeViewOnce,
+                        onConsumeOneClickFile = viewModel::consumeOneClickFile,
+                        onDeleteMessages = viewModel::deleteChatMessages,
+                        onOpenThemeSettings = { navController.navigate(ROUTE_SETTINGS) },
+                        onShowMessage = { msg -> showModernToast(msg) }
+                    )
+                } else {
+                    LaunchedEffect(peerId) { navController.popBackStack() }
+                }
+            }
+
+            composable(ROUTE_ROOM) {
+                val room = activeRoom
+                if (room != null) {
+                    RoomLobbyScreen(
+                        room = room,
+                        myDeviceId = profile?.deviceId.orEmpty(),
+                        onVoiceCallParticipant = { friend ->
+                            runWithCallPermissions(needsCamera = false) {
+                                viewModel.startDirectCall(friend, CallType.AUDIO)
+                            }
+                        },
+                        onVideoCallParticipant = { friend ->
+                            runWithCallPermissions(needsCamera = true) {
+                                viewModel.startDirectCall(friend, CallType.VIDEO)
+                            }
+                        },
+                        onLeaveRoom = {
+                            viewModel.leaveRoom()
+                            navController.popBackStack()
+                        },
+                        onShowMessage = { msg -> showModernToast(msg) }
+                    )
+                } else {
+                    LaunchedEffect(Unit) { navController.popBackStack() }
+                }
+            }
+
+            composable(ROUTE_SETTINGS) {
+                SettingsScreen(
+                    profile = profile,
+                    friendsCount = friends.size,
+                    callsCount = callHistory.size,
+                    maxRefreshRateHz = maxRefreshRateHz,
+                    settings = settings,
+                    onBack = { navController.popBackStack() },
+                    onPublicDiscoverableChanged = viewModel::setPublicDiscoverable,
+                    onSecureScreenChanged = viewModel::setSecureScreenEnabled,
+                    onSaveChatMediaToGalleryChanged = viewModel::setSaveChatMediaToGallery,
+                    onNoiseSuppressionChanged = viewModel::setNoiseSuppressionEnabled,
+                    onCameraResolutionChanged = viewModel::setCameraResolution,
+                    onCameraFpsChanged = viewModel::setCameraFps,
+                    onScreenShareResolutionChanged = viewModel::setScreenShareResolution,
+                    onScreenShareFpsChanged = viewModel::setScreenShareFps,
+                    onAdaptiveBitrateChanged = viewModel::setAdaptiveBitrateEnabled,
+                    onThemeModeChanged = viewModel::setThemeMode,
+                    onThemePresetChanged = viewModel::setThemePreset,
+                    onBackgroundStyleChanged = viewModel::setBackgroundStyle,
+                    onSurfaceTransparencyChanged = viewModel::setSurfaceTransparency,
+                    updateState = updateState,
+                    onGithubRepoSlugChanged = viewModel::setGithubRepoSlug,
+                    onAutoCheckUpdatesChanged = viewModel::setAutoCheckUpdates,
+                    onCheckUpdatesNow = viewModel::checkForUpdatesNow,
+                    onOpenUpdateScreen = viewModel::openUpdateScreen,
+                    onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
+                    onProfilePhotoSelected = { uri -> viewModel.updateMyProfileAvatar(context, uri) },
+                    onRemoveProfilePhoto = { viewModel.removeMyProfileAvatar(context) },
+                    onTriggerRecoveryScan = viewModel::triggerRecoveryScan
+                )
+            }
+
+            composable(ROUTE_DIAGNOSTICS) {
+                DiagnosticsLogsScreen(
+                    onBack = { navController.popBackStack() },
+                    onShowMessage = { msg -> showModernToast(msg) }
+                )
+            }
+        }
+
+        // Full-screen Active / Incoming Call Overlay (and Strict System PiP Surface)
+        AnimatedVisibility(
+            visible = shouldShowFullCallScreen,
+            enter = fadeIn(tween(240, easing = FastOutSlowInEasing)) +
+                scaleIn(initialScale = 0.94f, animationSpec = tween(260, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(200, easing = FastOutSlowInEasing)) +
+                scaleOut(targetScale = 0.94f, animationSpec = tween(220, easing = FastOutSlowInEasing))
+        ) {
+            val renderedCall = if (isCallPresentable) activeCall else (lastVisibleCallState ?: activeCall)
+            ActiveCallScreen(
+                callState = renderedCall,
+                eglBase = viewModel.callCoordinator.eglBase,
+                isInPipMode = isInPipMode,
+                onAddLocalCameraSink = viewModel.callCoordinator::addLocalCameraSink,
+                onRemoveLocalCameraSink = viewModel.callCoordinator::removeLocalCameraSink,
+                onAddRemoteCameraSink = viewModel.callCoordinator::addRemoteCameraSink,
+                onRemoveRemoteCameraSink = viewModel.callCoordinator::removeRemoteCameraSink,
+                onAddRemoteScreenSink = viewModel.callCoordinator::addRemoteScreenSink,
+                onRemoveRemoteScreenSink = viewModel.callCoordinator::removeRemoteScreenSink,
+                onAcceptIncoming = {
+                    runWithCallPermissions(needsCamera = renderedCall.callType == CallType.VIDEO) {
+                        viewModel.callCoordinator.acceptIncomingLanCall()
+                    }
+                },
+                onDeclineIncoming = viewModel.callCoordinator::declineIncomingCall,
+                onToggleMute = viewModel.callCoordinator::toggleMute,
+                onToggleVideo = viewModel.callCoordinator::toggleVideo,
+                onSwitchCamera = viewModel.callCoordinator::switchCamera,
+                onSelectAudioEndpoint = viewModel.callCoordinator::selectAudioEndpoint,
+                onCallAudioVolumeChange = viewModel.callCoordinator::setCallAudioVolume,
+                onScreenShareAudioVolumeChange = viewModel.callCoordinator::setScreenShareAudioVolume,
+                onRequestScreenShare = { requestScreenShareConsent() },
+                onStopScreenShare = viewModel.callCoordinator::stopScreenShare,
+                onUpdateCameraQuality = viewModel.callCoordinator::updateCameraQuality,
+                onUpdateScreenShareQuality = viewModel.callCoordinator::updateScreenShareQuality,
+                onRemoteFlipCamera = viewModel.callCoordinator::sendRemoteFlipCamera,
+                onRemoteToggleCameraPower = viewModel.callCoordinator::sendRemoteToggleCameraPower,
+                onTogglePrivacyShield = viewModel.callCoordinator::togglePrivacyShield,
+                onEnterPipMode = onEnterPipMode,
+                onShareInCallMedia = viewModel.callCoordinator::shareInCallMedia,
+                onAcceptFileOffer = viewModel.callCoordinator::acceptPendingFileOffer,
+                onDeclineFileOffer = viewModel.callCoordinator::declinePendingFileOffer,
+                onCancelInCallTransfer = viewModel.callCoordinator::cancelInCallTransfer,
+                onDismissInCallPopup = viewModel.callCoordinator::dismissInCallPopup,
+                onSaveInCallPopup = { viewModel.callCoordinator.saveInCallPopupToGallery() },
+                onOpenOneClickInCallPopupFile = {
+                    viewModel.callCoordinator.openAndExpireInCallOneClickFile(context)
+                },
+                onMinimize = {
+                    isCallInDynamicIsland = true
+                    isIslandExpandedControls = false
+                },
+                onEndCall = viewModel.callCoordinator::endActiveCall
+            )
+        }
+
+        // Universal Cutout-Aware Dynamic Island Overlay
+        AnimatedVisibility(
+            visible = shouldShowDynamicIsland,
+            enter = fadeIn(tween(180)) + scaleIn(
+                initialScale = 0.72f,
+                transformOrigin = TransformOrigin(0.5f, 0f),
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f)
+            ),
+            exit = fadeOut(tween(150)) + scaleOut(
+                targetScale = 0.72f,
+                transformOrigin = TransformOrigin(0.5f, 0f),
+                animationSpec = tween(160)
+            ),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            val renderedCall = if (isCallPresentable) activeCall else (lastVisibleCallState ?: activeCall)
+            val islandMode = when {
+                renderedCall.phase == CallPhase.INCOMING_RINGING -> DynamicIslandMode.INCOMING
+                isIslandExpandedControls -> DynamicIslandMode.ONGOING_EXPANDED
+                else -> DynamicIslandMode.ONGOING_COMPACT
+            }
+            DynamicIslandCallOverlay(
+                callState = renderedCall,
+                mode = islandMode,
+                onToggleCompactExpanded = { isIslandExpandedControls = !isIslandExpandedControls },
+                onExpandFullScreen = {
+                    isCallInDynamicIsland = false
+                    isIslandExpandedControls = false
+                },
+                onAcceptIncoming = {
+                    runWithCallPermissions(needsCamera = renderedCall.callType == CallType.VIDEO) {
+                        viewModel.callCoordinator.acceptIncomingLanCall()
+                    }
+                },
+                onDeclineIncoming = viewModel.callCoordinator::declineIncomingCall,
+                onToggleMute = viewModel.callCoordinator::toggleMute,
+                onToggleSpeaker = viewModel.callCoordinator::toggleSpeaker,
+                onEndCall = viewModel.callCoordinator::endActiveCall
+            )
+        }
+
+        // Automatic GitHub Update Available Screen Overlay (never interrupts active calls or PiP)
+        val detectedRelease = updateState.availableUpdate
+        val showUpdateOverlay = updateState.shouldPromptScreen &&
+            detectedRelease != null &&
+            activeCall.phase == CallPhase.IDLE &&
+            !isInPipMode &&
+            profile != null
+
+        AnimatedVisibility(
+            visible = showUpdateOverlay,
+            enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240)),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180))
+        ) {
+            if (detectedRelease != null) {
+                AppUpdateScreen(
+                    release = detectedRelease,
+                    updateState = updateState,
+                    onStartInAppDownload = {
+                        viewModel.startInAppUpdateDownload(detectedRelease)
+                    },
+                    onCancelDownload = viewModel::cancelInAppUpdateDownload,
+                    onOpenDownloads = {
+                        viewModel.openDownloadedUpdatesFolder(context)
+                    },
+                    onOpenGitHubReleasePage = {
+                        viewModel.launchExternalGitHubUpdate(context, detectedRelease)
+                    },
+                    onRemindLater = viewModel::dismissUpdatePrompt,
+                    onSkipVersion = viewModel::skipAvailableUpdate
+                )
+            }
+        }
+
+        // Peer-detected Newer Version Prompt (when another peer runs a newer OurCall release)
+        val peerNotice = peerVersionPrompt
+        if (peerNotice != null && !isInPipMode && profile != null) {
+            AlertDialog(
+                onDismissRequest = viewModel::dismissPeerVersionPrompt,
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                title = {
+                    Text(
+                        text = "Newer Version Available",
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                },
+                text = {
+                    Text(
+                        "@${peerNotice.peerUsername} has the latest version of OurCall (v${peerNotice.peerVersion}). You are currently on v${BuildConfig.VERSION_NAME}. Download the update inside OurCall now?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.acceptPeerVersionUpdate() },
+                        modifier = Modifier.testTag("accept_peer_update_button")
+                    ) {
+                        Text("Download Update")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = viewModel::dismissPeerVersionPrompt,
+                        modifier = Modifier.testTag("dismiss_peer_update_button")
+                    ) {
+                        Text("Not Now")
+                    }
+                }
+            )
+        }
+        // Modern Dark Glassmorphic Floating Toast Overlay (rendered above all screens including ActiveCallScreen)
+        if (!isInPipMode) {
+            ModernFloatingToastHost(
+                toast = activeToast,
+                onDismiss = { clearModernToast() },
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+        }
+    }
+}

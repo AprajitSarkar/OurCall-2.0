@@ -1,0 +1,186 @@
+package com.example.chat
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Lightweight, zero-migration local avatar store for OurCall.
+ * Stores the user's own compressed square profile photo and peer profile photos synced
+ * automatically over E2EE P2P signaling the moment a peer is online.
+ */
+object AvatarStore {
+    private const val AVATAR_DIR = "avatars"
+    private const val MY_AVATAR_FILE = "my_avatar.jpg"
+    private const val MY_AVATAR_HASH_FILE = "my_avatar.hash"
+    private const val TARGET_SIZE_PX = 240
+    private const val JPEG_QUALITY = 76
+
+    private val _myAvatarVersion = MutableStateFlow(0L)
+    val myAvatarVersion: StateFlow<Long> = _myAvatarVersion.asStateFlow()
+
+    private val _peerAvatarVersions = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val peerAvatarVersions: StateFlow<Map<String, Long>> = _peerAvatarVersions.asStateFlow()
+
+    // Maps lowercase username -> deviceId so screens that only have a username can also display avatars
+    private val usernameToDeviceId = ConcurrentHashMap<String, String>()
+    private val bitmapMemoryCache = ConcurrentHashMap<String, Pair<Long, Bitmap>>()
+
+    private fun dir(context: Context): File {
+        val d = File(context.applicationContext.filesDir, AVATAR_DIR)
+        if (!d.exists()) d.mkdirs()
+        return d
+    }
+
+    private fun safeId(deviceId: String): String {
+        return deviceId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64)
+    }
+
+    fun registerPeerUsername(deviceId: String, username: String) {
+        if (deviceId.isNotBlank() && username.isNotBlank()) {
+            usernameToDeviceId[username.trim().lowercase()] = deviceId
+        }
+    }
+
+    fun resolveDeviceIdForUsername(username: String): String? {
+        if (username.isBlank()) return null
+        return usernameToDeviceId[username.trim().lowercase()]
+    }
+
+    fun getMyAvatarFile(context: Context): File = File(dir(context), MY_AVATAR_FILE)
+
+    fun getPeerAvatarFile(context: Context, peerDeviceId: String): File =
+        File(dir(context), "peer_${safeId(peerDeviceId)}.jpg")
+
+    fun getMyAvatarHash(context: Context): String {
+        val hashFile = File(dir(context), MY_AVATAR_HASH_FILE)
+        val imgFile = getMyAvatarFile(context)
+        if (!imgFile.exists() || imgFile.length() <= 0L) return ""
+        return runCatching { hashFile.readText().trim() }.getOrDefault("")
+    }
+
+    fun getPeerAvatarHash(context: Context, peerDeviceId: String): String {
+        val hashFile = File(dir(context), "peer_${safeId(peerDeviceId)}.hash")
+        val imgFile = getPeerAvatarFile(context, peerDeviceId)
+        if (!imgFile.exists() || imgFile.length() <= 0L) return ""
+        return runCatching { hashFile.readText().trim() }.getOrDefault("")
+    }
+
+    fun getMyAvatarBytes(context: Context): ByteArray? {
+        val file = getMyAvatarFile(context)
+        if (!file.exists() || file.length() <= 0L) return null
+        return runCatching { file.readBytes() }.getOrNull()
+    }
+
+    fun loadCachedBitmap(file: File, versionStamp: Long): Bitmap? {
+        if (!file.exists() || file.length() <= 0L) return null
+        val key = file.absolutePath
+        val existing = bitmapMemoryCache[key]
+        val effectiveStamp = if (versionStamp > 0L) versionStamp else file.lastModified()
+        if (existing != null && existing.first == effectiveStamp && !existing.second.isRecycled) {
+            return existing.second
+        }
+        val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() ?: return null
+        if (bitmapMemoryCache.size > 48) {
+            bitmapMemoryCache.clear()
+        }
+        bitmapMemoryCache[key] = effectiveStamp to decoded
+        return decoded
+    }
+
+    /**
+     * Decodes a picked photo Uri via Android Photo Picker, center-crops to a crisp 240x240 JPEG
+     * (~12–22 KB for instant LAN & Relay P2P sync), saves locally, and returns the short hash.
+     */
+    fun saveMyAvatarFromUri(context: Context, uri: Uri): String? {
+        return try {
+            val resolver = context.applicationContext.contentResolver
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sampleSize = 1
+            while ((bounds.outWidth / sampleSize) > TARGET_SIZE_PX * 3 &&
+                (bounds.outHeight / sampleSize) > TARGET_SIZE_PX * 3
+            ) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val raw = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+                ?: return null
+
+            val minSide = minOf(raw.width, raw.height).coerceAtLeast(1)
+            val cropX = ((raw.width - minSide) / 2).coerceAtLeast(0)
+            val cropY = ((raw.height - minSide) / 2).coerceAtLeast(0)
+            val cropped = Bitmap.createBitmap(raw, cropX, cropY, minSide, minSide)
+            val scaled = if (minSide != TARGET_SIZE_PX) {
+                Bitmap.createScaledBitmap(cropped, TARGET_SIZE_PX, TARGET_SIZE_PX, true)
+            } else {
+                cropped
+            }
+
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+            val bytes = baos.toByteArray()
+
+            if (scaled !== cropped) scaled.recycle()
+            if (cropped !== raw) cropped.recycle()
+            raw.recycle()
+
+            if (bytes.isEmpty()) return null
+            val hash = sha256Short(bytes)
+            val targetFile = getMyAvatarFile(context)
+            targetFile.writeBytes(bytes)
+            File(dir(context), MY_AVATAR_HASH_FILE).writeText(hash)
+            bitmapMemoryCache.remove(targetFile.absolutePath)
+            _myAvatarVersion.value = System.currentTimeMillis()
+            hash
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun clearMyAvatar(context: Context) {
+        val f = getMyAvatarFile(context)
+        runCatching { f.delete() }
+        runCatching { File(dir(context), MY_AVATAR_HASH_FILE).delete() }
+        bitmapMemoryCache.remove(f.absolutePath)
+        _myAvatarVersion.value = System.currentTimeMillis()
+    }
+
+    fun savePeerAvatarBytes(
+        context: Context,
+        peerDeviceId: String,
+        expectedHash: String,
+        bytes: ByteArray
+    ): Boolean {
+        if (peerDeviceId.isBlank() || bytes.isEmpty() || bytes.size > 256 * 1024) return false
+        return try {
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
+            val targetFile = getPeerAvatarFile(context, peerDeviceId)
+            targetFile.writeBytes(bytes)
+            val hash = expectedHash.ifBlank { sha256Short(bytes) }
+            File(dir(context), "peer_${safeId(peerDeviceId)}.hash").writeText(hash)
+            val now = System.currentTimeMillis()
+            bitmapMemoryCache[targetFile.absolutePath] = now to decoded
+            _peerAvatarVersions.update { it + (peerDeviceId to now) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun sha256Short(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.take(6).joinToString("") { "%02x".format(it) }
+    }
+}
