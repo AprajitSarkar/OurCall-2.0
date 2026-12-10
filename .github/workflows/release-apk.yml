@@ -150,6 +150,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
+          set -euo pipefail
+          if [ ! -s "${APK_NAME}" ]; then
+            echo "::error::APK file ${APK_NAME} is missing or empty!"
+            exit 1
+          fi
+          ls -lh "${APK_NAME}"
+
           COMMIT_MSG="$(git log -1 --pretty=%s 2>/dev/null || echo 'Latest OurCall update')"
           RELEASE_TITLE="OurCall ${TAG_NAME}"
           {
@@ -161,12 +168,40 @@ jobs:
             echo "Download \`${APK_NAME}\` below on your phone and tap to install. Your friends, chats, and call logs are preserved."
           } > release_notes.md
 
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" "${APK_NAME}" --clobber
-            gh release edit "${TAG_NAME}" --title "${RELEASE_TITLE}" --notes-file release_notes.md --latest
-          else
-            gh release create "${TAG_NAME}" "${APK_NAME}" \
+          if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release create "${TAG_NAME}" \
+              --draft \
               --title "${RELEASE_TITLE}" \
-              --notes-file release_notes.md \
-              --latest
+              --notes-file release_notes.md
           fi
+
+          UPLOAD_OK=0
+          for attempt in 1 2 3; do
+            echo "Uploading ${APK_NAME} to release ${TAG_NAME} (attempt ${attempt}/3)..."
+            if gh release upload "${TAG_NAME}" "${APK_NAME}" --clobber; then
+              UPLOAD_OK=1
+              break
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in 5s..."
+            sleep 5
+          done
+
+          if [ "${UPLOAD_OK}" -ne 1 ]; then
+            echo "::error::Failed to upload ${APK_NAME} to GitHub Release ${TAG_NAME} after 3 attempts."
+            exit 1
+          fi
+
+          ATTACHED_ASSETS="$(gh release view "${TAG_NAME}" --json assets --jq '.assets[].name')"
+          echo "Attached release assets: ${ATTACHED_ASSETS}"
+          if ! printf '%s\n' "${ATTACHED_ASSETS}" | grep -Fxq "${APK_NAME}"; then
+            echo "::error::Asset ${APK_NAME} was not found on release ${TAG_NAME} after upload!"
+            exit 1
+          fi
+
+          gh release edit "${TAG_NAME}" \
+            --draft=false \
+            --prerelease=false \
+            --latest \
+            --title "${RELEASE_TITLE}" \
+            --notes-file release_notes.md
+          echo "Published ${RELEASE_TITLE} with verified asset ${APK_NAME}."
