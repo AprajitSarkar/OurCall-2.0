@@ -3,9 +3,12 @@ package com.example.p2p
 import android.content.Context
 import android.util.Base64
 import android.util.Log
+import com.example.diagnostics.AppDiagnosticsLogger
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.auth
 import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
@@ -42,6 +45,7 @@ import java.util.zip.GZIPOutputStream
 sealed class UsernameClaimResult {
     data object Claimed : UsernameClaimResult()
     data object AlreadyTaken : UsernameClaimResult()
+    data class AuthUnavailable(val message: String) : UsernameClaimResult()
     data class Error(val message: String) : UsernameClaimResult()
 }
 
@@ -219,16 +223,39 @@ class InternetSignalingRelay(
         }
     }
 
+    @Volatile
+    private var lastAuthError: String? = null
+
+    private fun ensureFirebaseInitialized(): Boolean {
+        return try {
+            if (FirebaseApp.getApps(appContext).isEmpty()) {
+                val init = FirebaseApp.initializeApp(appContext)
+                if (init == null) {
+                    lastAuthError = "Firebase configuration missing (google-services.json not loaded)"
+                    return false
+                }
+            }
+            true
+        } catch (t: Throwable) {
+            lastAuthError = "${t.javaClass.simpleName}: ${t.message ?: "Firebase init failed"}"
+            Log.w(TAG, "FirebaseApp init failed: $lastAuthError")
+            false
+        }
+    }
+
     private fun getAuthOrNull(): FirebaseAuth? {
+        if (!ensureFirebaseInitialized()) return null
         return try {
             Firebase.auth
         } catch (t: Throwable) {
+            lastAuthError = "${t.javaClass.simpleName}: ${t.message ?: "FirebaseAuth unavailable"}"
             Log.w(TAG, "FirebaseAuth unavailable: ${t.message}")
             null
         }
     }
 
     private fun getDatabaseOrNull(): FirebaseDatabase? {
+        if (!ensureFirebaseInitialized()) return null
         val url = resolveDatabaseUrl()
         return try {
             Firebase.database(url)
@@ -242,24 +269,67 @@ class InternetSignalingRelay(
         }
     }
 
+    fun prewarmAuth() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { ensureAnonymousUid() }
+        }
+    }
+
     private suspend fun ensureAnonymousUid(): String? {
         val firebaseAuth = getAuthOrNull() ?: return null
         try {
-            firebaseAuth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let { return it }
+            firebaseAuth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let {
+                lastAuthError = null
+                return it
+            }
         } catch (t: Throwable) {
+            lastAuthError = "${t.javaClass.simpleName}: ${t.message ?: "Cannot read session"}"
             Log.w(TAG, "Failed reading currentUser: ${t.message}")
             return null
         }
         return authMutex.withLock {
             try {
-                firebaseAuth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let { return@withLock it }
-                firebaseAuth.signInAnonymously().await().user?.uid?.takeIf { it.isNotBlank() }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                Log.w(TAG, "Silent anonymous auth pending/offline: ${t.message}")
-                null
+                firebaseAuth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let {
+                    lastAuthError = null
+                    return@withLock it
+                }
+            } catch (_: Throwable) {
             }
+            var resultUid: String? = null
+            var lastErrorText: String? = null
+            for (attempt in 1..3) {
+                try {
+                    val uid = withTimeout(10_000L) {
+                        firebaseAuth.signInAnonymously().await().user?.uid?.takeIf { it.isNotBlank() }
+                    }
+                    if (!uid.isNullOrBlank()) {
+                        resultUid = uid
+                        lastAuthError = null
+                        break
+                    }
+                    lastErrorText = "Anonymous auth returned empty session"
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (fae: FirebaseAuthException) {
+                    lastErrorText = "${fae.errorCode}: ${fae.message ?: "Auth rejected"}"
+                    Log.w(TAG, "Anonymous auth attempt $attempt failed ($lastErrorText)")
+                    // Don't burn retries on non-transient configuration errors
+                    if (fae.errorCode in setOf("ERROR_OPERATION_NOT_ALLOWED", "ERROR_INVALID_API_KEY", "ERROR_APP_NOT_AUTHORIZED")) {
+                        break
+                    }
+                } catch (t: Throwable) {
+                    lastErrorText = "${t.javaClass.simpleName}: ${t.message ?: "Network timeout"}"
+                    Log.w(TAG, "Anonymous auth attempt $attempt failed: $lastErrorText")
+                }
+                if (attempt < 3) {
+                    delay(800L * attempt)
+                }
+            }
+            if (resultUid == null && !lastErrorText.isNullOrBlank()) {
+                lastAuthError = lastErrorText
+                AppDiagnosticsLogger.logError("FirebaseAuth", "Anonymous sign-in failed", details = lastErrorText)
+            }
+            resultUid
         }
     }
 
@@ -270,6 +340,7 @@ class InternetSignalingRelay(
             Tasks.await(firebaseAuth.signInAnonymously(), OP_TIMEOUT_SEC, TimeUnit.SECONDS)
                 .user?.uid?.takeIf { it.isNotBlank() }
         } catch (t: Throwable) {
+            lastAuthError = "${t.javaClass.simpleName}: ${t.message ?: "Offline"}"
             Log.d(TAG, "Anonymous auth skipped (offline or unavailable): ${t.message}")
             null
         }
@@ -497,9 +568,17 @@ class InternetSignalingRelay(
         }
 
         val uid = ensureAnonymousUid()
-            ?: return UsernameClaimResult.Error("Connect to the internet to verify and reserve your username.")
+        if (uid == null) {
+            val detail = lastAuthError?.take(140)
+            val msg = if (!detail.isNullOrBlank()) {
+                "Could not verify username online ($detail). Check internet/MIUI data permissions or retry."
+            } else {
+                "Connect to the internet to verify and reserve your username."
+            }
+            return UsernameClaimResult.AuthUnavailable(msg)
+        }
         val db = getDatabaseOrNull()
-            ?: return UsernameClaimResult.Error("Unable to reach Firebase Realtime Database.")
+            ?: return UsernameClaimResult.AuthUnavailable("Unable to reach Firebase Realtime Database right now.")
 
         val userRef = db.reference.child(NODE_USERNAMES).child(key)
         return try {

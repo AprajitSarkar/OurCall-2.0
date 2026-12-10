@@ -213,11 +213,11 @@ class PulseCallViewModel(
     fun saveUsername(
         username: String,
         onSaved: () -> Unit,
-        onError: (String) -> Unit = {}
+        onError: (message: String, canContinueOffline: Boolean) -> Unit = { _, _ -> }
     ) {
         val trimmed = username.trim()
         if (!isValidUsername(trimmed)) {
-            onError("Use 3–24 letters, numbers, or underscores.")
+            onError("Use 3–24 letters, numbers, or underscores.", false)
             return
         }
         viewModelScope.launch {
@@ -245,17 +245,38 @@ class PulseCallViewModel(
                     }
                     is UsernameClaimResult.AlreadyTaken -> {
                         val message = "@$trimmed is already in use by another device. Please choose a different username."
-                        onError(message)
+                        onError(message, false)
+                    }
+                    is UsernameClaimResult.AuthUnavailable -> {
+                        onError(claim.message, true)
                     }
                     is UsernameClaimResult.Error -> {
-                        onError(claim.message)
+                        onError(claim.message, false)
                     }
                 }
             } catch (t: Throwable) {
                 AppDiagnosticsLogger.logError("Onboarding", "Failed saving username profile", t)
-                val message = "Could not finish setup. Please try again."
-                onError(message)
+                val message = "Could not finish setup (${t.javaClass.simpleName}). Please try again."
+                onError(message, true)
                 _snackbarMessages.tryEmit(message)
+            }
+        }
+    }
+
+    fun saveUsernameOfflineFallback(username: String, onSaved: () -> Unit) {
+        val trimmed = username.trim()
+        if (!isValidUsername(trimmed)) return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.createOrUpdateProfile(trimmed)
+                }
+                localSignaling.refreshAdvertising()
+                refreshMyPairQrUri()
+                onSaved()
+            } catch (t: Throwable) {
+                AppDiagnosticsLogger.logError("Onboarding", "Offline profile setup failed", t)
+                _snackbarMessages.tryEmit("Could not finish local setup. Please try again.")
             }
         }
     }

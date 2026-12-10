@@ -540,6 +540,16 @@ private fun OurCallRoot(
                             },
                             onError = onResultError
                         )
+                    },
+                    onContinueOffline = { username ->
+                        viewModel.saveUsernameOfflineFallback(username) {
+                            if (navController.currentDestination?.route == ROUTE_ONBOARDING) {
+                                navController.navigate(ROUTE_HOME) {
+                                    popUpTo(ROUTE_ONBOARDING) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
                     }
                 )
             }

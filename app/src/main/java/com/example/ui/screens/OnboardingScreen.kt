@@ -33,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
@@ -69,11 +70,13 @@ import com.example.R
 @Composable
 fun OnboardingScreen(
     isValidUsername: (String) -> Boolean,
-    onContinue: (username: String, onResultError: (String) -> Unit) -> Unit
+    onContinue: (username: String, onResultError: (message: String, canContinueOffline: Boolean) -> Unit) -> Unit,
+    onContinueOffline: (username: String) -> Unit = {}
 ) {
     var username by remember { mutableStateOf("") }
     var showError by remember { mutableStateOf(false) }
     var serverError by remember { mutableStateOf<String?>(null) }
+    var allowOfflineContinue by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
     var entered by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
@@ -86,15 +89,29 @@ fun OnboardingScreen(
             isSubmitting = true
             showError = false
             serverError = null
+            allowOfflineContinue = false
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
-            onContinue(candidate) { errorMsg ->
+            onContinue(candidate) { errorMsg, canOffline ->
                 isSubmitting = false
                 serverError = errorMsg
+                allowOfflineContinue = canOffline
             }
         } else {
             showError = true
             serverError = null
+            allowOfflineContinue = false
+        }
+    }
+
+    fun submitOffline() {
+        if (isSubmitting) return
+        val candidate = username.trim()
+        if (isValidUsername(candidate)) {
+            isSubmitting = true
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            onContinueOffline(candidate)
         }
     }
 
@@ -165,15 +182,18 @@ fun OnboardingScreen(
                             username = username,
                             showError = showError,
                             serverError = serverError,
+                            allowOfflineContinue = allowOfflineContinue,
                             isSubmitting = isSubmitting,
                             onUsernameChange = { next ->
                                 if (!isSubmitting) {
                                     username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
                                     showError = false
                                     serverError = null
+                                    allowOfflineContinue = false
                                 }
                             },
-                            onSubmit = ::submitUsername
+                            onSubmit = ::submitUsername,
+                            onSubmitOffline = ::submitOffline
                         )
                     }
                 }
@@ -221,15 +241,18 @@ fun OnboardingScreen(
                         username = username,
                         showError = showError,
                         serverError = serverError,
+                        allowOfflineContinue = allowOfflineContinue,
                         isSubmitting = isSubmitting,
                         onUsernameChange = { next ->
                             if (!isSubmitting) {
                                 username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
                                 showError = false
                                 serverError = null
+                                allowOfflineContinue = false
                             }
                         },
-                        onSubmit = ::submitUsername
+                        onSubmit = ::submitUsername,
+                        onSubmitOffline = ::submitOffline
                     )
                 }
             }
@@ -242,9 +265,11 @@ private fun OnboardingUsernameForm(
     username: String,
     showError: Boolean,
     serverError: String?,
+    allowOfflineContinue: Boolean,
     isSubmitting: Boolean,
     onUsernameChange: (String) -> Unit,
-    onSubmit: () -> Unit
+    onSubmit: () -> Unit,
+    onSubmitOffline: () -> Unit
 ) {
     TextField(
         value = username,
@@ -343,6 +368,20 @@ private fun OnboardingUsernameForm(
                 text = stringResource(R.string.username_continue),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+
+    if (allowOfflineContinue && !isSubmitting && username.length >= 3) {
+        Spacer(modifier = Modifier.height(6.dp))
+        TextButton(
+            onClick = onSubmitOffline,
+            modifier = Modifier.testTag("continue_offline_button")
+        ) {
+            Text(
+                text = "Continue Offline (Wi-Fi Only)",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
             )
         }
     }

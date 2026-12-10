@@ -13,6 +13,7 @@ import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.p2p.LocalNetworkSignaling
 import com.example.ui.components.OurCallBitmapCache
 import com.example.update.GitHubUpdateManager
+import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,6 +41,11 @@ class PulseCallApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppDiagnosticsLogger.install(this)
+        runCatching {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                FirebaseApp.initializeApp(this)
+            }
+        }
         LocalVaultCrypto.init(this)
         LocalVaultCrypto.clearEphemeralCache(this)
         AvatarStore.init(this)
@@ -56,6 +62,7 @@ class PulseCallApp : Application() {
         appScope.launch {
             runCatching { repository.syncBuildGitHubRepoIfChanged() }
             runCatching { repository.migrateLegacyPlaintextStorageToEncryptedVault() }
+            runCatching { localSignaling.prewarmFirebaseAuth() }
         }
         updateManager.startBackgroundMonitoring()
     }

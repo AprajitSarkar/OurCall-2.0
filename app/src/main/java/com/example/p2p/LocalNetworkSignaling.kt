@@ -183,6 +183,10 @@ class LocalNetworkSignaling(
     val isAdmin: StateFlow<Boolean>
         get() = internetRelay.isAdmin
 
+    fun prewarmFirebaseAuth() {
+        internetRelay.prewarmAuth()
+    }
+
     suspend fun claimUsername(
         username: String,
         deviceId: String,
