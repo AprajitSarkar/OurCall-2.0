@@ -13,11 +13,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +63,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,6 +72,7 @@ import com.example.R
 import com.example.data.local.CallType
 import com.example.data.local.FriendEntity
 import com.example.p2p.DiscoveredPeer
+import com.example.p2p.InternetSignalingRelay
 import com.example.ui.InviteSessionUiState
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
@@ -92,6 +97,7 @@ fun ConnectPeerPane(
     discoveredPeers: List<DiscoveredPeer>,
     friends: List<FriendEntity>,
     isLocalActive: Boolean,
+    myUsername: String = "",
     myPairCode: String,
     myPairQrUri: String,
     inviteState: InviteSessionUiState,
@@ -202,7 +208,7 @@ fun ConnectPeerPane(
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                                 )
                                 Text(
-                                    text = "5-digit code • Tap QR to enlarge • Works offline on Wi-Fi",
+                                    text = "@username, 5-digit code, or QR • Works on Wi-Fi & internet",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -236,6 +242,40 @@ fun ConnectPeerPane(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
+                                        if (myUsername.isNotBlank()) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                                shape = RoundedCornerShape(50),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(50))
+                                                    .clickable {
+                                                        clipboard.setText(AnnotatedString("@$myUsername"))
+                                                        onCopyFeedback("Username @$myUsername copied")
+                                                    }
+                                                    .testTag("permanent_username_chip")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "Permanent ID: @$myUsername",
+                                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.Filled.ContentCopy,
+                                                        contentDescription = "Copy username",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+
                                         Text(
                                             text = "YOUR 5-DIGIT PAIR CODE",
                                             style = MaterialTheme.typography.labelSmall,
@@ -251,6 +291,7 @@ fun ConnectPeerPane(
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                         Row(
+                                            modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
@@ -259,33 +300,80 @@ fun ConnectPeerPane(
                                                     clipboard.setText(AnnotatedString(myPairCode))
                                                     onCopyFeedback("Pair code $myPairCode copied")
                                                 },
-                                                shape = RoundedCornerShape(50)
+                                                shape = RoundedCornerShape(50),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("copy_pair_code_button")
                                             ) {
-                                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(5.dp))
-                                                Text("Copy")
+                                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    text = "Copy",
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
                                             }
                                             FilledTonalButton(
                                                 onClick = onRegeneratePairCode,
-                                                shape = RoundedCornerShape(50)
+                                                shape = RoundedCornerShape(50),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("new_pair_code_button")
                                             ) {
-                                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(5.dp))
-                                                Text("New")
+                                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    text = "New",
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
                                             }
                                             FilledTonalButton(
                                                 onClick = {
+                                                    val shareText = buildString {
+                                                        append("Pair with me on OurCall\n")
+                                                        if (myUsername.isNotBlank()) append("Username: @$myUsername\n")
+                                                        append("5-Digit Code: $myPairCode")
+                                                        if (myPairQrUri.isNotBlank()) append("\n$myPairQrUri")
+                                                    }
                                                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                                         type = "text/plain"
-                                                        putExtra(Intent.EXTRA_TEXT, "Pair with me on OurCall: $myPairCode\n$myPairQrUri")
+                                                        putExtra(Intent.EXTRA_SUBJECT, "Pair with me on OurCall")
+                                                        putExtra(Intent.EXTRA_TEXT, shareText)
                                                     }
-                                                    context.startActivity(Intent.createChooser(shareIntent, "Share OurCall Pair Code"))
+                                                    val chooser = Intent.createChooser(shareIntent, "Share OurCall Invite").apply {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                    val launched = runCatching {
+                                                        context.startActivity(chooser)
+                                                        true
+                                                    }.getOrDefault(false)
+                                                    if (!launched) {
+                                                        clipboard.setText(AnnotatedString(shareText))
+                                                        onCopyFeedback("Pair invite copied to clipboard")
+                                                    }
                                                 },
-                                                shape = RoundedCornerShape(50)
+                                                shape = RoundedCornerShape(50),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("share_pair_code_button")
                                             ) {
-                                                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.width(5.dp))
-                                                Text("Share")
+                                                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    text = "Share",
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
                                             }
                                         }
 
@@ -302,7 +390,20 @@ fun ConnectPeerPane(
                                     }
                                 }
 
-                                // Enter friend's 5-digit code or scan QR
+                                // Enter friend's 5-digit code OR permanent @username, or scan QR
+                                val canSubmitPair = remember(friendCodeInput) {
+                                    InternetSignalingRelay.isValidPairCode(friendCodeInput) ||
+                                        InternetSignalingRelay.isValidUsernameKey(friendCodeInput)
+                                }
+                                fun submitFriendPair() {
+                                    val candidate = friendCodeInput.trim()
+                                    if (InternetSignalingRelay.isValidPairCode(candidate) ||
+                                        InternetSignalingRelay.isValidUsernameKey(candidate)
+                                    ) {
+                                        onPairWithCode(candidate)
+                                        friendCodeInput = ""
+                                    }
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -310,26 +411,37 @@ fun ConnectPeerPane(
                                 ) {
                                     OutlinedTextField(
                                         value = friendCodeInput,
-                                        onValueChange = { friendCodeInput = it.filter { ch -> ch.isDigit() }.take(5) },
-                                        placeholder = { Text("Enter 5-digit code") },
+                                        onValueChange = { next ->
+                                            val cleaned = next.filterIndexed { idx, ch ->
+                                                ch.isLetterOrDigit() || ch == '_' || (ch == '@' && idx == 0)
+                                            }
+                                            friendCodeInput = cleaned.take(25)
+                                        },
+                                        placeholder = {
+                                            Text(
+                                                text = "5-digit code or @username",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
                                         singleLine = true,
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(onDone = { submitFriendPair() }),
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier
                                             .weight(1f)
                                             .testTag("pair_five_digit_input")
                                     )
                                     Button(
-                                        onClick = {
-                                            if (friendCodeInput.length == 5) {
-                                                onPairWithCode(friendCodeInput)
-                                                friendCodeInput = ""
-                                            }
-                                        },
-                                        enabled = friendCodeInput.length == 5,
+                                        onClick = { submitFriendPair() },
+                                        enabled = canSubmitPair,
                                         shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.height(54.dp)
+                                        contentPadding = PaddingValues(horizontal = 16.dp),
+                                        modifier = Modifier
+                                            .height(54.dp)
+                                            .testTag("pair_submit_button")
                                     ) {
-                                        Text("Pair")
+                                        Text("Pair", maxLines = 1, softWrap = false)
                                     }
                                     IconButton(
                                         onClick = onOpenQrScanner,
@@ -337,6 +449,7 @@ fun ConnectPeerPane(
                                             .size(54.dp)
                                             .clip(RoundedCornerShape(14.dp))
                                             .background(MaterialTheme.colorScheme.primaryContainer)
+                                            .testTag("pair_scan_qr_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.QrCodeScanner,

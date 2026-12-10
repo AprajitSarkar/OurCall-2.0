@@ -552,6 +552,7 @@ fun HomeScreen(
                             discoveredPeers = discoveredPeers.values.toList(),
                             friends = friends,
                             isLocalActive = isLocalDiscoveryActive,
+                            myUsername = profile?.username.orEmpty(),
                             myPairCode = myPairCode,
                             myPairQrUri = myPairQrUri,
                             inviteState = inviteState,

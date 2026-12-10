@@ -149,6 +149,12 @@ class PulseCallRepository(
         dao.updateFriendEndpoint(deviceId, host, port, System.currentTimeMillis())
     }
 
+    suspend fun updateFriendLastSeen(deviceId: String, seenAt: Long) {
+        if (seenAt > 0L) {
+            dao.updateFriendLastSeen(deviceId, seenAt)
+        }
+    }
+
     suspend fun setFriendFavorite(deviceId: String, favorite: Boolean) {
         dao.setFriendFavorite(deviceId, favorite)
     }

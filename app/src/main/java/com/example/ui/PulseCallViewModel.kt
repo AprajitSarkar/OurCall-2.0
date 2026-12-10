@@ -227,8 +227,17 @@ class PulseCallViewModel(
                 }
                 when (val claim = withContext(Dispatchers.IO) { localSignaling.claimUsername(trimmed, deviceId) }) {
                     is UsernameClaimResult.Claimed -> {
-                        withContext(Dispatchers.IO) {
+                        val savedProfile = withContext(Dispatchers.IO) {
                             repository.createOrUpdateProfile(trimmed)
+                        }
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                localSignaling.claimUsername(
+                                    username = trimmed,
+                                    deviceId = savedProfile.deviceId,
+                                    publicKeyBase64 = savedProfile.publicKeyBase64
+                                )
+                            }
                         }
                         localSignaling.refreshAdvertising()
                         refreshMyPairQrUri()
@@ -275,8 +284,8 @@ class PulseCallViewModel(
         refreshMyPairQrUri()
     }
 
-    fun pairWithCode(code: String) {
-        localSignaling.pairByFiveDigitCode(code)
+    fun pairWithCode(codeOrUsername: String) {
+        localSignaling.pairByCodeOrUsername(codeOrUsername)
     }
 
     fun createRoom() {
@@ -460,9 +469,9 @@ class PulseCallViewModel(
                 return
             }
         }
-        // 3. Direct 5-digit pairing code
-        if (trimmed.matches(Regex("^\\d{5}$"))) {
-            localSignaling.pairByFiveDigitCode(trimmed)
+        // 3. Direct 5-digit pairing code or permanent @username
+        if (trimmed.matches(Regex("^\\d{5}$")) || trimmed.startsWith("@")) {
+            localSignaling.pairByCodeOrUsername(trimmed)
             return
         }
         // 3. Serverless WebRTC Invite Offer / Reply Code (PC1:...)

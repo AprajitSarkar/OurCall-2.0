@@ -11,7 +11,13 @@
     "usernames": {
       "$username": {
         ".read": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/)",
-        ".write": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/) && ((!data.exists() && newData.hasChildren(['ownerUid', 'deviceId', 'displayName', 'claimedAt']) && newData.child('ownerUid').val() === auth.uid && newData.child('deviceId').isString() && newData.child('deviceId').val().length <= 128 && newData.child('displayName').isString() && newData.child('displayName').val().length <= 24 && newData.child('claimedAt').isNumber()) || (data.exists() && data.child('ownerUid').val() === auth.uid && (!newData.exists() || (newData.hasChildren(['ownerUid', 'deviceId', 'displayName', 'claimedAt']) && newData.child('ownerUid').val() === auth.uid && newData.child('deviceId').isString() && newData.child('deviceId').val().length <= 128 && newData.child('displayName').isString() && newData.child('displayName').val().length <= 24 && newData.child('claimedAt').isNumber()))))"
+        ".write": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/) && newData.exists() && (!data.exists() || data.child('ownerUid').val() === auth.uid) && newData.hasChildren(['ownerUid', 'deviceId', 'displayName', 'claimedAt']) && newData.child('ownerUid').val() === auth.uid && newData.child('deviceId').isString() && newData.child('deviceId').val().length <= 128 && newData.child('displayName').isString() && newData.child('displayName').val().length <= 24 && newData.child('claimedAt').isNumber() && (!newData.child('publicKeyBase64').exists() || (newData.child('publicKeyBase64').isString() && newData.child('publicKeyBase64').val().length <= 512)) && (!newData.child('online').exists() || newData.child('online').isBoolean()) && (!newData.child('lastSeen').exists() || newData.child('lastSeen').isNumber()) && (!newData.child('pairCode').exists() || (newData.child('pairCode').isString() && newData.child('pairCode').val().matches(/^[0-9]{5}$/)))"
+      }
+    },
+    "pair_codes": {
+      "$code": {
+        ".read": "auth != null && $code.matches(/^[0-9]{5}$/)",
+        ".write": "auth != null && $code.matches(/^[0-9]{5}$/) && ((!newData.exists() && (!data.exists() || data.child('ownerUid').val() === auth.uid)) || (newData.exists() && (!data.exists() || data.child('ownerUid').val() === auth.uid || (now - data.child('updatedAt').val() > 3600000)) && newData.hasChildren(['ownerUid', 'deviceId', 'username', 'publicKeyBase64', 'updatedAt']) && newData.child('ownerUid').val() === auth.uid && newData.child('deviceId').isString() && newData.child('deviceId').val().length <= 128 && newData.child('username').isString() && newData.child('username').val().length <= 24 && newData.child('publicKeyBase64').isString() && newData.child('publicKeyBase64').val().length <= 512 && newData.child('updatedAt').isNumber()))"
       }
     },
     "inbox": {

@@ -50,8 +50,12 @@ class ExampleRobolectricTest {
 
     @Test
     fun `username normalization and invalid claim validation`() = runBlocking {
-        assertEquals("cozmo", InternetSignalingRelay.normalizeUsername("  Cozmo  "))
+        assertEquals("cozmo", InternetSignalingRelay.normalizeUsername("  @Cozmo  "))
         assertEquals("user_123", InternetSignalingRelay.normalizeUsername("User_123"))
+        assertTrue(InternetSignalingRelay.isValidPairCode("54728"))
+        assertFalse(InternetSignalingRelay.isValidPairCode("5472"))
+        assertTrue(InternetSignalingRelay.isValidUsernameKey("@Cozmo"))
+        assertFalse(InternetSignalingRelay.isValidUsernameKey("a!"))
 
         val app = ApplicationProvider.getApplicationContext<PulseCallApp>()
         val relayScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

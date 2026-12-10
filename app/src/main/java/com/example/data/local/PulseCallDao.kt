@@ -38,6 +38,9 @@ interface PulseCallDao {
     @Query("UPDATE friends SET lastHostAddress = :host, lastPort = :port, lastSeenAt = :seenAt WHERE friendDeviceId = :deviceId")
     suspend fun updateFriendEndpoint(deviceId: String, host: String, port: Int, seenAt: Long)
 
+    @Query("UPDATE friends SET lastSeenAt = :seenAt WHERE friendDeviceId = :deviceId")
+    suspend fun updateFriendLastSeen(deviceId: String, seenAt: Long)
+
     @Query("UPDATE friends SET publicKeyBase64 = :publicKey, safetyCode = :safetyCode, lastSeenAt = :seenAt WHERE friendDeviceId = :deviceId")
     suspend fun updateFriendKey(deviceId: String, publicKey: String, safetyCode: String, seenAt: Long)
 
