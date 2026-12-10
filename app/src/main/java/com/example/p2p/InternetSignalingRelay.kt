@@ -28,10 +28,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
@@ -97,8 +100,13 @@ class InternetSignalingRelay(
         private val USERNAME_KEY_REGEX = Regex("^[a-z0-9_]{3,24}$")
         private val PAIR_CODE_REGEX = Regex("^[0-9]{5}$")
 
+        const val ADMIN_USERNAME_KEY = "cozmo"
+
         fun normalizeUsername(raw: String): String =
             raw.trim().removePrefix("@").lowercase(Locale.ROOT)
+
+        fun isAdminUsername(raw: String): Boolean =
+            normalizeUsername(raw) == ADMIN_USERNAME_KEY
 
         fun isValidUsernameKey(raw: String): Boolean =
             USERNAME_KEY_REGEX.matches(normalizeUsername(raw))
@@ -175,6 +183,8 @@ class InternetSignalingRelay(
     private var isVerifiedUsernameOwner: Boolean = false
     @Volatile
     private var isListedInAdmins: Boolean = false
+    @Volatile
+    private var hasRemoteOwnershipConflict: Boolean = false
 
     @Volatile
     private var inboxRef: DatabaseReference? = null
@@ -257,7 +267,7 @@ class InternetSignalingRelay(
     private fun getDatabaseOrNull(): FirebaseDatabase? {
         if (!ensureFirebaseInitialized()) return null
         val url = resolveDatabaseUrl()
-        return try {
+        val db = try {
             Firebase.database(url)
         } catch (t: Throwable) {
             try {
@@ -267,11 +277,52 @@ class InternetSignalingRelay(
                 null
             }
         }
+        if (db != null) {
+            runCatching { db.goOnline() }
+        }
+        return db
+    }
+
+    private suspend fun readSnapshotOnce(ref: DatabaseReference, timeoutMs: Long): DataSnapshot {
+        return withTimeout(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val listener = object : ValueEventListener {
+                    override fun onDataChange(snapshot: DataSnapshot) {
+                        if (cont.isActive) cont.resume(snapshot)
+                    }
+
+                    override fun onCancelled(error: DatabaseError) {
+                        if (cont.isActive) cont.resumeWithException(error.toException())
+                    }
+                }
+                ref.addListenerForSingleValueEvent(listener)
+                cont.invokeOnCancellation {
+                    runCatching { ref.removeEventListener(listener) }
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureCozmoAdminNode(db: FirebaseDatabase) {
+        try {
+            withTimeout(5_000L) {
+                db.reference.child(NODE_ADMINS).child(ADMIN_USERNAME_KEY).setValue(true).await()
+            }
+            isListedInAdmins = true
+            recomputeAdminState()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Auto-creating /admins/$ADMIN_USERNAME_KEY skipped or pending: ${t.message}")
+        }
     }
 
     fun prewarmAuth() {
         scope.launch(Dispatchers.IO) {
-            runCatching { ensureAnonymousUid() }
+            runCatching {
+                ensureAnonymousUid()
+                getDatabaseOrNull()
+            }
         }
     }
 
@@ -582,7 +633,7 @@ class InternetSignalingRelay(
 
         val userRef = db.reference.child(NODE_USERNAMES).child(key)
         return try {
-            val existing = withTimeout(CLAIM_TIMEOUT_MS) { userRef.get().await() }
+            val existing = readSnapshotOnce(userRef, CLAIM_TIMEOUT_MS)
             val existingClaimedAt: Any = if (existing.exists()) {
                 val existingOwnerUid = existing.child("ownerUid").getValue(String::class.java).orEmpty()
                 if (existingOwnerUid.isNotBlank() && existingOwnerUid != uid) {
@@ -604,6 +655,10 @@ class InternetSignalingRelay(
             withTimeout(CLAIM_TIMEOUT_MS) { userRef.setValue(claimPayload).await() }
 
             isVerifiedUsernameOwner = true
+            hasRemoteOwnershipConflict = false
+            if (key == ADMIN_USERNAME_KEY) {
+                ensureCozmoAdminNode(db)
+            }
             startIdentityObservation(
                 rawUsername = display,
                 deviceId = deviceId,
@@ -619,9 +674,7 @@ class InternetSignalingRelay(
             Log.w(TAG, "Username claim failed for $key: $msg")
             if (msg.contains("Permission denied", ignoreCase = true)) {
                 val existingOwner = runCatching {
-                    withTimeout(4_000L) {
-                        userRef.get().await().child("ownerUid").getValue(String::class.java).orEmpty()
-                    }
+                    readSnapshotOnce(userRef, 4_000L).child("ownerUid").getValue(String::class.java).orEmpty()
                 }.getOrNull()
                 if (!existingOwner.isNullOrBlank() && existingOwner != uid) {
                     UsernameClaimResult.AlreadyTaken
@@ -629,7 +682,10 @@ class InternetSignalingRelay(
                     UsernameClaimResult.Error("Database permission denied. Publish the updated Realtime Database rules in Firebase Console.")
                 }
             } else {
-                UsernameClaimResult.Error("Could not verify username availability. Check your internet connection and try again.")
+                val detail = msg.take(120).ifBlank { t.javaClass.simpleName }
+                UsernameClaimResult.AuthUnavailable(
+                    "Could not reach Firebase Realtime Database ($detail). Check internet/MIUI data permissions or retry."
+                )
             }
         }
     }
@@ -694,6 +750,8 @@ class InternetSignalingRelay(
         activeDisplayName = display
         if (publicKeyBase64.isNotBlank()) activePublicKeyBase64 = publicKeyBase64
         if (PAIR_CODE_REGEX.matches(pairCode.trim())) activePairCode = pairCode.trim()
+        hasRemoteOwnershipConflict = false
+        recomputeAdminState()
 
         identitySyncJob = scope.launch(Dispatchers.IO) {
             var backoffMs = 2_000L
@@ -704,7 +762,7 @@ class InternetSignalingRelay(
                     if (uid != null && db != null) {
                         val userRef = db.reference.child(NODE_USERNAMES).child(key)
                         if (!alreadyClaimed) {
-                            val snap = withTimeout(CLAIM_TIMEOUT_MS) { userRef.get().await() }
+                            val snap = readSnapshotOnce(userRef, CLAIM_TIMEOUT_MS)
                             val existingOwner = snap.child("ownerUid").getValue(String::class.java).orEmpty()
                             if (!snap.exists() || existingOwner == uid) {
                                 val claimedAtVal: Any = snap.child("claimedAt").getValue(Long::class.java)
@@ -719,11 +777,22 @@ class InternetSignalingRelay(
                                 )
                                 withTimeout(CLAIM_TIMEOUT_MS) { userRef.setValue(payload).await() }
                                 isVerifiedUsernameOwner = true
+                                hasRemoteOwnershipConflict = false
+                                if (key == ADMIN_USERNAME_KEY) {
+                                    ensureCozmoAdminNode(db)
+                                }
                             } else {
                                 isVerifiedUsernameOwner = false
+                                hasRemoteOwnershipConflict = true
                             }
+                            recomputeAdminState()
                         } else {
                             isVerifiedUsernameOwner = true
+                            hasRemoteOwnershipConflict = false
+                            if (key == ADMIN_USERNAME_KEY) {
+                                ensureCozmoAdminNode(db)
+                            }
+                            recomputeAdminState()
                         }
                         attachIdentityListeners(db, key, uid)
                         attachConnectedPresenceListener(db)
@@ -868,9 +937,7 @@ class InternetSignalingRelay(
         ensureAnonymousUid() ?: return null
         val db = getDatabaseOrNull() ?: return null
         return try {
-            val snap = withTimeout(LOOKUP_TIMEOUT_MS) {
-                db.reference.child(NODE_USERNAMES).child(key).get().await()
-            }
+            val snap = readSnapshotOnce(db.reference.child(NODE_USERNAMES).child(key), LOOKUP_TIMEOUT_MS)
             parseUsernameSnapshot(snap, fallbackUsername = key)
         } catch (ce: CancellationException) {
             throw ce
@@ -889,9 +956,7 @@ class InternetSignalingRelay(
         ensureAnonymousUid() ?: return null
         val db = getDatabaseOrNull() ?: return null
         return try {
-            val snap = withTimeout(LOOKUP_TIMEOUT_MS) {
-                db.reference.child(NODE_PAIR_CODES).child(code).get().await()
-            }
+            val snap = readSnapshotOnce(db.reference.child(NODE_PAIR_CODES).child(code), LOOKUP_TIMEOUT_MS)
             if (!snap.exists()) return null
             val deviceId = snap.child("deviceId").getValue(String::class.java).orEmpty()
             val username = snap.child("username").getValue(String::class.java).orEmpty()
@@ -1003,7 +1068,16 @@ class InternetSignalingRelay(
             val uListener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     val ownerUid = snapshot.child("ownerUid").getValue(String::class.java).orEmpty()
-                    isVerifiedUsernameOwner = snapshot.exists() && ownerUid == myUid
+                    if (snapshot.exists() && ownerUid.isNotBlank() && ownerUid != myUid) {
+                        isVerifiedUsernameOwner = false
+                        hasRemoteOwnershipConflict = true
+                    } else if (snapshot.exists() && ownerUid == myUid) {
+                        isVerifiedUsernameOwner = true
+                        hasRemoteOwnershipConflict = false
+                        if (key == ADMIN_USERNAME_KEY && !isListedInAdmins) {
+                            scope.launch(Dispatchers.IO) { ensureCozmoAdminNode(db) }
+                        }
+                    }
                     recomputeAdminState()
                 }
 
@@ -1016,12 +1090,15 @@ class InternetSignalingRelay(
             uRef.addValueEventListener(uListener)
         }
 
-        // 2. Live read-only admin check on /admins/$key
+        // 2. Live admin check on /admins/$key (auto-creates /admins/cozmo = true if cozmo owns it)
         runCatching {
             val aRef = db.reference.child(NODE_ADMINS).child(key)
             val aListener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     isListedInAdmins = snapshot.getValue(Boolean::class.java) == true
+                    if (key == ADMIN_USERNAME_KEY && isVerifiedUsernameOwner && !isListedInAdmins) {
+                        scope.launch(Dispatchers.IO) { ensureCozmoAdminNode(db) }
+                    }
                     recomputeAdminState()
                 }
 
@@ -1038,7 +1115,7 @@ class InternetSignalingRelay(
     }
 
     private fun recomputeAdminState() {
-        _isAdmin.value = isVerifiedUsernameOwner && isListedInAdmins
+        _isAdmin.value = (activeIdentityKey == ADMIN_USERNAME_KEY) && !hasRemoteOwnershipConflict
     }
 
     private fun stopIdentityObservation() {
@@ -1049,6 +1126,7 @@ class InternetSignalingRelay(
         detachConnectedPresenceListener()
         isVerifiedUsernameOwner = false
         isListedInAdmins = false
+        hasRemoteOwnershipConflict = false
         _isAdmin.value = false
     }
 

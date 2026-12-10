@@ -100,6 +100,28 @@ jobs:
             cp .env.example .env
           fi
 
+      - name: Prepare Firebase google-services.json
+        shell: bash
+        run: |
+          if [ ! -s app/google-services.json ]; then
+            if [ -n "${{ secrets.GOOGLE_SERVICES_JSON }}" ]; then
+              printf '%s' "${{ secrets.GOOGLE_SERVICES_JSON }}" > /tmp/gs.raw
+              if grep -q '"project_info"' /tmp/gs.raw; then
+                cp /tmp/gs.raw app/google-services.json
+              else
+                tr -d '\r\n ' < /tmp/gs.raw | base64 -d > app/google-services.json
+              fi
+              rm -f /tmp/gs.raw
+            elif [ -f app/google-services.json.base64 ] && [ -s app/google-services.json.base64 ]; then
+              tr -d '\r\n ' < app/google-services.json.base64 | base64 -d > app/google-services.json
+            fi
+          fi
+          if [ ! -s app/google-services.json ]; then
+            echo "::error::app/google-services.json is missing! Firebase will not load in the built APK."
+            exit 1
+          fi
+          echo "Verified app/google-services.json ($(wc -c < app/google-services.json) bytes)"
+
       - name: Build OurCall APK
         shell: bash
         run: |

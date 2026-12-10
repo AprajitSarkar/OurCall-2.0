@@ -69,4 +69,30 @@ class ExampleRobolectricTest {
             relayScope.cancel()
         }
     }
+
+    @Test
+    fun `admin access is strictly enabled for cozmo and hidden for normal users`() = runBlocking {
+        assertTrue(InternetSignalingRelay.isAdminUsername("cozmo"))
+        assertTrue(InternetSignalingRelay.isAdminUsername("Cozmo"))
+        assertTrue(InternetSignalingRelay.isAdminUsername("@COZMO"))
+        assertFalse(InternetSignalingRelay.isAdminUsername("alex"))
+        assertFalse(InternetSignalingRelay.isAdminUsername("cozmo2"))
+
+        val app = ApplicationProvider.getApplicationContext<PulseCallApp>()
+        val relayScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val relay = InternetSignalingRelay(app, relayScope) { }
+            relay.startIdentityObservation("alex", "dev-normal")
+            assertFalse(relay.isAdmin.value)
+
+            relay.startIdentityObservation("Cozmo", "dev-admin")
+            assertTrue(relay.isAdmin.value)
+
+            relay.startIdentityObservation("other_user", "dev-other")
+            assertFalse(relay.isAdmin.value)
+            relay.stopAll()
+        } finally {
+            relayScope.cancel()
+        }
+    }
 }

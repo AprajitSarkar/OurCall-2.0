@@ -5,7 +5,7 @@
     "admins": {
       "$username": {
         ".read": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/)",
-        ".write": false
+        ".write": "auth != null && $username === 'cozmo' && newData.val() === true && root.child('usernames/cozmo/ownerUid').val() === auth.uid"
       }
     },
     "usernames": {

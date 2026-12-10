@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Base64
 
 plugins {
   alias(libs.plugins.android.application)
@@ -96,6 +97,16 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+}
+
+// Restore app/google-services.json from app/google-services.json.base64 if a GitHub sync or ZIP export omitted it.
+run {
+  val gsFile = file("google-services.json")
+  val gsBase64File = file("google-services.json.base64")
+  if ((!gsFile.exists() || gsFile.length() == 0L) && gsBase64File.exists() && gsBase64File.length() > 0L) {
+    val cleaned = gsBase64File.readText().replace(Regex("\\s+"), "")
+    gsFile.writeBytes(Base64.getDecoder().decode(cleaned))
+  }
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
