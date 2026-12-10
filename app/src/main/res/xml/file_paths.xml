@@ -4,5 +4,6 @@
     <files-path name="ourcall_internal_backups" path="OurCall Backup/" />
     <external-files-path name="ourcall_logs" path="OurCallLogs/" />
     <external-files-path name="ourcall_backups" path="Download/OurCall Backup/" />
+    <external-files-path name="ourcall_updates" path="Download/" />
     <cache-path name="ourcall_cache" path="." />
 </paths>

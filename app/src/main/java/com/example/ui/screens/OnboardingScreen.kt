@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -44,6 +45,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -61,11 +69,34 @@ import com.example.R
 @Composable
 fun OnboardingScreen(
     isValidUsername: (String) -> Boolean,
-    onContinue: (String) -> Unit
+    onContinue: (username: String, onResultError: (String) -> Unit) -> Unit
 ) {
     var username by remember { mutableStateOf("") }
     var showError by remember { mutableStateOf(false) }
+    var serverError by remember { mutableStateOf<String?>(null) }
+    var isSubmitting by remember { mutableStateOf(false) }
     var entered by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    fun submitUsername() {
+        if (isSubmitting) return
+        val candidate = username.trim()
+        if (isValidUsername(candidate)) {
+            isSubmitting = true
+            showError = false
+            serverError = null
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            onContinue(candidate) { errorMsg ->
+                isSubmitting = false
+                serverError = errorMsg
+            }
+        } else {
+            showError = true
+            serverError = null
+        }
+    }
 
     LaunchedEffect(Unit) { entered = true }
 
@@ -133,17 +164,16 @@ fun OnboardingScreen(
                         OnboardingUsernameForm(
                             username = username,
                             showError = showError,
+                            serverError = serverError,
+                            isSubmitting = isSubmitting,
                             onUsernameChange = { next ->
-                                username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
-                                showError = false
-                            },
-                            onSubmit = {
-                                if (isValidUsername(username)) {
-                                    onContinue(username)
-                                } else {
-                                    showError = true
+                                if (!isSubmitting) {
+                                    username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
+                                    showError = false
+                                    serverError = null
                                 }
-                            }
+                            },
+                            onSubmit = ::submitUsername
                         )
                     }
                 }
@@ -190,17 +220,16 @@ fun OnboardingScreen(
                     OnboardingUsernameForm(
                         username = username,
                         showError = showError,
+                        serverError = serverError,
+                        isSubmitting = isSubmitting,
                         onUsernameChange = { next ->
-                            username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
-                            showError = false
-                        },
-                        onSubmit = {
-                            if (isValidUsername(username)) {
-                                onContinue(username)
-                            } else {
-                                showError = true
+                            if (!isSubmitting) {
+                                username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
+                                showError = false
+                                serverError = null
                             }
-                        }
+                        },
+                        onSubmit = ::submitUsername
                     )
                 }
             }
@@ -212,12 +241,15 @@ fun OnboardingScreen(
 private fun OnboardingUsernameForm(
     username: String,
     showError: Boolean,
+    serverError: String?,
+    isSubmitting: Boolean,
     onUsernameChange: (String) -> Unit,
     onSubmit: () -> Unit
 ) {
     TextField(
         value = username,
         onValueChange = onUsernameChange,
+        enabled = !isSubmitting,
         placeholder = {
             Text(
                 text = stringResource(R.string.username_placeholder),
@@ -245,28 +277,41 @@ private fun OnboardingUsernameForm(
         keyboardActions = KeyboardActions(onDone = { onSubmit() }),
         modifier = Modifier
             .fillMaxWidth()
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) {
+                    if (keyEvent.type == KeyEventType.KeyUp) {
+                        onSubmit()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             .testTag("username_input")
     )
 
     Spacer(modifier = Modifier.height(8.dp))
 
+    val hasError = showError || !serverError.isNullOrBlank()
     Text(
-        text = if (showError) {
-            stringResource(R.string.error_username_invalid)
-        } else {
-            "Reinstalling on this device? Enter your previous username to recover friends & calls automatically."
+        text = when {
+            !serverError.isNullOrBlank() -> serverError
+            showError -> stringResource(R.string.error_username_invalid)
+            else -> "Each username is unique to one active device. Reinstalling on this device? Enter your previous username to recover friends & calls."
         },
         style = MaterialTheme.typography.bodySmall,
-        color = if (showError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        color = if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
-        modifier = Modifier.padding(horizontal = 8.dp)
+        modifier = Modifier
+            .padding(horizontal = 8.dp)
+            .testTag("username_status_text")
     )
 
     Spacer(modifier = Modifier.height(24.dp))
 
     Button(
         onClick = onSubmit,
-        enabled = username.length >= 3,
+        enabled = username.length >= 3 && !isSubmitting,
         shape = RoundedCornerShape(50),
         colors = ButtonDefaults.buttonColors(
             containerColor = MaterialTheme.colorScheme.primary,
@@ -277,11 +322,29 @@ private fun OnboardingUsernameForm(
             .height(54.dp)
             .testTag("continue_button")
     ) {
-        Text(
-            text = stringResource(R.string.username_continue),
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold
-        )
+        if (isSubmitting) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+                Text(
+                    text = "Checking availability…",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        } else {
+            Text(
+                text = stringResource(R.string.username_continue),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
     }
 
     Spacer(modifier = Modifier.height(14.dp))

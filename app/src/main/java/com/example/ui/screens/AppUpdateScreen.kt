@@ -88,7 +88,7 @@ fun AppUpdateScreen(
     updateState: UpdateUiState,
     onStartInAppDownload: () -> Unit,
     onCancelDownload: () -> Unit,
-    onOpenDownloads: () -> Unit,
+    onInstallUpdate: () -> Unit,
     onOpenGitHubReleasePage: () -> Unit,
     onRemindLater: () -> Unit,
     onSkipVersion: () -> Unit
@@ -382,7 +382,7 @@ fun AppUpdateScreen(
                                             strokeCap = StrokeCap.Round
                                         )
                                         Text(
-                                            text = "${updateState.downloadedFileName ?: "OurCall update"} is saved in your Downloads folder. Tap Open Downloads below to review and update.",
+                                            text = "${updateState.downloadedFileName ?: "OurCall update"} is ready to install. Tap Install below to update OurCall.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -486,7 +486,7 @@ fun AppUpdateScreen(
                                 }
                                 updateState.downloadCompleted -> {
                                     Button(
-                                        onClick = onOpenDownloads,
+                                        onClick = onInstallUpdate,
                                         shape = RoundedCornerShape(50),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = OnlinePulseGreen,
@@ -495,12 +495,12 @@ fun AppUpdateScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(52.dp)
-                                            .testTag("open_downloaded_update_button")
+                                            .testTag("install_downloaded_update_button")
                                     ) {
-                                        Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Filled.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(8.dp))
                                         Text(
-                                            text = "Open Downloads",
+                                            text = "Install",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.SemiBold
                                         )

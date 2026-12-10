@@ -346,7 +346,7 @@ class CallSessionCoordinator(
                     peerPublicKeyBase64 = offer.callerPublicKeyBase64,
                     safetyCode = safety,
                     isVideoEnabled = offer.callType == CallType.VIDEO,
-                    isPrivacyShieldActive = settings.secureScreenEnabled,
+                    isPrivacyShieldActive = localSignaling.isAdmin.value && settings.secureScreenEnabled,
                     activeResolution = settings.cameraResolution,
                     activeFps = settings.cameraFps,
                     cameraResolution = settings.cameraResolution,
@@ -601,7 +601,7 @@ class CallSessionCoordinator(
                 peerPublicKeyBase64 = friend.publicKeyBase64,
                 safetyCode = baseSafety,
                 isVideoEnabled = callType == CallType.VIDEO,
-                isPrivacyShieldActive = settings.secureScreenEnabled,
+                isPrivacyShieldActive = localSignaling.isAdmin.value && settings.secureScreenEnabled,
                 activeResolution = settings.cameraResolution,
                 activeFps = settings.cameraFps,
                 cameraResolution = settings.cameraResolution,
@@ -684,7 +684,7 @@ class CallSessionCoordinator(
                 peerPublicKeyBase64 = peerPub,
                 safetyCode = baseSafety,
                 isVideoEnabled = snapshot.callType == CallType.VIDEO,
-                isPrivacyShieldActive = settings.secureScreenEnabled,
+                isPrivacyShieldActive = localSignaling.isAdmin.value && settings.secureScreenEnabled,
                 activeResolution = settings.cameraResolution,
                 activeFps = settings.cameraFps,
                 cameraResolution = settings.cameraResolution,
@@ -860,7 +860,7 @@ class CallSessionCoordinator(
             direction = CallDirection.OUTGOING,
             peerUsername = "Awaiting Reply Code…",
             isVideoEnabled = callType == CallType.VIDEO,
-            isPrivacyShieldActive = settings.secureScreenEnabled,
+            isPrivacyShieldActive = localSignaling.isAdmin.value && settings.secureScreenEnabled,
             activeResolution = settings.cameraResolution,
             activeFps = settings.cameraFps,
             cameraResolution = settings.cameraResolution,
@@ -934,7 +934,7 @@ class CallSessionCoordinator(
             peerPublicKeyBase64 = friend.publicKeyBase64,
             safetyCode = safety,
             isVideoEnabled = offer.callType == CallType.VIDEO,
-            isPrivacyShieldActive = settings.secureScreenEnabled,
+            isPrivacyShieldActive = localSignaling.isAdmin.value && settings.secureScreenEnabled,
             activeResolution = settings.cameraResolution,
             activeFps = settings.cameraFps,
             cameraResolution = settings.cameraResolution,
@@ -1029,6 +1029,7 @@ class CallSessionCoordinator(
     }
 
     fun togglePrivacyShield() {
+        if (!localSignaling.isAdmin.value) return
         val nextEnabled = !_callState.value.isPrivacyShieldActive
         _callState.update { it.copy(isPrivacyShieldActive = nextEnabled) }
         if (webRtcEngine.isDataChannelOpen.value) {

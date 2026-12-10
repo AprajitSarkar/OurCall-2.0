@@ -37,7 +37,9 @@ object SystemStatusMonitor {
 
     fun readCurrentSnapshot(context: Context): SystemStatusSnapshot {
         val network = readActiveNetwork(context)
-        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val batteryIntent = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
         val (pct, charging) = parseBatteryIntent(batteryIntent)
         return SystemStatusSnapshot(
             networkType = network,

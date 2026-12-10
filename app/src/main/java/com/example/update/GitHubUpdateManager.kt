@@ -14,9 +14,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
@@ -65,6 +67,13 @@ data class GitHubReleaseInfo(
     val publishedAtMillis: Long
 )
 
+enum class ApkInstallResult {
+    LAUNCHED_INSTALLER,
+    NEEDS_UNKNOWN_SOURCES_PERMISSION,
+    OPENED_DOWNLOADS_FALLBACK,
+    FAILED
+}
+
 data class UpdateUiState(
     val isChecking: Boolean = false,
     val availableUpdate: GitHubReleaseInfo? = null,
@@ -77,6 +86,8 @@ data class UpdateUiState(
     val totalBytes: Long = 0L,
     val downloadSpeedBytesPerSec: Long = 0L,
     val downloadedFileName: String? = null,
+    val downloadedApkFilePath: String? = null,
+    val downloadedApkUri: String? = null,
     val downloadCompleted: Boolean = false,
     val downloadError: String? = null
 )
@@ -290,6 +301,8 @@ class GitHubUpdateManager(
                     totalBytes = release.apkSizeBytes.coerceAtLeast(0L),
                     downloadSpeedBytesPerSec = 0L,
                     downloadedFileName = fileName,
+                    downloadedApkFilePath = null,
+                    downloadedApkUri = null,
                     downloadCompleted = false,
                     downloadError = null,
                     statusMessage = "Downloading $fileName…"
@@ -297,7 +310,7 @@ class GitHubUpdateManager(
             }
 
             var mediaStoreUri: Uri? = null
-            var legacyFile: File? = null
+            var installableFile: File? = null
             try {
                 val conn = openConnectionWithVerifiedRedirects(downloadUrl)
                 val code = conn.responseCode
@@ -308,62 +321,74 @@ class GitHubUpdateManager(
                 val contentLength = conn.contentLengthLong.takeIf { it > 0L } ?: release.apkSizeBytes.coerceAtLeast(0L)
                 _state.update { it.copy(totalBytes = contentLength) }
 
-                val outputStream: OutputStream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OurCall")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                    val resolver = context.contentResolver
-                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("Unable to create file in Downloads")
-                    mediaStoreUri = uri
-                    resolver.openOutputStream(uri)
-                        ?: throw IllegalStateException("Unable to open Downloads output stream")
+                // Always write an app-owned APK in external Download/ so FileProvider can hand it
+                // directly to Android's PackageInstaller across every OEM and Android version.
+                val appUpdatesDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir
+                appUpdatesDir.mkdirs()
+                val localApk = File(appUpdatesDir, fileName)
+                if (localApk.exists()) localApk.delete()
+                installableFile = localApk
+
+                val publicDownloadsStream: OutputStream? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                            put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OurCall")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val resolver = context.contentResolver
+                        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        mediaStoreUri = uri
+                        uri?.let { resolver.openOutputStream(it) }
+                    }.getOrNull()
                 } else {
-                    val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir
-                    dir.mkdirs()
-                    val target = File(dir, fileName)
-                    legacyFile = target
-                    FileOutputStream(target)
+                    null
                 }
 
                 conn.inputStream.use { input ->
-                    outputStream.use { out ->
-                        val buffer = ByteArray(32 * 1024)
-                        var copied = 0L
-                        var lastTickAt = System.currentTimeMillis()
-                        var bytesSinceTick = 0L
-                        while (isActive) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            out.write(buffer, 0, read)
-                            copied += read
-                            bytesSinceTick += read
-                            val now = System.currentTimeMillis()
-                            val elapsed = now - lastTickAt
-                            if (elapsed >= 180L) {
-                                val speed = if (elapsed > 0L) (bytesSinceTick * 1000L) / elapsed else 0L
-                                val progress = if (contentLength > 0L) {
-                                    (copied.toFloat() / contentLength.toFloat()).coerceIn(0f, 0.995f)
-                                } else {
-                                    0f
+                    FileOutputStream(localApk).use { localOut ->
+                        try {
+                            val buffer = ByteArray(32 * 1024)
+                            var copied = 0L
+                            var lastTickAt = System.currentTimeMillis()
+                            var bytesSinceTick = 0L
+                            while (isActive) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                localOut.write(buffer, 0, read)
+                                publicDownloadsStream?.let { pubOut ->
+                                    runCatching { pubOut.write(buffer, 0, read) }
                                 }
-                                _state.update {
-                                    it.copy(
-                                        downloadedBytes = copied,
-                                        totalBytes = contentLength,
-                                        downloadProgress = progress,
-                                        downloadSpeedBytesPerSec = speed
-                                    )
+                                copied += read
+                                bytesSinceTick += read
+                                val now = System.currentTimeMillis()
+                                val elapsed = now - lastTickAt
+                                if (elapsed >= 180L) {
+                                    val speed = if (elapsed > 0L) (bytesSinceTick * 1000L) / elapsed else 0L
+                                    val progress = if (contentLength > 0L) {
+                                        (copied.toFloat() / contentLength.toFloat()).coerceIn(0f, 0.995f)
+                                    } else {
+                                        0f
+                                    }
+                                    _state.update {
+                                        it.copy(
+                                            downloadedBytes = copied,
+                                            totalBytes = contentLength,
+                                            downloadProgress = progress,
+                                            downloadSpeedBytesPerSec = speed
+                                        )
+                                    }
+                                    lastTickAt = now
+                                    bytesSinceTick = 0L
                                 }
-                                lastTickAt = now
-                                bytesSinceTick = 0L
                             }
+                            localOut.flush()
+                            publicDownloadsStream?.let { runCatching { it.flush() } }
+                        } finally {
+                            publicDownloadsStream?.let { runCatching { it.close() } }
                         }
-                        out.flush()
                     }
                 }
                 conn.disconnect()
@@ -374,7 +399,9 @@ class GitHubUpdateManager(
                     val doneValues = ContentValues().apply {
                         put(MediaStore.Downloads.IS_PENDING, 0)
                     }
-                    context.contentResolver.update(mediaStoreUri, doneValues, null, null)
+                    runCatching {
+                        context.contentResolver.update(mediaStoreUri!!, doneValues, null, null)
+                    }
                 }
 
                 _state.update {
@@ -384,31 +411,37 @@ class GitHubUpdateManager(
                         downloadedBytes = it.totalBytes.takeIf { tb -> tb > 0L } ?: it.downloadedBytes,
                         downloadSpeedBytesPerSec = 0L,
                         downloadedFileName = fileName,
+                        downloadedApkFilePath = localApk.absolutePath,
+                        downloadedApkUri = mediaStoreUri?.toString(),
                         downloadCompleted = true,
                         downloadError = null,
-                        statusMessage = "Downloaded $fileName to Downloads/OurCall"
+                        statusMessage = "$fileName is ready to install"
                     )
                 }
             } catch (ce: CancellationException) {
-                cleanupIncompleteDownload(mediaStoreUri, legacyFile)
+                cleanupIncompleteDownload(mediaStoreUri, installableFile)
                 _state.update {
                     it.copy(
                         isDownloading = false,
                         downloadProgress = 0f,
                         downloadedBytes = 0L,
                         downloadSpeedBytesPerSec = 0L,
+                        downloadedApkFilePath = null,
+                        downloadedApkUri = null,
                         downloadCompleted = false,
                         downloadError = null,
                         statusMessage = "Download cancelled"
                     )
                 }
             } catch (e: Exception) {
-                cleanupIncompleteDownload(mediaStoreUri, legacyFile)
+                cleanupIncompleteDownload(mediaStoreUri, installableFile)
                 AppDiagnosticsLogger.logError("Updates", "In-app download failed", e)
                 _state.update {
                     it.copy(
                         isDownloading = false,
                         downloadSpeedBytesPerSec = 0L,
+                        downloadedApkFilePath = null,
+                        downloadedApkUri = null,
                         downloadCompleted = false,
                         downloadError = e.message ?: "Download failed. Please check your connection and try again.",
                         statusMessage = "Download failed"
@@ -464,7 +497,70 @@ class GitHubUpdateManager(
     }
 
     /**
-     * Opens the system Downloads app so the user can review their downloaded update file.
+     * Launches Android's Package Installer directly for the downloaded OurCall APK.
+     * On Android 8+ (API 26+), if "Install unknown apps" is not yet allowed for OurCall,
+     * opens the system permission toggle directly so the user can allow it and tap Install.
+     */
+    fun installDownloadedUpdate(activityContext: Context): ApkInstallResult {
+        val current = _state.value
+        val apkUri: Uri? = run {
+            val localFile = current.downloadedApkFilePath?.let { File(it) }
+            if (localFile != null && localFile.exists() && localFile.length() > 0L) {
+                runCatching {
+                    FileProvider.getUriForFile(
+                        activityContext,
+                        "${activityContext.packageName}.fileprovider",
+                        localFile
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+        } ?: current.downloadedApkUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+        if (apkUri == null) {
+            return if (openDownloadsFolder(activityContext)) {
+                ApkInstallResult.OPENED_DOWNLOADS_FALLBACK
+            } else {
+                ApkInstallResult.FAILED
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activityContext.packageManager.canRequestPackageInstalls()) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${activityContext.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return try {
+                activityContext.startActivity(settingsIntent)
+                ApkInstallResult.NEEDS_UNKNOWN_SOURCES_PERMISSION
+            } catch (e: Exception) {
+                AppDiagnosticsLogger.logError("Updates", "Could not open Install Unknown Apps settings", e)
+                if (openDownloadsFolder(activityContext)) ApkInstallResult.OPENED_DOWNLOADS_FALLBACK else ApkInstallResult.FAILED
+            }
+        }
+
+        return try {
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activityContext.startActivity(installIntent)
+            ApkInstallResult.LAUNCHED_INSTALLER
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("Updates", "Direct APK installer launch failed", e)
+            if (openDownloadsFolder(activityContext)) {
+                ApkInstallResult.OPENED_DOWNLOADS_FALLBACK
+            } else {
+                ApkInstallResult.FAILED
+            }
+        }
+    }
+
+    /**
+     * Opens the system Downloads app as a fallback if direct APK installation cannot launch.
      */
     fun openDownloadsFolder(context: Context): Boolean {
         return try {

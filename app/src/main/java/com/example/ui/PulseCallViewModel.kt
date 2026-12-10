@@ -33,6 +33,9 @@ import com.example.p2p.InviteKind
 import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.PairingCodec
 import com.example.p2p.ServerlessInvitePayload
+import com.example.p2p.UsernameClaimResult
+import com.example.diagnostics.AppDiagnosticsLogger
+import com.example.update.ApkInstallResult
 import com.example.update.GitHubReleaseInfo
 import com.example.update.GitHubUpdateManager
 import com.example.update.UpdateUiState
@@ -109,6 +112,7 @@ class PulseCallViewModel(
     val myPairCode: StateFlow<String> = localSignaling.myPairCode
     val activeRoom: StateFlow<ActiveRoomLobby?> = localSignaling.activeRoom
     val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
+    val isAdmin: StateFlow<Boolean> = localSignaling.isAdmin
     val updateState: StateFlow<UpdateUiState> = updateManager.state
     val backupState: StateFlow<BackupUiState> = backupManager.state
 
@@ -206,13 +210,44 @@ class PulseCallViewModel(
         return trimmed.length in 3..24 && trimmed.matches(Regex("^[a-zA-Z0-9_]+$"))
     }
 
-    fun saveUsername(username: String, onSaved: () -> Unit) {
-        if (!isValidUsername(username)) return
+    fun saveUsername(
+        username: String,
+        onSaved: () -> Unit,
+        onError: (String) -> Unit = {}
+    ) {
+        val trimmed = username.trim()
+        if (!isValidUsername(trimmed)) {
+            onError("Use 3–24 letters, numbers, or underscores.")
+            return
+        }
         viewModelScope.launch {
-            repository.createOrUpdateProfile(username.trim())
-            localSignaling.refreshAdvertising()
-            refreshMyPairQrUri()
-            onSaved()
+            try {
+                val deviceId = withContext(Dispatchers.IO) {
+                    repository.getProfileOnce()?.deviceId ?: repository.getPersistentDeviceId()
+                }
+                when (val claim = withContext(Dispatchers.IO) { localSignaling.claimUsername(trimmed, deviceId) }) {
+                    is UsernameClaimResult.Claimed -> {
+                        withContext(Dispatchers.IO) {
+                            repository.createOrUpdateProfile(trimmed)
+                        }
+                        localSignaling.refreshAdvertising()
+                        refreshMyPairQrUri()
+                        onSaved()
+                    }
+                    is UsernameClaimResult.AlreadyTaken -> {
+                        val message = "@$trimmed is already in use by another device. Please choose a different username."
+                        onError(message)
+                    }
+                    is UsernameClaimResult.Error -> {
+                        onError(claim.message)
+                    }
+                }
+            } catch (t: Throwable) {
+                AppDiagnosticsLogger.logError("Onboarding", "Failed saving username profile", t)
+                val message = "Could not finish setup. Please try again."
+                onError(message)
+                _snackbarMessages.tryEmit(message)
+            }
         }
     }
 
@@ -512,6 +547,7 @@ class PulseCallViewModel(
     }
 
     fun setSecureScreenEnabled(enabled: Boolean) {
+        if (!isAdmin.value) return
         viewModelScope.launch { repository.setSecureScreenEnabled(enabled) }
     }
 
@@ -604,6 +640,21 @@ class PulseCallViewModel(
 
     fun cancelInAppUpdateDownload() {
         updateManager.cancelInAppDownload()
+    }
+
+    fun installDownloadedUpdate(context: Context) {
+        when (updateManager.installDownloadedUpdate(context)) {
+            ApkInstallResult.LAUNCHED_INSTALLER -> Unit
+            ApkInstallResult.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                _snackbarMessages.tryEmit("Enable 'Allow from this source' for OurCall, then tap Install again.")
+            }
+            ApkInstallResult.OPENED_DOWNLOADS_FALLBACK -> {
+                _snackbarMessages.tryEmit("Opened Downloads folder — tap the OurCall APK to install.")
+            }
+            ApkInstallResult.FAILED -> {
+                _snackbarMessages.tryEmit("Could not open installer. Saved in Downloads/OurCall.")
+            }
+        }
     }
 
     fun openDownloadedUpdatesFolder(context: Context) {

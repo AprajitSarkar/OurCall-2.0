@@ -112,11 +112,12 @@ class MainActivity : ComponentActivity() {
             val vm: PulseCallViewModel = viewModel(factory = PulseCallViewModel.factory(app))
             val settings by vm.settings.collectAsStateWithLifecycle()
             val activeCall by vm.activeCall.collectAsStateWithLifecycle()
+            val isAdmin by vm.isAdmin.collectAsStateWithLifecycle()
 
-            // Dynamically enable FLAG_SECURE during calls when Privacy Shield / Secure Screen is enabled
-            LaunchedEffect(settings.secureScreenEnabled, activeCall.isPrivacyShieldActive, activeCall.phase) {
+            // Dynamically enable FLAG_SECURE during calls when an admin enables Privacy Shield / Secure Screen
+            LaunchedEffect(isAdmin, settings.secureScreenEnabled, activeCall.isPrivacyShieldActive, activeCall.phase) {
                 val shouldBlockCapture = activeCall.phase != CallPhase.IDLE &&
-                    (settings.secureScreenEnabled || activeCall.isPrivacyShieldActive)
+                    ((isAdmin && settings.secureScreenEnabled) || activeCall.isPrivacyShieldActive)
                 val isCurrentlySecure = (window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
                 if (shouldBlockCapture && !isCurrentlySecure) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -285,6 +286,7 @@ private fun OurCallRoot(
     val myPairQrUri by viewModel.myPairQrUri.collectAsStateWithLifecycle()
     val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
+    val isAdmin by viewModel.isAdmin.collectAsStateWithLifecycle()
     val activeCallRecovery by viewModel.activeCallRecovery.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val backupState by viewModel.backupState.collectAsStateWithLifecycle()
@@ -525,12 +527,19 @@ private fun OurCallRoot(
             ) {
                 OnboardingScreen(
                     isValidUsername = viewModel::isValidUsername,
-                    onContinue = { username ->
-                        viewModel.saveUsername(username) {
-                            navController.navigate(ROUTE_HOME) {
-                                popUpTo(ROUTE_ONBOARDING) { inclusive = true }
-                            }
-                        }
+                    onContinue = { username, onResultError ->
+                        viewModel.saveUsername(
+                            username = username,
+                            onSaved = {
+                                if (navController.currentDestination?.route == ROUTE_ONBOARDING) {
+                                    navController.navigate(ROUTE_HOME) {
+                                        popUpTo(ROUTE_ONBOARDING) { inclusive = true }
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onError = onResultError
+                        )
                     }
                 )
             }
@@ -687,6 +696,7 @@ private fun OurCallRoot(
                     callsCount = callHistory.size,
                     maxRefreshRateHz = maxRefreshRateHz,
                     settings = settings,
+                    isAdmin = isAdmin,
                     onBack = { navController.popBackStack() },
                     onPublicDiscoverableChanged = viewModel::setPublicDiscoverable,
                     onSecureScreenChanged = viewModel::setSecureScreenEnabled,
@@ -742,6 +752,7 @@ private fun OurCallRoot(
                 callState = renderedCall,
                 eglBase = viewModel.callCoordinator.eglBase,
                 isInPipMode = isInPipMode,
+                isAdmin = isAdmin,
                 onAddLocalCameraSink = viewModel.callCoordinator::addLocalCameraSink,
                 onRemoveLocalCameraSink = viewModel.callCoordinator::removeLocalCameraSink,
                 onAddRemoteCameraSink = viewModel.callCoordinator::addRemoteCameraSink,
@@ -847,8 +858,8 @@ private fun OurCallRoot(
                         viewModel.startInAppUpdateDownload(detectedRelease)
                     },
                     onCancelDownload = viewModel::cancelInAppUpdateDownload,
-                    onOpenDownloads = {
-                        viewModel.openDownloadedUpdatesFolder(context)
+                    onInstallUpdate = {
+                        viewModel.installDownloadedUpdate(context)
                     },
                     onOpenGitHubReleasePage = {
                         viewModel.launchExternalGitHubUpdate(context, detectedRelease)

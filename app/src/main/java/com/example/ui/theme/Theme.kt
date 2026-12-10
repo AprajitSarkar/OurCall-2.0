@@ -174,6 +174,7 @@ fun OurCallWallpaperCanvas(
     val onBg = MaterialTheme.colorScheme.onBackground
 
     Canvas(modifier = modifier.fillMaxSize()) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
         when (style) {
             AppBackgroundStyle.PURE_BLACK -> {
                 drawRect(color = Color.Black)
@@ -197,7 +198,7 @@ fun OurCallWallpaperCanvas(
             }
             AppBackgroundStyle.CLEAN_GRID -> {
                 drawRect(color = bg)
-                val step = 36.dp.toPx()
+                val step = 36.dp.toPx().coerceAtLeast(4f)
                 val gridColor = onBg.copy(alpha = 0.045f)
                 var x = 0f
                 while (x < size.width) {
@@ -214,7 +215,7 @@ fun OurCallWallpaperCanvas(
                 drawRect(color = bg)
                 val motifColor = onBg.copy(alpha = 0.048f)
                 val accentMotif = primary.copy(alpha = 0.055f)
-                val cell = 56.dp.toPx()
+                val cell = 56.dp.toPx().coerceAtLeast(8f)
                 val cols = (size.width / cell).toInt() + 1
                 val rows = (size.height / cell).toInt() + 1
                 for (r in 0..rows) {

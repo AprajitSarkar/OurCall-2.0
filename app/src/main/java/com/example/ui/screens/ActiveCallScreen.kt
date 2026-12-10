@@ -154,6 +154,7 @@ fun ActiveCallScreen(
     callState: ActiveCallUiState,
     eglBase: EglBase,
     isInPipMode: Boolean,
+    isAdmin: Boolean = false,
     onAddLocalCameraSink: (VideoSink) -> Unit,
     onRemoveLocalCameraSink: (VideoSink) -> Unit,
     onAddRemoteCameraSink: (VideoSink) -> Unit,
@@ -424,6 +425,7 @@ fun ActiveCallScreen(
     if (showMoreSheet) {
         InCallMoreOptionsSheet(
             callState = callState,
+            isAdmin = isAdmin,
             onDismiss = { showMoreSheet = false },
             onUpdateCameraQuality = onUpdateCameraQuality,
             onUpdateScreenShareQuality = onUpdateScreenShareQuality,

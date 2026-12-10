@@ -2,6 +2,18 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "admins": {
+      "$username": {
+        ".read": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/)",
+        ".write": false
+      }
+    },
+    "usernames": {
+      "$username": {
+        ".read": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/)",
+        ".write": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/) && ((!data.exists() && newData.hasChildren(['ownerUid', 'deviceId', 'displayName', 'claimedAt']) && newData.child('ownerUid').val() === auth.uid && newData.child('deviceId').isString() && newData.child('deviceId').val().length <= 128 && newData.child('displayName').isString() && newData.child('displayName').val().length <= 24 && newData.child('claimedAt').isNumber()) || (data.exists() && data.child('ownerUid').val() === auth.uid && (!newData.exists() || (newData.hasChildren(['ownerUid', 'deviceId', 'displayName', 'claimedAt']) && newData.child('ownerUid').val() === auth.uid && newData.child('deviceId').isString() && newData.child('deviceId').val().length <= 128 && newData.child('displayName').isString() && newData.child('displayName').val().length <= 24 && newData.child('claimedAt').isNumber()))))"
+      }
+    },
     "inbox": {
       "$topicId": {
         ".read": "auth != null && $topicId.matches(/^oc_v1_[a-f0-9]{32}$/)",

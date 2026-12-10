@@ -242,6 +242,7 @@ fun TopTransferProgressBar(
 @Composable
 fun InCallMoreOptionsSheet(
     callState: ActiveCallUiState,
+    isAdmin: Boolean = false,
     onDismiss: () -> Unit,
     onUpdateCameraQuality: (ResolutionOption, FpsOption) -> Unit,
     onUpdateScreenShareQuality: (ResolutionOption, FpsOption) -> Unit,
@@ -411,43 +412,50 @@ fun InCallMoreOptionsSheet(
                 }
             }
 
-            // Section 2 (Collapsed by default): Privacy, Screen Share & PiP
+            // Section 2 (Collapsed by default): Privacy (Admin only), Screen Share & PiP
             CollapsibleCallSection(
-                title = "Privacy, Screen Share & PiP",
-                subtitle = buildString {
-                    append(if (callState.isPrivacyShieldActive) "Shield On" else "Shield Off")
-                    if (callState.isLocalScreenSharing) append(" • Sharing Screen")
+                title = if (isAdmin) "Privacy, Screen Share & PiP" else "Screen Share & PiP",
+                subtitle = if (isAdmin) {
+                    buildString {
+                        append(if (callState.isPrivacyShieldActive) "Shield On" else "Shield Off")
+                        if (callState.isLocalScreenSharing) append(" • Sharing Screen")
+                    }
+                } else {
+                    if (callState.isLocalScreenSharing) "Sharing Screen" else "Share screen or minimize call"
                 },
-                icon = Icons.Filled.Shield,
+                icon = if (isAdmin) Icons.Filled.Shield else Icons.Filled.PresentToAll,
                 expanded = privacyExpanded,
                 testTag = "section_privacy_screen_pip",
                 onToggle = { privacyExpanded = !privacyExpanded }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    if (isAdmin) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(Icons.Filled.Shield, contentDescription = null, tint = OnlinePulseGreen)
-                            Column {
-                                Text("Privacy Shield", style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    "Blocks screenshots & screen recording",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Filled.Shield, contentDescription = null, tint = OnlinePulseGreen)
+                                Column {
+                                    Text("Privacy Shield", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "Blocks screenshots & screen recording",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
+                            Switch(
+                                checked = callState.isPrivacyShieldActive,
+                                onCheckedChange = { onTogglePrivacyShield() },
+                                modifier = Modifier.testTag("in_call_privacy_shield_switch")
+                            )
                         }
-                        Switch(
-                            checked = callState.isPrivacyShieldActive,
-                            onCheckedChange = { onTogglePrivacyShield() }
-                        )
                     }
 
                     Row(

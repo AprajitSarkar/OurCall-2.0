@@ -21,6 +21,7 @@ import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatMessageType
 import com.example.data.local.LocalProfileEntity
 import com.example.diagnostics.AppDiagnosticsLogger
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +36,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -98,7 +101,12 @@ class LocalNetworkSignaling(
         )
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Uncaught signaling coroutine error: ${throwable.message}", throwable)
+        AppDiagnosticsLogger.logError("LocalNetwork", "Background signaling error", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+    private val startMutex = Mutex()
     private val nsdManager: NsdManager? =
         context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager: WifiManager? =
@@ -112,6 +120,7 @@ class LocalNetworkSignaling(
 
     var localPort: Int = 0
         private set
+    @Volatile
     private var isRunning = false
     private var registeredServiceName: String? = null
 
@@ -167,6 +176,13 @@ class LocalNetworkSignaling(
         }
     }
 
+    val isAdmin: StateFlow<Boolean>
+        get() = internetRelay.isAdmin
+
+    suspend fun claimUsername(username: String, deviceId: String): UsernameClaimResult {
+        return internetRelay.claimUsername(username, deviceId)
+    }
+
     private data class IncomingMediaBuffer(
         val messageId: String,
         val peerDeviceId: String,
@@ -218,26 +234,30 @@ class LocalNetworkSignaling(
         )
     }
 
-    @Synchronized
     fun startIfReady() {
         if (isRunning) return
         scope.launch {
-            val profile = repository.getProfileOnce() ?: return@launch
-            val settings = repository.settingsFlow.first()
-            startServerAndDiscovery(profile, settings.publicDiscoverable)
+            startMutex.withLock {
+                if (isRunning) return@withLock
+                val profile = repository.getProfileOnce() ?: return@withLock
+                val settings = repository.settingsFlow.first()
+                startServerAndDiscovery(profile, settings.publicDiscoverable)
+            }
         }
     }
 
     fun refreshAdvertising() {
         scope.launch {
-            val profile = repository.getProfileOnce() ?: return@launch
-            val settings = repository.settingsFlow.first()
-            if (!isRunning) {
-                startServerAndDiscovery(profile, settings.publicDiscoverable)
-            } else {
-                unregisterNsd()
-                registerNsdService(profile, settings.publicDiscoverable)
-                sendSingleUdpBeacon(profile, settings.publicDiscoverable)
+            startMutex.withLock {
+                val profile = repository.getProfileOnce() ?: return@withLock
+                val settings = repository.settingsFlow.first()
+                if (!isRunning) {
+                    startServerAndDiscovery(profile, settings.publicDiscoverable)
+                } else {
+                    unregisterNsd()
+                    registerNsdService(profile, settings.publicDiscoverable)
+                    sendSingleUdpBeacon(profile, settings.publicDiscoverable)
+                }
             }
         }
     }
@@ -269,9 +289,11 @@ class LocalNetworkSignaling(
 
     private fun startServerAndDiscovery(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
         try {
-            multicastLock = wifiManager?.createMulticastLock("ourcall_mdns")?.apply {
-                setReferenceCounted(true)
-                acquire()
+            runCatching {
+                multicastLock = wifiManager?.createMulticastLock("ourcall_mdns")?.apply {
+                    setReferenceCounted(true)
+                    acquire()
+                }
             }
             val socket = ServerSocket(0)
             serverSocket = socket
@@ -290,14 +312,15 @@ class LocalNetworkSignaling(
                 }
             }
 
-            registerNsdService(profile, publicDiscoverable)
-            startNsdDiscovery(profile)
-            startOfflineUdpDiscovery(profile)
-            internetRelay.startInbox(profile.deviceId)
-            pingKnownFriends(profile)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start local signaling", e)
-            AppDiagnosticsLogger.logError("LocalNetwork", "Failed starting LAN signaling server", e)
+            runCatching { registerNsdService(profile, publicDiscoverable) }
+            runCatching { startNsdDiscovery(profile) }
+            runCatching { startOfflineUdpDiscovery(profile) }
+            runCatching { internetRelay.startInbox(profile.deviceId) }
+            runCatching { internetRelay.startIdentityObservation(profile.username, profile.deviceId) }
+            runCatching { pingKnownFriends(profile) }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to start local signaling", t)
+            AppDiagnosticsLogger.logError("LocalNetwork", "Failed starting LAN signaling server", t)
             _isLocalActive.value = false
         }
     }

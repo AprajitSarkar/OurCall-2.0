@@ -140,6 +140,7 @@ fun SettingsScreen(
     callsCount: Int,
     maxRefreshRateHz: Float,
     settings: UserSettings,
+    isAdmin: Boolean = false,
     onBack: () -> Unit,
     onPublicDiscoverableChanged: (Boolean) -> Unit,
     onSecureScreenChanged: (Boolean) -> Unit,
@@ -368,11 +369,31 @@ fun SettingsScreen(
                                 }
                             }
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "@${profile?.username ?: "local"}",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "@${profile?.username ?: "local"}",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (isAdmin) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(50),
+                                            modifier = Modifier.testTag("admin_badge")
+                                        ) {
+                                            Text(
+                                                text = "ADMIN",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = "$friendsCount friends • $callsCount calls stored locally",
                                     style = MaterialTheme.typography.bodySmall,
@@ -683,15 +704,17 @@ fun SettingsScreen(
                         testTag = "public_discoverable_switch",
                         onCheckedChange = onPublicDiscoverableChanged
                     )
-                    HairlineDivider(startIndent = 58.dp)
-                    FlatSwitchRow(
-                        icon = Icons.Filled.ScreenshotMonitor,
-                        title = stringResource(R.string.settings_secure_screen_title),
-                        subtitle = stringResource(R.string.settings_secure_screen_desc),
-                        checked = settings.secureScreenEnabled,
-                        testTag = "secure_screen_switch",
-                        onCheckedChange = onSecureScreenChanged
-                    )
+                    if (isAdmin) {
+                        HairlineDivider(startIndent = 58.dp)
+                        FlatSwitchRow(
+                            icon = Icons.Filled.ScreenshotMonitor,
+                            title = stringResource(R.string.settings_secure_screen_title),
+                            subtitle = stringResource(R.string.settings_secure_screen_desc),
+                            checked = settings.secureScreenEnabled,
+                            testTag = "secure_screen_switch",
+                            onCheckedChange = onSecureScreenChanged
+                        )
+                    }
                     HairlineDivider(startIndent = 58.dp)
                     FlatSwitchRow(
                         icon = Icons.Filled.PhotoLibrary,
