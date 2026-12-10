@@ -59,9 +59,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PhoneInTalk
-import androidx.compose.material.icons.filled.PresentToAll
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.ScreenShare
-import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
@@ -171,6 +170,7 @@ fun ActiveCallScreen(
     onScreenShareAudioVolumeChange: (Float) -> Unit,
     onRequestScreenShare: () -> Unit,
     onStopScreenShare: () -> Unit,
+    onTakeRemoteScreenshot: (onCompleted: (Boolean) -> Unit) -> Unit,
     onUpdateCameraQuality: (ResolutionOption, FpsOption) -> Unit,
     onUpdateScreenShareQuality: (ResolutionOption, FpsOption) -> Unit,
     onRemoteFlipCamera: () -> Unit,
@@ -231,6 +231,15 @@ fun ActiveCallScreen(
     var isPreviewSwapped by remember(callState.callId) { mutableStateOf(false) }
     var videoZoom by remember(callState.callId) { mutableFloatStateOf(1f) }
     var videoPan by remember(callState.callId) { mutableStateOf(Offset.Zero) }
+    var isCapturingScreenshot by remember { mutableStateOf(false) }
+    var showShutterFlash by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showShutterFlash) {
+        if (showShutterFlash) {
+            delay(140L)
+            showShutterFlash = false
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) onShareInCallMedia(uri, InCallMediaKind.IMAGE, shareViewOnce, shareTimerSeconds)
@@ -1085,19 +1094,6 @@ fun ActiveCallScreen(
                                     )
                                 }
 
-                                if (callState.phase == CallPhase.CONNECTED || callState.phase == CallPhase.CONNECTING) {
-                                    CallControlButton(
-                                        icon = if (callState.isLocalScreenSharing) Icons.Filled.StopScreenShare else Icons.Filled.PresentToAll,
-                                        contentDescription = if (callState.isLocalScreenSharing) "Stop screen share" else "Share screen",
-                                        active = callState.isLocalScreenSharing,
-                                        testTag = "dock_screen_share_button",
-                                        onClick = {
-                                            hudInteractionTick++
-                                            if (callState.isLocalScreenSharing) onStopScreenShare() else onRequestScreenShare()
-                                        }
-                                    )
-                                }
-
                                 CallControlButton(
                                     icon = Icons.Filled.AttachFile,
                                     contentDescription = "Share media or file",
@@ -1129,6 +1125,25 @@ fun ActiveCallScreen(
                                     testTag = "audio_route_button",
                                     onClick = { hudInteractionTick++; showAudioSheet = true }
                                 )
+
+                                if (callState.phase == CallPhase.CONNECTED || callState.phase == CallPhase.CONNECTING) {
+                                    CallControlButton(
+                                        icon = Icons.Filled.PhotoCamera,
+                                        contentDescription = stringResource(R.string.action_take_screenshot),
+                                        active = isCapturingScreenshot,
+                                        testTag = "take_remote_screenshot_button",
+                                        onClick = {
+                                            if (!isCapturingScreenshot) {
+                                                hudInteractionTick++
+                                                isCapturingScreenshot = true
+                                                onTakeRemoteScreenshot { saved ->
+                                                    isCapturingScreenshot = false
+                                                    if (saved) showShutterFlash = true
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
 
                                 val endCallDesc = stringResource(R.string.action_end_call)
                                 Box(
@@ -1191,6 +1206,20 @@ fun ActiveCallScreen(
                 onSave = onSaveInCallPopup,
                 onOpenOneClickFile = onOpenOneClickInCallPopupFile,
                 onDismiss = onDismissInCallPopup
+            )
+        }
+
+        // Brief camera shutter flash pulse when a clean remote-camera screenshot succeeds
+        AnimatedVisibility(
+            visible = showShutterFlash,
+            enter = fadeIn(tween(45)),
+            exit = fadeOut(tween(130)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White.copy(alpha = 0.38f))
             )
         }
     }

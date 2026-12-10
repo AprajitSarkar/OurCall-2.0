@@ -274,12 +274,12 @@ fun InCallMoreOptionsSheet(
                 .testTag("in_call_more_options_sheet"),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Top Quick Camera Action Icons Row
+            // Top Quick Controls Row (Cameras + Screen Cast)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.Top
             ) {
                 QuickCameraActionTile(
@@ -287,6 +287,7 @@ fun InCallMoreOptionsSheet(
                     label = "Flip Peer",
                     active = false,
                     testTag = "quick_flip_peer_cam",
+                    modifier = Modifier.weight(1f),
                     onClick = onRemoteFlipCamera
                 )
                 QuickCameraActionTile(
@@ -294,6 +295,7 @@ fun InCallMoreOptionsSheet(
                     label = if (callState.peerTelemetry.isCameraEnabled) "Peer Off" else "Peer On",
                     active = !callState.peerTelemetry.isCameraEnabled,
                     testTag = "quick_toggle_peer_cam",
+                    modifier = Modifier.weight(1f),
                     onClick = onRemoteToggleCameraPower
                 )
                 QuickCameraActionTile(
@@ -301,6 +303,7 @@ fun InCallMoreOptionsSheet(
                     label = "Flip Mine",
                     active = false,
                     testTag = "quick_flip_local_cam",
+                    modifier = Modifier.weight(1f),
                     onClick = onSwitchLocalCamera
                 )
                 QuickCameraActionTile(
@@ -308,7 +311,19 @@ fun InCallMoreOptionsSheet(
                     label = if (callState.isVideoEnabled) "Cam Off" else "Cam On",
                     active = !callState.isVideoEnabled,
                     testTag = "quick_toggle_local_cam",
+                    modifier = Modifier.weight(1f),
                     onClick = onToggleLocalVideo
+                )
+                QuickCameraActionTile(
+                    icon = if (callState.isLocalScreenSharing) Icons.Filled.StopScreenShare else Icons.Filled.PresentToAll,
+                    label = if (callState.isLocalScreenSharing) "Stop Cast" else "Cast",
+                    active = callState.isLocalScreenSharing,
+                    testTag = "quick_screen_cast_button",
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onDismiss()
+                        if (callState.isLocalScreenSharing) onStopScreenShare() else onRequestScreenShare()
+                    }
                 )
             }
 
@@ -553,16 +568,17 @@ private fun QuickCameraActionTile(
     label: String,
     active: Boolean,
     testTag: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.width(74.dp)
+        modifier = modifier
     ) {
         Box(
             modifier = Modifier
-                .size(54.dp)
+                .size(50.dp)
                 .springPressScale(pressedScale = 0.88f, onClick = onClick)
                 .clip(CircleShape)
                 .background(
@@ -582,7 +598,7 @@ private fun QuickCameraActionTile(
                 imageVector = icon,
                 contentDescription = label,
                 tint = if (active) CallCrimsonDark else OnlinePulseGreen,
-                modifier = Modifier.size(24.dp)
+                modifier = Modifier.size(22.dp)
             )
         }
         Text(

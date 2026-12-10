@@ -34,6 +34,8 @@
     <string name="action_speaker">Speaker</string>
     <string name="action_switch_camera">Flip Camera</string>
     <string name="action_audio_devices">Audio Devices</string>
+    <string name="action_take_screenshot">Take Screenshot</string>
+    <string name="action_screen_cast">Screen Cast</string>
 
     <string name="friend_request_title">Friend Request</string>
     <string name="friend_request_body">%1$s searched your username and wants to connect privately.</string>

@@ -1404,6 +1404,49 @@ class CallSessionCoordinator(
         return saved
     }
 
+    /**
+     * Takes an instant clean screenshot of ONLY the other person's camera feed (no UI, no local PiP)
+     * and saves it directly to the device Gallery (`Pictures/OurCall`).
+     */
+    fun captureRemoteCameraScreenshot(onCompleted: ((Boolean) -> Unit)? = null) {
+        val cur = _callState.value
+        if (cur.isPrivacyShieldActive && !localSignaling.isAdmin.value) {
+            _events.tryEmit("Screenshots are blocked by Privacy Shield")
+            onCompleted?.invoke(false)
+            return
+        }
+        if (!cur.hasRemoteVideo || !cur.peerTelemetry.isCameraEnabled) {
+            _events.tryEmit("Other person's camera is off")
+            onCompleted?.invoke(false)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val bitmap = webRtcEngine.captureRemoteCameraFrame()
+            if (bitmap == null) {
+                _events.tryEmit("Could not capture camera frame — try again")
+                scope.launch(Dispatchers.Main.immediate) { onCompleted?.invoke(false) }
+                return@launch
+            }
+            val safePeer = cur.peerUsername
+                .replace(Regex("[^A-Za-z0-9_-]"), "")
+                .take(20)
+                .ifBlank { "peer" }
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                .format(java.util.Date())
+            val fileName = "OurCall_${safePeer}_$stamp.jpg"
+            val saved = try {
+                ChatMediaStorage.saveBitmapToPublicGallery(context, bitmap, fileName)
+            } finally {
+                bitmap.recycle()
+            }
+            _events.tryEmit(
+                if (saved) "Screenshot saved to Gallery"
+                else "Could not save screenshot to Gallery"
+            )
+            scope.launch(Dispatchers.Main.immediate) { onCompleted?.invoke(saved) }
+        }
+    }
+
     fun addLocalCameraSink(sink: VideoSink) = webRtcEngine.addLocalCameraSink(sink)
     fun removeLocalCameraSink(sink: VideoSink) = webRtcEngine.removeLocalCameraSink(sink)
     fun addRemoteCameraSink(sink: VideoSink) = webRtcEngine.addRemoteCameraSink(sink)

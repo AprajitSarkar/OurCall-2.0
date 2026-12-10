@@ -2,6 +2,12 @@ package com.example.webrtc
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
@@ -53,8 +59,10 @@ import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class VideoTelemetry(
@@ -1043,6 +1051,103 @@ class WebRtcCallEngine(private val context: Context) {
         if (remoteScreenSinks.remove(sink)) {
             try { remoteScreenVideoTrack?.removeSink(sink) } catch (_: Exception) {}
         }
+    }
+
+    /**
+     * Captures a single clean, full-resolution frame directly from the remote peer's camera
+     * WebRTC [VideoTrack] — completely free of any app UI overlays or the local PiP preview.
+     */
+    suspend fun captureRemoteCameraFrame(timeoutMs: Long = 2_500L): Bitmap? {
+        val track = remoteCameraVideoTrack ?: return null
+        val captured = CompletableDeferred<Bitmap?>()
+        val handled = AtomicBoolean(false)
+
+        val oneShotSink = object : VideoSink {
+            override fun onFrame(frame: VideoFrame) {
+                if (!handled.compareAndSet(false, true)) return
+                val rotation = frame.rotation
+                var i420: VideoFrame.I420Buffer? = null
+                try {
+                    i420 = frame.buffer.toI420()
+                    if (i420 == null) {
+                        captured.complete(null)
+                        return
+                    }
+                    val bitmap = i420BufferToBitmap(i420, rotation)
+                    captured.complete(bitmap)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Remote camera frame capture failed: ${t.message}")
+                    captured.complete(null)
+                } finally {
+                    try { i420?.release() } catch (_: Exception) {}
+                }
+            }
+        }
+
+        return try {
+            track.addSink(oneShotSink)
+            withTimeoutOrNull(timeoutMs) { captured.await() }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to attach remote camera capture sink: ${t.message}")
+            null
+        } finally {
+            try { track.removeSink(oneShotSink) } catch (_: Exception) {}
+        }
+    }
+
+    private fun i420BufferToBitmap(i420: VideoFrame.I420Buffer, rotationDegrees: Int): Bitmap? {
+        val evenW = i420.width and -2
+        val evenH = i420.height and -2
+        if (evenW <= 0 || evenH <= 0) return null
+
+        val yPlane = i420.dataY
+        val uPlane = i420.dataU
+        val vPlane = i420.dataV
+        val yStride = i420.strideY
+        val uStride = i420.strideU
+        val vStride = i420.strideV
+
+        val ySize = evenW * evenH
+        val nv21 = ByteArray(ySize + (ySize / 2))
+
+        // Copy Y plane row by row using absolute reads so WebRTC buffer positions remain untouched
+        var dstPos = 0
+        for (row in 0 until evenH) {
+            val rowStart = row * yStride
+            for (col in 0 until evenW) {
+                nv21[dstPos++] = yPlane.get(rowStart + col)
+            }
+        }
+
+        // Copy interleaved V (Cr) then U (Cb) chroma planes for Android NV21 format
+        val chromaH = evenH / 2
+        val chromaW = evenW / 2
+        for (row in 0 until chromaH) {
+            val uRowStart = row * uStride
+            val vRowStart = row * vStride
+            for (col in 0 until chromaW) {
+                nv21[dstPos++] = vPlane.get(vRowStart + col)
+                nv21[dstPos++] = uPlane.get(uRowStart + col)
+            }
+        }
+
+        val jpegOut = ByteArrayOutputStream()
+        val yuvImage = YuvImage(nv21, ImageFormat.NV21, evenW, evenH, null)
+        if (!yuvImage.compressToJpeg(Rect(0, 0, evenW, evenH), 95, jpegOut)) {
+            return null
+        }
+        val jpegBytes = jpegOut.toByteArray()
+        val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return null
+
+        val normalizedRot = ((rotationDegrees % 360) + 360) % 360
+        if (normalizedRot == 0) return decoded
+
+        val matrix = Matrix().apply { postRotate(normalizedRot.toFloat()) }
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (rotated !== decoded) {
+            decoded.recycle()
+        }
+        return rotated
     }
 
     private fun startStatsPolling(token: Int) {

@@ -126,6 +126,31 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Keep screen awake ONLY while a call is active and at least one participant's camera is ON.
+            // When cameras are off (or in voice-only calls), allow normal system screen timeout.
+            LaunchedEffect(
+                activeCall.phase,
+                activeCall.callType,
+                activeCall.isVideoEnabled,
+                activeCall.hasRemoteVideo,
+                activeCall.peerTelemetry.isCameraEnabled
+            ) {
+                val isCallActive = activeCall.phase == CallPhase.OUTGOING_RINGING ||
+                    activeCall.phase == CallPhase.INCOMING_RINGING ||
+                    activeCall.phase == CallPhase.CONNECTING ||
+                    activeCall.phase == CallPhase.CONNECTED ||
+                    activeCall.phase == CallPhase.RECONNECTING
+                val isLocalCameraOn = activeCall.callType == CallType.VIDEO && activeCall.isVideoEnabled
+                val isRemoteCameraOn = activeCall.hasRemoteVideo && activeCall.peerTelemetry.isCameraEnabled
+                val shouldKeepScreenOn = isCallActive && (isLocalCameraOn || isRemoteCameraOn)
+                val isCurrentlyKeepOn = (window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+                if (shouldKeepScreenOn && !isCurrentlyKeepOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else if (!shouldKeepScreenOn && isCurrentlyKeepOn) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
             PulseCallTheme(
                 themeMode = settings.themeMode,
                 themePreset = settings.themePreset,
@@ -783,6 +808,9 @@ private fun OurCallRoot(
                 onScreenShareAudioVolumeChange = viewModel.callCoordinator::setScreenShareAudioVolume,
                 onRequestScreenShare = { requestScreenShareConsent() },
                 onStopScreenShare = viewModel.callCoordinator::stopScreenShare,
+                onTakeRemoteScreenshot = { onDone ->
+                    viewModel.callCoordinator.captureRemoteCameraScreenshot(onDone)
+                },
                 onUpdateCameraQuality = viewModel.callCoordinator::updateCameraQuality,
                 onUpdateScreenShareQuality = viewModel.callCoordinator::updateScreenShareQuality,
                 onRemoteFlipCamera = viewModel.callCoordinator::sendRemoteFlipCamera,

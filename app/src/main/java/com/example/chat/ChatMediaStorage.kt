@@ -3,6 +3,7 @@ package com.example.chat
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -270,6 +271,49 @@ object ChatMediaStorage {
             true
         } catch (e: Exception) {
             AppDiagnosticsLogger.logError("MediaStorage", "Failed exporting ${file.name} to Gallery", e)
+            false
+        }
+    }
+
+    /**
+     * Zero-permission MediaStore export of an in-memory Bitmap directly to the device Gallery
+     * (`Pictures/OurCall`) as a high-quality JPEG.
+     */
+    fun saveBitmapToPublicGallery(context: Context, bitmap: Bitmap, fileName: String): Boolean {
+        return try {
+            val resolver = context.contentResolver
+            val safeName = if (fileName.endsWith(".jpg", ignoreCase = true) ||
+                fileName.endsWith(".jpeg", ignoreCase = true)
+            ) {
+                fileName
+            } else {
+                "$fileName.jpg"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/OurCall")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return false
+            val wrote = resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            } ?: false
+            if (!wrote) {
+                runCatching { resolver.delete(uri, null, null) }
+                return false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            true
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("MediaStorage", "Failed exporting screenshot $fileName to Gallery", e)
             false
         }
     }
