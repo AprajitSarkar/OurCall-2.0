@@ -142,6 +142,21 @@ interface PulseCallDao {
     @Query("DELETE FROM chat_messages WHERE messageId IN (:messageIds)")
     suspend fun deleteChatMessagesByIds(messageIds: List<String>)
 
+    @Query("SELECT * FROM call_records ORDER BY startedAt DESC")
+    suspend fun getAllCallRecordsOnce(): List<CallRecordEntity>
+
+    @Query("SELECT * FROM chat_messages ORDER BY createdAt ASC")
+    suspend fun getAllChatMessagesOnce(): List<ChatMessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFriends(friends: List<FriendEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCallRecords(records: List<CallRecordEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChatMessages(messages: List<ChatMessageEntity>)
+
     @Query("DELETE FROM chat_messages WHERE peerDeviceId = :peerDeviceId")
     suspend fun deleteChatMessagesForPeer(peerDeviceId: String)
 }

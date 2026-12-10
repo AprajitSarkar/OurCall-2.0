@@ -1244,7 +1244,7 @@ class CallSessionCoordinator(
             _events.tryEmit("Wait for call encryption channel to connect before sharing")
             return
         }
-        val bytes = try { file.readBytes() } catch (_: Exception) {
+        val bytes = try { ChatMediaStorage.readDecryptedBytes(context, file) ?: ByteArray(0) } catch (_: Exception) {
             _events.tryEmit("Unable to read $fileName")
             return
         }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import com.example.crypto.LocalVaultCrypto
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,9 +15,9 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Lightweight, zero-migration local avatar store for OurCall.
+ * Lightweight, encrypted-at-rest local avatar store for OurCall.
  * Stores the user's own compressed square profile photo and peer profile photos synced
- * automatically over E2EE P2P signaling the moment a peer is online.
+ * automatically over E2EE P2P signaling, encrypted on disk via LocalVaultCrypto.
  */
 object AvatarStore {
     private const val AVATAR_DIR = "avatars"
@@ -24,6 +25,9 @@ object AvatarStore {
     private const val MY_AVATAR_HASH_FILE = "my_avatar.hash"
     private const val TARGET_SIZE_PX = 240
     private const val JPEG_QUALITY = 76
+
+    @Volatile
+    private var appContext: Context? = null
 
     private val _myAvatarVersion = MutableStateFlow(0L)
     val myAvatarVersion: StateFlow<Long> = _myAvatarVersion.asStateFlow()
@@ -35,7 +39,12 @@ object AvatarStore {
     private val usernameToDeviceId = ConcurrentHashMap<String, String>()
     private val bitmapMemoryCache = ConcurrentHashMap<String, Pair<Long, Bitmap>>()
 
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
     private fun dir(context: Context): File {
+        appContext = context.applicationContext
         val d = File(context.applicationContext.filesDir, AVATAR_DIR)
         if (!d.exists()) d.mkdirs()
         return d
@@ -78,7 +87,7 @@ object AvatarStore {
     fun getMyAvatarBytes(context: Context): ByteArray? {
         val file = getMyAvatarFile(context)
         if (!file.exists() || file.length() <= 0L) return null
-        return runCatching { file.readBytes() }.getOrNull()
+        return LocalVaultCrypto.readDecryptedLocalBytes(context, file)
     }
 
     fun loadCachedBitmap(file: File, versionStamp: Long): Bitmap? {
@@ -89,7 +98,15 @@ object AvatarStore {
         if (existing != null && existing.first == effectiveStamp && !existing.second.isRecycled) {
             return existing.second
         }
-        val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() ?: return null
+        val decoded = runCatching {
+            val ctx = appContext
+            if (ctx != null && LocalVaultCrypto.isEncryptedFile(file)) {
+                val bytes = LocalVaultCrypto.readDecryptedLocalBytes(ctx, file) ?: return null
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            } else {
+                BitmapFactory.decodeFile(file.absolutePath)
+            }
+        }.getOrNull() ?: return null
         if (bitmapMemoryCache.size > 48) {
             bitmapMemoryCache.clear()
         }
@@ -99,7 +116,7 @@ object AvatarStore {
 
     /**
      * Decodes a picked photo Uri via Android Photo Picker, center-crops to a crisp 240x240 JPEG
-     * (~12–22 KB for instant LAN & Relay P2P sync), saves locally, and returns the short hash.
+     * (~12–22 KB for instant LAN & Relay P2P sync), encrypts locally, and returns the short hash.
      */
     fun saveMyAvatarFromUri(context: Context, uri: Uri): String? {
         return try {
@@ -139,13 +156,30 @@ object AvatarStore {
             if (bytes.isEmpty()) return null
             val hash = sha256Short(bytes)
             val targetFile = getMyAvatarFile(context)
-            targetFile.writeBytes(bytes)
+            LocalVaultCrypto.encryptBytesToLocalFile(context, bytes, targetFile)
             File(dir(context), MY_AVATAR_HASH_FILE).writeText(hash)
             bitmapMemoryCache.remove(targetFile.absolutePath)
             _myAvatarVersion.value = System.currentTimeMillis()
             hash
         } catch (_: Exception) {
             null
+        }
+    }
+
+    fun restoreMyAvatarBytes(context: Context, bytes: ByteArray, expectedHash: String): Boolean {
+        if (bytes.isEmpty() || bytes.size > 512 * 1024) return false
+        return try {
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
+            val targetFile = getMyAvatarFile(context)
+            LocalVaultCrypto.encryptBytesToLocalFile(context, bytes, targetFile)
+            val hash = expectedHash.ifBlank { sha256Short(bytes) }
+            File(dir(context), MY_AVATAR_HASH_FILE).writeText(hash)
+            val now = System.currentTimeMillis()
+            bitmapMemoryCache[targetFile.absolutePath] = now to decoded
+            _myAvatarVersion.value = now
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -167,7 +201,7 @@ object AvatarStore {
         return try {
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
             val targetFile = getPeerAvatarFile(context, peerDeviceId)
-            targetFile.writeBytes(bytes)
+            LocalVaultCrypto.encryptBytesToLocalFile(context, bytes, targetFile)
             val hash = expectedHash.ifBlank { sha256Short(bytes) }
             File(dir(context), "peer_${safeId(peerDeviceId)}.hash").writeText(hash)
             val now = System.currentTimeMillis()
@@ -176,6 +210,18 @@ object AvatarStore {
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun encryptAllExistingAvatars(context: Context) {
+        try {
+            val avatarDir = dir(context)
+            avatarDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.extension.equals("jpg", ignoreCase = true) && !LocalVaultCrypto.isEncryptedFile(file)) {
+                    LocalVaultCrypto.ensureLocalFileEncrypted(context, file)
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 

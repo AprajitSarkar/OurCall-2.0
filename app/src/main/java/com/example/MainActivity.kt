@@ -287,6 +287,7 @@ private fun OurCallRoot(
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
     val activeCallRecovery by viewModel.activeCallRecovery.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val backupState by viewModel.backupState.collectAsStateWithLifecycle()
     val peerVersionPrompt by viewModel.peerNewerVersionPrompt.collectAsStateWithLifecycle()
     val inviteState by viewModel.inviteUiState.collectAsStateWithLifecycle()
 
@@ -708,6 +709,14 @@ private fun OurCallRoot(
                     onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
                     onProfilePhotoSelected = { uri -> viewModel.updateMyProfileAvatar(context, uri) },
                     onRemoveProfilePhoto = { viewModel.removeMyProfileAvatar(context) },
+                    backupState = backupState,
+                    onInspectBackupZip = viewModel::inspectBackupZip,
+                    onStartEncryptedBackup = viewModel::startEncryptedBackup,
+                    onStartEncryptedRestore = viewModel::startEncryptedRestore,
+                    onCancelBackupOperation = viewModel::cancelBackupOperation,
+                    onResetBackupState = viewModel::resetBackupState,
+                    onOpenBackupFolder = { viewModel.openBackupFolder(context) },
+                    onShareBackupZip = { uri, name -> viewModel.shareBackupZip(context, uri, name) },
                     onTriggerRecoveryScan = viewModel::triggerRecoveryScan
                 )
             }

@@ -109,6 +109,7 @@ class SettingsDataStore(private val context: Context) {
         val ADAPTIVE_BITRATE = booleanPreferencesKey("adaptive_bitrate")
         val SAVE_CHAT_MEDIA_TO_GALLERY = booleanPreferencesKey("save_chat_media_to_gallery")
         val GITHUB_REPO_SLUG = stringPreferencesKey("github_repo_slug")
+        val LAST_BUILD_GITHUB_REPO = stringPreferencesKey("last_build_github_repo")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val SKIPPED_UPDATE_ID = stringPreferencesKey("skipped_update_id")
 
@@ -154,7 +155,15 @@ class SettingsDataStore(private val context: Context) {
             } ?: FpsOption.FPS_60,
             adaptiveBitrateEnabled = prefs[Keys.ADAPTIVE_BITRATE] ?: true,
             saveChatMediaToGallery = prefs[Keys.SAVE_CHAT_MEDIA_TO_GALLERY] ?: false,
-            githubRepoSlug = prefs[Keys.GITHUB_REPO_SLUG]?.takeIf { it.isNotBlank() } ?: BuildConfig.GITHUB_REPO,
+            githubRepoSlug = run {
+                val buildRepo = BuildConfig.GITHUB_REPO.trim()
+                val lastBuildRepo = prefs[Keys.LAST_BUILD_GITHUB_REPO]?.trim().orEmpty()
+                if (buildRepo.isNotBlank() && !buildRepo.equals(lastBuildRepo, ignoreCase = true)) {
+                    buildRepo
+                } else {
+                    prefs[Keys.GITHUB_REPO_SLUG]?.takeIf { it.isNotBlank() } ?: buildRepo
+                }
+            },
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
             skippedUpdateId = prefs[Keys.SKIPPED_UPDATE_ID].orEmpty()
         )
@@ -260,7 +269,30 @@ class SettingsDataStore(private val context: Context) {
     }
 
     suspend fun setGithubRepoSlug(slug: String) {
-        context.pulseSettingsDataStore.edit { it[Keys.GITHUB_REPO_SLUG] = slug.trim() }
+        context.pulseSettingsDataStore.edit {
+            it[Keys.GITHUB_REPO_SLUG] = slug.trim()
+            val buildRepo = BuildConfig.GITHUB_REPO.trim()
+            if (buildRepo.isNotBlank()) {
+                it[Keys.LAST_BUILD_GITHUB_REPO] = buildRepo
+            }
+        }
+    }
+
+    /**
+     * When the app is installed from a newly connected GitHub repository CI build,
+     * replaces any old saved GitHub repo URL with the current repository automatically.
+     */
+    suspend fun syncBuildGitHubRepoIfChanged() {
+        val buildRepo = BuildConfig.GITHUB_REPO.trim()
+        if (buildRepo.isBlank()) return
+        context.pulseSettingsDataStore.edit { prefs ->
+            val lastBuildRepo = prefs[Keys.LAST_BUILD_GITHUB_REPO]?.trim().orEmpty()
+            if (!buildRepo.equals(lastBuildRepo, ignoreCase = true)) {
+                prefs[Keys.GITHUB_REPO_SLUG] = buildRepo
+                prefs[Keys.LAST_BUILD_GITHUB_REPO] = buildRepo
+                prefs.remove(Keys.SKIPPED_UPDATE_ID)
+            }
+        }
     }
 
     suspend fun setAutoCheckUpdates(enabled: Boolean) {

@@ -833,8 +833,9 @@ fun InCallPopupOverlay(
     ) {
         when (media.kind) {
             InCallMediaKind.IMAGE -> {
+                val ctx = LocalContext.current
                 val bitmap = remember(media.filePath) {
-                    decodeSafeDisplayBitmap(media.filePath, maxDim = 2048)?.asImageBitmap()
+                    decodeSafeDisplayBitmap(ctx, media.filePath, maxDim = 2048)?.asImageBitmap()
                 }
                 if (bitmap != null) {
                     Image(
@@ -887,11 +888,13 @@ fun InCallPopupOverlay(
                 )
             }
             InCallMediaKind.AUDIO -> {
+                val ctx = LocalContext.current
                 var isPlaying by remember { mutableStateOf(true) }
                 val player = remember(media.filePath) {
+                    val playbackPath = ChatMediaStorage.prepareEphemeralPlaybackFile(ctx, media.filePath, media.fileName)?.absolutePath ?: media.filePath
                     MediaPlayer().apply {
                         try {
-                            setDataSource(media.filePath)
+                            setDataSource(playbackPath)
                             prepare()
                             start()
                         } catch (_: Exception) {
@@ -1126,13 +1129,15 @@ fun PendingFileOfferDialog(
  * Decodes images safely with inSampleSize downsampling and EXIF orientation correction so high-MP
  * camera photos never trigger OpenGL max-texture-size black screens or OOM crashes.
  */
-private fun decodeSafeDisplayBitmap(filePath: String, maxDim: Int = 2048): Bitmap? {
+private fun decodeSafeDisplayBitmap(context: android.content.Context, filePath: String, maxDim: Int = 2048): Bitmap? {
     return try {
         val file = File(filePath)
         if (!file.exists() || file.length() <= 0L) return null
+        val decryptedBytes = ChatMediaStorage.readDecryptedBytes(context, file) ?: return null
+        if (decryptedBytes.isEmpty()) return null
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(filePath, bounds)
+        BitmapFactory.decodeByteArray(decryptedBytes, 0, decryptedBytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         var inSampleSize = 1
@@ -1144,10 +1149,10 @@ private fun decodeSafeDisplayBitmap(filePath: String, maxDim: Int = 2048): Bitma
             this.inSampleSize = inSampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val raw = BitmapFactory.decodeFile(filePath, decodeOpts) ?: return null
+        val raw = BitmapFactory.decodeByteArray(decryptedBytes, 0, decryptedBytes.size, decodeOpts) ?: return null
 
         val orientation = try {
-            ExifInterface(filePath).getAttributeInt(
+            ExifInterface(java.io.ByteArrayInputStream(decryptedBytes)).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_NORMAL
             )
@@ -1280,8 +1285,9 @@ private fun InCallTextureVideoPlayer(
                                 val androidSurface = AndroidSurface(st)
                                 surfaceHolder[0] = androidSurface
                                 try {
+                                    val playbackPath = ChatMediaStorage.prepareEphemeralPlaybackFile(ctx, filePath)?.absolutePath ?: filePath
                                     val mp = MediaPlayer().apply {
-                                        setDataSource(filePath)
+                                        setDataSource(playbackPath)
                                         setSurface(androidSurface)
                                         isLooping = true
                                         setOnVideoSizeChangedListener { _, vw, vh ->

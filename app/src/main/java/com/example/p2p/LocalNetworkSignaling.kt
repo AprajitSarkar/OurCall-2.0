@@ -162,7 +162,7 @@ class LocalNetworkSignaling(
     private val activeSyncPeers = ConcurrentHashMap.newKeySet<String>()
     private val seenEnvelopeSignatures = ConcurrentHashMap<String, Long>()
     private val internetRelay: InternetSignalingRelay by lazy {
-        InternetSignalingRelay(scope) { rawLine ->
+        InternetSignalingRelay(context.applicationContext, scope) { rawLine ->
             processRawEnvelopeLine(rawLine, RELAY_HOST)
         }
     }
@@ -1031,7 +1031,9 @@ class LocalNetworkSignaling(
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
             val msgId = UUID.randomUUID().toString()
-            val totalBytes = file.length().coerceAtLeast(1L)
+            // Encrypt freshly captured camera/voice files in place before persisting
+            ChatMediaStorage.ensureEncryptedAtRest(context, file)
+            val totalBytes = ChatMediaStorage.getPlaintextSize(file).coerceAtLeast(1L)
             val sanitizedTimer = if (isViewOnce && viewOnceDurationSeconds > 0L) {
                 viewOnceDurationSeconds.coerceAtLeast(2L)
             } else {
@@ -1086,7 +1088,7 @@ class LocalNetworkSignaling(
 
         val isRelayRoute = target.first == RELAY_HOST || target.second <= 0
         val chunkSize = if (isRelayRoute) RELAY_MEDIA_CHUNK_BYTES else MEDIA_CHUNK_BYTES
-        val totalBytes = file.length().coerceAtLeast(1L)
+        val totalBytes = ChatMediaStorage.getPlaintextSize(file).coerceAtLeast(1L)
         cancelledTransfers.remove(msgId)
         repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENDING)
         val totalChunks = ((totalBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
@@ -1123,7 +1125,7 @@ class LocalNetworkSignaling(
 
         var aborted = false
         var userCancelled = false
-        FileInputStream(file).use { input ->
+        ChatMediaStorage.openDecryptedStream(context, file).use { input ->
             val buf = ByteArray(chunkSize)
             var chunkIndex = 0
             while (true) {

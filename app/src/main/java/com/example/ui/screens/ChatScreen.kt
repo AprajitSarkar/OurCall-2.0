@@ -252,8 +252,10 @@ fun ChatScreen(
         }
         stopAudioPlayback()
         try {
+            val playbackFile = ChatMediaStorage.prepareEphemeralPlaybackFile(context, path, msg.fileName)
+            val dataSourcePath = playbackFile?.absolutePath ?: path
             val mp = MediaPlayer().apply {
-                setDataSource(path)
+                setDataSource(dataSourcePath)
                 prepare()
                 start()
                 setOnCompletionListener {
@@ -1346,7 +1348,12 @@ private fun AnimatedGifView(
                 ImageView(ctx).apply {
                     this.scaleType = scaleType
                     runCatching {
-                        val source = ImageDecoder.createSource(File(path))
+                        val bytes = ChatMediaStorage.readDecryptedBytes(ctx, path)
+                        val source = if (bytes != null) {
+                            ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
+                        } else {
+                            ImageDecoder.createSource(File(path))
+                        }
                         val drawable = ImageDecoder.decodeDrawable(source)
                         setImageDrawable(drawable)
                         if (drawable is AnimatedImageDrawable) {
@@ -1990,8 +1997,16 @@ private fun PreSendMediaOverlay(
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
+                            val ctx = LocalContext.current
                             val bmp = remember(draft.file.absolutePath) {
-                                runCatching { BitmapFactory.decodeFile(draft.file.absolutePath)?.asImageBitmap() }.getOrNull()
+                                runCatching {
+                                    val bytes = ChatMediaStorage.readDecryptedBytes(ctx, draft.file)
+                                    if (bytes != null) {
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                    } else {
+                                        BitmapFactory.decodeFile(draft.file.absolutePath)?.asImageBitmap()
+                                    }
+                                }.getOrNull()
                             }
                             if (bmp != null) {
                                 Image(bitmap = bmp, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
@@ -2209,8 +2224,16 @@ private fun InAppMediaViewerOverlay(
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
+                            val ctx = LocalContext.current
                             val bmp = remember(path) {
-                                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+                                runCatching {
+                                    val bytes = ChatMediaStorage.readDecryptedBytes(ctx, path)
+                                    if (bytes != null) {
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                    } else {
+                                        BitmapFactory.decodeFile(path)?.asImageBitmap()
+                                    }
+                                }.getOrNull()
                             }
                             if (bmp != null) {
                                 Image(
@@ -2244,8 +2267,9 @@ private fun InAppMediaViewerOverlay(
                     message.messageType == ChatMessageType.VIDEO.name -> {
                         AndroidView(
                             factory = { ctx ->
+                                val playbackPath = ChatMediaStorage.prepareEphemeralPlaybackFile(ctx, path, message.fileName)?.absolutePath ?: path
                                 VideoView(ctx).apply {
-                                    setVideoPath(path)
+                                    setVideoPath(playbackPath)
                                     val controller = MediaController(ctx)
                                     controller.setAnchorView(this)
                                     setMediaController(controller)

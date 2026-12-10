@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "269030648827",
+    "firebase_url": "https://ourcall20-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "ourcall20",
+    "storage_bucket": "ourcall20.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:269030648827:android:972e49f6d413baf4a3f95e",
+        "android_client_info": {
+          "package_name": "earn360.com"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAsBGfXvRcTkhhu_lAhzHc0h4w3t1JSpuk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

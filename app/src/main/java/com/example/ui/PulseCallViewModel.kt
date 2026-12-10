@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.PulseCallApp
+import com.example.backup.BackupUiState
+import com.example.backup.EncryptedBackupManager
+import com.example.backup.InspectedBackupHeader
 import com.example.call.ActiveCallUiState
 import com.example.call.CallSessionCoordinator
 import com.example.data.PulseCallRepository
@@ -73,7 +76,8 @@ class PulseCallViewModel(
     private val repository: PulseCallRepository,
     private val localSignaling: LocalNetworkSignaling,
     val callCoordinator: CallSessionCoordinator,
-    private val updateManager: GitHubUpdateManager
+    private val updateManager: GitHubUpdateManager,
+    private val backupManager: EncryptedBackupManager
 ) : ViewModel() {
 
     val profile: StateFlow<LocalProfileEntity?> = repository.profileFlow
@@ -106,6 +110,7 @@ class PulseCallViewModel(
     val activeRoom: StateFlow<ActiveRoomLobby?> = localSignaling.activeRoom
     val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
     val updateState: StateFlow<UpdateUiState> = updateManager.state
+    val backupState: StateFlow<BackupUiState> = backupManager.state
 
     private val _myPairQrUri = MutableStateFlow("")
     val myPairQrUri: StateFlow<String> = _myPairQrUri.asStateFlow()
@@ -630,6 +635,55 @@ class PulseCallViewModel(
         )
     }
 
+    // --- Encrypted ZIP Backup & Restore ---
+
+    suspend fun inspectBackupZip(uri: Uri): Result<InspectedBackupHeader> {
+        return withContext(Dispatchers.IO) {
+            backupManager.inspectBackupZip(uri)
+        }
+    }
+
+    fun startEncryptedBackup(password: String, lockToThisDevice: Boolean) {
+        backupManager.startEncryptedBackup(
+            password = password,
+            lockToThisDevice = lockToThisDevice
+        ) { _, msg ->
+            _snackbarMessages.tryEmit(msg)
+        }
+    }
+
+    fun startEncryptedRestore(uri: Uri, password: String) {
+        backupManager.startEncryptedRestore(
+            zipUri = uri,
+            password = password
+        ) { ok, msg ->
+            _snackbarMessages.tryEmit(msg)
+            if (ok) {
+                localSignaling.refreshAdvertising()
+            }
+        }
+    }
+
+    fun cancelBackupOperation() {
+        backupManager.cancelActiveOperation()
+    }
+
+    fun resetBackupState() {
+        backupManager.resetState()
+    }
+
+    fun openBackupFolder(context: Context) {
+        if (!backupManager.openBackupFolder(context)) {
+            _snackbarMessages.tryEmit("Saved in Downloads/OurCall Backup")
+        }
+    }
+
+    fun shareBackupZip(context: Context, uri: Uri, fileName: String) {
+        if (!backupManager.shareBackupZip(context, uri, fileName)) {
+            _snackbarMessages.tryEmit("Saved in Downloads/OurCall Backup/$fileName")
+        }
+    }
+
     companion object {
         fun factory(app: PulseCallApp): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -638,7 +692,8 @@ class PulseCallViewModel(
                     repository = app.repository,
                     localSignaling = app.localSignaling,
                     callCoordinator = app.callCoordinator,
-                    updateManager = app.updateManager
+                    updateManager = app.updateManager,
+                    backupManager = app.backupManager
                 ) as T
             }
         }

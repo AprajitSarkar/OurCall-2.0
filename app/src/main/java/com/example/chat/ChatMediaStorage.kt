@@ -10,16 +10,19 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import com.example.crypto.LocalVaultCrypto
 import com.example.diagnostics.AppDiagnosticsLogger
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.InputStream
 import java.util.UUID
 
 /**
- * Manages strictly private per-peer on-device chat/in-call media storage with
- * zero-permission MediaStore export to public Gallery, FileProvider external opening,
- * and secure View-Once deletion.
+ * Manages strictly private per-peer on-device chat/in-call media storage with:
+ * - Automatic AES-256-GCM at-rest file encryption (`OCF1` chunked format via LocalVaultCrypto)
+ *   so inspecting the app's private directory exposes zero readable images, videos, audio, or files.
+ * - Zero-permission MediaStore export to public Gallery (stream-decrypted on demand).
+ * - Ephemeral decrypted playback/FileProvider sharing when external apps or VideoView require a file.
+ * - Secure View-Once deletion.
  */
 object ChatMediaStorage {
 
@@ -62,6 +65,10 @@ object ChatMediaStorage {
         return File(ensureDir(context, peerId), "${UUID.randomUUID().toString().take(8)}_$safeName")
     }
 
+    /**
+     * Copies a user-picked URI directly into an AES-256-GCM encrypted file inside private app storage.
+     * Returns (encryptedFile, displayName, originalPlaintextSizeBytes).
+     */
     fun copyUriToPrivateFile(
         context: Context,
         uri: Uri,
@@ -71,10 +78,13 @@ object ChatMediaStorage {
         return try {
             val resolver = context.contentResolver
             var displayName: String? = null
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            var declaredSize = -1L
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) displayName = cursor.getString(idx)
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) displayName = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) declaredSize = cursor.getLong(sizeIdx)
                 }
             }
             val mime = resolver.getType(uri) ?: "application/octet-stream"
@@ -83,18 +93,38 @@ object ChatMediaStorage {
                 ?: extFromMime
                 ?: fallbackExt
             val dest = createIncomingMediaFile(context, displayName ?: "share.$ext", ext, peerId)
+            var countedBytes = 0L
             resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dest).use { output ->
-                    input.copyTo(output)
+                val countingIn = object : InputStream() {
+                    override fun read(): Int {
+                        val b = input.read()
+                        if (b >= 0) countedBytes++
+                        return b
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        val n = input.read(b, off, len)
+                        if (n > 0) countedBytes += n
+                        return n
+                    }
                 }
+                LocalVaultCrypto.encryptStreamToLocalFile(
+                    context = context,
+                    input = countingIn,
+                    destFile = dest,
+                    lengthHint = declaredSize
+                )
             } ?: return null
-            Triple(dest, displayName ?: dest.name, dest.length())
+            val effectiveSize = if (countedBytes > 0L) countedBytes else declaredSize.coerceAtLeast(dest.length())
+            Triple(dest, displayName ?: dest.name, effectiveSize)
         } catch (e: Exception) {
-            AppDiagnosticsLogger.logError("MediaStorage", "Failed to copy selected URI", e)
+            AppDiagnosticsLogger.logError("MediaStorage", "Failed to encrypt selected URI", e)
             null
         }
     }
 
+    /**
+     * Saves incoming P2P media bytes directly as an AES-256-GCM encrypted file on disk.
+     */
     fun saveBytesToPrivateFile(
         context: Context,
         bytes: ByteArray,
@@ -103,22 +133,75 @@ object ChatMediaStorage {
         peerId: String = "shared"
     ): File {
         val dest = createIncomingMediaFile(context, fileName, fallbackExt, peerId)
-        FileOutputStream(dest).use { it.write(bytes) }
+        LocalVaultCrypto.encryptBytesToLocalFile(context, bytes, dest)
         return dest
     }
 
     /**
-     * Opens any received/sent file (PDF, audio track, APK, ZIP, DOC, image, video) with a
-     * supported installed app via Android FileProvider + ACTION_VIEW chooser.
+     * Encrypts a freshly captured voice note or camera photo/video in-place so nothing remains plaintext on disk.
+     */
+    fun ensureEncryptedAtRest(context: Context, file: File): Boolean {
+        return LocalVaultCrypto.ensureLocalFileEncrypted(context, file)
+    }
+
+    /**
+     * Background migration helper: encrypts any legacy unencrypted files inside `ourcall_chat_media/`.
+     */
+    fun encryptAllExistingPrivateMedia(context: Context) {
+        try {
+            val root = File(context.applicationContext.filesDir, MEDIA_DIR)
+            if (!root.exists()) return
+            root.walkTopDown()
+                .filter { it.isFile && !it.name.endsWith(".tmp") }
+                .forEach { file ->
+                    if (!LocalVaultCrypto.isEncryptedFile(file)) {
+                        LocalVaultCrypto.ensureLocalFileEncrypted(context, file)
+                    }
+                }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun readDecryptedBytes(context: Context, filePath: String?): ByteArray? {
+        if (filePath.isNullOrBlank()) return null
+        return LocalVaultCrypto.readDecryptedLocalBytes(context, File(filePath))
+    }
+
+    fun readDecryptedBytes(context: Context, file: File): ByteArray? {
+        return LocalVaultCrypto.readDecryptedLocalBytes(context, file)
+    }
+
+    fun openDecryptedStream(context: Context, file: File): InputStream {
+        return LocalVaultCrypto.openDecryptedLocalInputStream(context, file)
+    }
+
+    fun getPlaintextSize(file: File): Long {
+        return LocalVaultCrypto.getLocalPlaintextLength(file)
+    }
+
+    fun prepareEphemeralPlaybackFile(
+        context: Context,
+        filePath: String?,
+        preferredName: String? = null
+    ): File? {
+        if (filePath.isNullOrBlank()) return null
+        return LocalVaultCrypto.materializeEphemeralPlaybackFile(context, File(filePath), preferredName)
+    }
+
+    /**
+     * Opens any received/sent file (PDF, audio track, ZIP, DOC, image, video) with a
+     * supported installed app via Android FileProvider + ACTION_VIEW chooser,
+     * transparently decrypting to an ephemeral cache file when encrypted at rest.
      */
     fun openWithSupportedApp(context: Context, filePath: String?, mimeType: String?): Boolean {
         if (filePath.isNullOrBlank()) return false
-        val file = File(filePath)
-        if (!file.exists()) return false
+        val sourceFile = File(filePath)
+        if (!sourceFile.exists()) return false
+        val openableFile = LocalVaultCrypto.materializeEphemeralPlaybackFile(context, sourceFile) ?: return false
         return try {
             val authority = "${context.packageName}.fileprovider"
-            val contentUri = FileProvider.getUriForFile(context, authority, file)
-            val ext = file.extension.lowercase()
+            val contentUri = FileProvider.getUriForFile(context, authority, openableFile)
+            val ext = openableFile.extension.lowercase()
             val resolvedMime = mimeType?.takeIf { it.isNotBlank() && it != "*/*" }
                 ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
                 ?: "*/*"
@@ -133,13 +216,13 @@ object ChatMediaStorage {
             context.startActivity(chooser)
             true
         } catch (e: Exception) {
-            AppDiagnosticsLogger.logError("FileOpen", "Unable to open file ${file.name}", e)
+            AppDiagnosticsLogger.logError("FileOpen", "Unable to open file ${sourceFile.name}", e)
             false
         }
     }
 
     /**
-     * Zero-permission MediaStore export to the user's Gallery / Downloads.
+     * Zero-permission MediaStore export to the user's Gallery / Downloads (stream-decrypted on the fly).
      */
     fun saveFileToPublicGallery(context: Context, file: File, mimeType: String): Boolean {
         if (!file.exists()) return false
@@ -175,7 +258,7 @@ object ChatMediaStorage {
 
             val uri = resolver.insert(collection, values) ?: return false
             resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(file).use { input ->
+                LocalVaultCrypto.openDecryptedLocalInputStream(context, file).use { input ->
                     input.copyTo(out)
                 }
             }

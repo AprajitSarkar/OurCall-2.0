@@ -3,8 +3,10 @@ package com.example.data
 import android.annotation.SuppressLint
 import android.content.Context
 import android.provider.Settings
+import com.example.chat.AvatarStore
 import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
+import com.example.crypto.LocalVaultCrypto
 import com.example.data.local.ActiveCallRecoverySnapshot
 import com.example.data.local.AppBackgroundStyle
 import com.example.data.local.AppThemePreset
@@ -48,16 +50,32 @@ class PulseCallRepository(
     val activeCallRecoveryFlow: Flow<ActiveCallRecoverySnapshot?> = settingsStore.activeCallRecoveryFlow
 
     val latestChatByPeerFlow: Flow<Map<String, ChatMessageEntity>> =
-        dao.observeLatestMessagesByPeer().map { list -> list.associateBy { it.peerDeviceId } }
+        dao.observeLatestMessagesByPeer().map { list ->
+            list.map { decryptMessageFromDisk(it) }.associateBy { it.peerDeviceId }
+        }
 
     val unreadCountsFlow: Flow<Map<String, Int>> =
         dao.observeUnreadCounts().map { list -> list.associate { it.peerDeviceId to it.unreadCount } }
 
     fun observeChatMessages(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
-        dao.observeChatMessages(peerDeviceId)
+        dao.observeChatMessages(peerDeviceId).map { list -> list.map { decryptMessageFromDisk(it) } }
 
     fun observeSharedMedia(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
-        dao.observeSharedMedia(peerDeviceId)
+        dao.observeSharedMedia(peerDeviceId).map { list -> list.map { decryptMessageFromDisk(it) } }
+
+    private fun encryptMessageForDisk(message: ChatMessageEntity): ChatMessageEntity {
+        return message.copy(
+            textContent = LocalVaultCrypto.encryptText(context, message.textContent),
+            fileName = LocalVaultCrypto.encryptNullableText(context, message.fileName)
+        )
+    }
+
+    private fun decryptMessageFromDisk(message: ChatMessageEntity): ChatMessageEntity {
+        return message.copy(
+            textContent = LocalVaultCrypto.decryptText(context, message.textContent),
+            fileName = LocalVaultCrypto.decryptNullableText(context, message.fileName)
+        )
+    }
 
     @SuppressLint("HardwareIds")
     fun getPersistentDeviceId(): String {
@@ -178,37 +196,78 @@ class PulseCallRepository(
             CallStatus.DECLINED -> "Declined call"
         }
         dao.upsertChatMessage(
-            ChatMessageEntity(
-                messageId = "call_log_$callId",
-                peerDeviceId = friendDeviceId,
-                senderDeviceId = if (direction == CallDirection.OUTGOING) myDeviceId else friendDeviceId,
-                isOutgoing = direction == CallDirection.OUTGOING,
-                messageType = ChatMessageType.CALL_LOG.name,
-                textContent = label,
-                durationSeconds = durationSeconds,
-                deliveryStatus = if (pendingPeerSync) ChatDeliveryStatus.WAITING_FOR_ONLINE.name else ChatDeliveryStatus.DELIVERED.name,
-                isUnread = isUnreadLog,
-                createdAt = startedAt,
-                callType = callType.name,
-                callEndAt = endAt
+            encryptMessageForDisk(
+                ChatMessageEntity(
+                    messageId = "call_log_$callId",
+                    peerDeviceId = friendDeviceId,
+                    senderDeviceId = if (direction == CallDirection.OUTGOING) myDeviceId else friendDeviceId,
+                    isOutgoing = direction == CallDirection.OUTGOING,
+                    messageType = ChatMessageType.CALL_LOG.name,
+                    textContent = label,
+                    durationSeconds = durationSeconds,
+                    deliveryStatus = if (pendingPeerSync) ChatDeliveryStatus.WAITING_FOR_ONLINE.name else ChatDeliveryStatus.DELIVERED.name,
+                    isUnread = isUnreadLog,
+                    createdAt = startedAt,
+                    callType = callType.name,
+                    callEndAt = endAt
+                )
             )
         )
         return entity
     }
 
-    // --- Chat Persistence ---
+    // --- Chat Persistence (Encrypted at rest in SQLite via LocalVaultCrypto) ---
     suspend fun saveChatMessage(message: ChatMessageEntity) {
-        dao.upsertChatMessage(message)
+        dao.upsertChatMessage(encryptMessageForDisk(message))
     }
 
     suspend fun getChatMessageById(messageId: String): ChatMessageEntity? =
-        dao.getChatMessageById(messageId)
+        dao.getChatMessageById(messageId)?.let { decryptMessageFromDisk(it) }
 
     suspend fun getPendingOutgoingMessagesForPeer(peerDeviceId: String): List<ChatMessageEntity> =
-        dao.getPendingOutgoingMessagesForPeer(peerDeviceId)
+        dao.getPendingOutgoingMessagesForPeer(peerDeviceId).map { decryptMessageFromDisk(it) }
 
     suspend fun getPeersWithPendingOutgoingMessages(): List<String> =
         dao.getPeersWithPendingOutgoingMessages()
+
+    suspend fun getAllCallRecordsOnce(): List<CallRecordEntity> =
+        dao.getAllCallRecordsOnce()
+
+    suspend fun getAllChatMessagesOnce(): List<ChatMessageEntity> =
+        dao.getAllChatMessagesOnce().map { decryptMessageFromDisk(it) }
+
+    suspend fun restoreBackupData(
+        friends: List<FriendEntity>,
+        callRecords: List<CallRecordEntity>,
+        chatMessages: List<ChatMessageEntity>
+    ) {
+        if (friends.isNotEmpty()) {
+            dao.upsertFriends(friends)
+        }
+        if (callRecords.isNotEmpty()) {
+            dao.upsertCallRecords(callRecords)
+        }
+        if (chatMessages.isNotEmpty()) {
+            dao.upsertChatMessages(chatMessages.map { encryptMessageForDisk(it) })
+        }
+    }
+
+    /**
+     * Migrates any legacy unencrypted chat rows, media files, or avatars in app private storage
+     * into hardware-backed AES-256-GCM encrypted vault format so nothing on disk is readable.
+     */
+    suspend fun migrateLegacyPlaintextStorageToEncryptedVault() {
+        val rawMessages = dao.getAllChatMessagesOnce()
+        val needsEncrypt = rawMessages.filter { msg ->
+            (msg.textContent.isNotEmpty() && !LocalVaultCrypto.isEncryptedText(msg.textContent)) ||
+                (!msg.fileName.isNullOrEmpty() && !LocalVaultCrypto.isEncryptedText(msg.fileName))
+        }
+        if (needsEncrypt.isNotEmpty()) {
+            dao.upsertChatMessages(needsEncrypt.map { encryptMessageForDisk(it) })
+        }
+        ChatMediaStorage.encryptAllExistingPrivateMedia(context)
+        AvatarStore.encryptAllExistingAvatars(context)
+    }
 
     suspend fun updateChatDeliveryStatus(messageId: String, status: ChatDeliveryStatus) {
         dao.updateChatDeliveryStatus(messageId, status.name)
@@ -377,6 +436,7 @@ class PulseCallRepository(
     suspend fun saveActiveCallRecovery(snapshot: ActiveCallRecoverySnapshot) = settingsStore.saveActiveCallRecovery(snapshot)
     suspend fun clearActiveCallRecovery() = settingsStore.clearActiveCallRecovery()
     suspend fun setGithubRepoSlug(slug: String) = settingsStore.setGithubRepoSlug(slug)
+    suspend fun syncBuildGitHubRepoIfChanged() = settingsStore.syncBuildGitHubRepoIfChanged()
     suspend fun setAutoCheckUpdates(enabled: Boolean) = settingsStore.setAutoCheckUpdates(enabled)
     suspend fun setSkippedUpdateId(updateId: String) = settingsStore.setSkippedUpdateId(updateId)
 }

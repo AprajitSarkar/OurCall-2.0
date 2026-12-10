@@ -43,6 +43,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -102,6 +103,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.BuildConfig
 import com.example.R
+import com.example.backup.BackupUiState
+import com.example.backup.InspectedBackupHeader
 import com.example.chat.AvatarStore
 import com.example.crypto.CryptoManager
 import com.example.data.local.AppBackgroundStyle
@@ -113,6 +116,7 @@ import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.ui.components.CustomAppStatusRow
+import com.example.ui.components.EncryptedBackupSettingsSection
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
 import com.example.ui.theme.MonoFontFamily
@@ -158,6 +162,14 @@ fun SettingsScreen(
     onOpenDiagnostics: () -> Unit = {},
     onProfilePhotoSelected: (Uri) -> Unit = {},
     onRemoveProfilePhoto: () -> Unit = {},
+    backupState: BackupUiState = BackupUiState(),
+    onInspectBackupZip: suspend (Uri) -> Result<InspectedBackupHeader> = { Result.failure(IllegalStateException()) },
+    onStartEncryptedBackup: (String, Boolean) -> Unit = { _, _ -> },
+    onStartEncryptedRestore: (Uri, String) -> Unit = { _, _ -> },
+    onCancelBackupOperation: () -> Unit = {},
+    onResetBackupState: () -> Unit = {},
+    onOpenBackupFolder: () -> Unit = {},
+    onShareBackupZip: (Uri, String) -> Unit = { _, _ -> },
     onTriggerRecoveryScan: () -> Unit
 ) {
     val context = LocalContext.current
@@ -455,6 +467,22 @@ fun SettingsScreen(
                             }
                         }
                     }
+                    FullHairline()
+                }
+
+                // Section: Encrypted Chat Backup & Restore (Prominent right below profile)
+                item {
+                    SectionLabel("ENCRYPTED BACKUP & RESTORE")
+                    EncryptedBackupSettingsSection(
+                        backupState = backupState,
+                        onInspectBackupZip = onInspectBackupZip,
+                        onStartBackup = onStartEncryptedBackup,
+                        onStartRestore = onStartEncryptedRestore,
+                        onCancelOperation = onCancelBackupOperation,
+                        onDismissStatus = onResetBackupState,
+                        onOpenBackupFolder = onOpenBackupFolder,
+                        onShareBackupZip = onShareBackupZip
+                    )
                     FullHairline()
                 }
 
@@ -773,6 +801,41 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .testTag("surface_transparency_slider")
                         )
+                    }
+                    FullHairline()
+                }
+
+                // Section: Anonymous Firebase Realtime Database Handshake Relay
+                item {
+                    SectionLabel(stringResource(R.string.settings_handshake_section))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CloudDone,
+                            contentDescription = null,
+                            tint = OnlinePulseGreen,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Anonymous Firebase Realtime Handshake",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "No login required • Signals are E2EE and deleted immediately after delivery. All chats & media stay 100% encrypted locally.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     FullHairline()
                 }

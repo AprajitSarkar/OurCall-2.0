@@ -58,4 +58,5 @@
     <string name="settings_identity_section">DEVICE IDENTITY &amp; RECOVERY</string>
     <string name="settings_recovery_button">Scan Online Friends for Recovery</string>
     <string name="settings_appearance_section">APPEARANCE</string>
+    <string name="settings_handshake_section">PRIVATE HANDSHAKE RELAY</string>
 </resources>

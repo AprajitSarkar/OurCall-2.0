@@ -1,0 +1,22 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "inbox": {
+      "$topicId": {
+        ".read": "auth != null && $topicId.matches(/^oc_v1_[a-f0-9]{32}$/)",
+        "$envelopeId": {
+          ".write": "auth != null && $topicId.matches(/^oc_v1_[a-f0-9]{32}$/) && (!newData.exists() || (newData.hasChildren(['senderUid', 'payload', 'ts']) && newData.child('senderUid').val() === auth.uid && newData.child('payload').isString() && newData.child('payload').val().length <= 250000 && newData.child('ts').isNumber()))"
+        }
+      }
+    },
+    "rooms": {
+      "$roomTopic": {
+        ".read": "auth != null && $roomTopic.matches(/^oc_r1_[a-f0-9]{28}$/)",
+        "$signalId": {
+          ".write": "auth != null && $roomTopic.matches(/^oc_r1_[a-f0-9]{28}$/) && (!newData.exists() || (newData.hasChildren(['senderUid', 'payload', 'ts']) && newData.child('senderUid').val() === auth.uid && newData.child('payload').isString() && newData.child('payload').val().length <= 250000 && newData.child('ts').isNumber()))"
+        }
+      }
+    }
+  }
+}
