@@ -11,6 +11,7 @@ import com.example.data.local.PulseCallDatabase
 import com.example.data.local.SettingsDataStore
 import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.p2p.LocalNetworkSignaling
+import com.example.p2p.NetworkConnectivityMonitor
 import com.example.ui.components.OurCallBitmapCache
 import com.example.update.GitHubUpdateManager
 import com.google.firebase.FirebaseApp
@@ -27,6 +28,9 @@ class PulseCallApp : Application() {
         private set
 
     lateinit var localSignaling: LocalNetworkSignaling
+        private set
+
+    lateinit var connectivityMonitor: NetworkConnectivityMonitor
         private set
 
     lateinit var callCoordinator: CallSessionCoordinator
@@ -55,6 +59,9 @@ class PulseCallApp : Application() {
         val settings = SettingsDataStore(this)
         repository = PulseCallRepository(this, db.pulseCallDao(), settings)
         localSignaling = LocalNetworkSignaling(this, repository)
+        connectivityMonitor = NetworkConnectivityMonitor(this) {
+            localSignaling.onNetworkRestored()
+        }
         callCoordinator = CallSessionCoordinator(this, repository, localSignaling)
         updateManager = GitHubUpdateManager(this, repository)
         backupManager = EncryptedBackupManager(this, repository)

@@ -53,6 +53,8 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
@@ -61,6 +63,7 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
@@ -80,6 +83,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -98,9 +102,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -110,6 +116,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import com.example.R
 import com.example.call.ActiveCallUiState
 import com.example.call.AudioEndpoint
@@ -119,6 +126,7 @@ import com.example.call.InCallMediaKind
 import com.example.data.local.CallType
 import com.example.data.local.FpsOption
 import com.example.data.local.ResolutionOption
+import com.example.data.local.ScreenshotCaptureMode
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
 import com.example.ui.components.WebRtcTextureView
@@ -136,6 +144,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.webrtc.EglBase
 import org.webrtc.VideoSink
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -176,6 +185,7 @@ fun ActiveCallScreen(
     onRemoteFlipCamera: () -> Unit,
     onRemoteToggleCameraPower: () -> Unit,
     onTogglePrivacyShield: () -> Unit,
+    onSelectScreenshotCaptureMode: (ScreenshotCaptureMode) -> Unit,
     onEnterPipMode: () -> Unit,
     onShareInCallMedia: (Uri, InCallMediaKind, Boolean, Long) -> Unit,
     onAcceptFileOffer: () -> Unit,
@@ -187,6 +197,23 @@ fun ActiveCallScreen(
     onMinimize: () -> Unit,
     onEndCall: () -> Unit
 ) {
+    val hostView = LocalView.current
+    val isCallActiveForWake = callState.phase == CallPhase.OUTGOING_RINGING ||
+        callState.phase == CallPhase.INCOMING_RINGING ||
+        callState.phase == CallPhase.CONNECTING ||
+        callState.phase == CallPhase.CONNECTED ||
+        callState.phase == CallPhase.RECONNECTING
+    val isLocalCameraOnForWake = callState.callType == CallType.VIDEO && callState.isVideoEnabled
+    val isRemoteCameraOnForWake = callState.hasRemoteVideo && callState.peerTelemetry.isCameraEnabled
+    val shouldKeepScreenOn = isCallActiveForWake && (isLocalCameraOnForWake || isRemoteCameraOnForWake)
+
+    DisposableEffect(hostView, shouldKeepScreenOn) {
+        hostView.keepScreenOn = shouldKeepScreenOn
+        onDispose {
+            hostView.keepScreenOn = false
+        }
+    }
+
     BackHandler(enabled = !isInPipMode) { onMinimize() }
 
     // Strict System PiP mode: ALWAYS render ONLY the remote peer's face/camera (never black, even while screen-sharing!)
@@ -313,6 +340,18 @@ fun ActiveCallScreen(
         val isAnyScreenSharing = callState.isLocalScreenSharing ||
             callState.peerTelemetry.isScreenSharing ||
             callState.hasRemoteScreenVideo
+        var audioSheetTab by remember { mutableIntStateOf(0) } // 0 = Audio, 1 = Audio Output
+        val callSourceTitle = if (callState.callType == CallType.VIDEO) {
+            "Video Audio"
+        } else {
+            "Call Audio"
+        }
+        val peerSubtitle = if (callState.peerUsername.isNotBlank()) {
+            "@${callState.peerUsername}'s audio output volume"
+        } else {
+            "Adjust live call audio output"
+        }
+
         ModalBottomSheet(
             onDismissRequest = { showAudioSheet = false },
             containerColor = MaterialTheme.colorScheme.surfaceContainer
@@ -327,21 +366,11 @@ fun ActiveCallScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text("Audio Output & Mixer", style = MaterialTheme.typography.titleLarge)
-                        Text(
-                            "Switch audio device and control each audio source independently.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text("Audio Output & Mixer", style = MaterialTheme.typography.titleLarge)
                     TextButton(
                         onClick = { showAudioSheet = false },
                         modifier = Modifier.testTag("audio_sheet_done_button")
@@ -349,47 +378,14 @@ fun ActiveCallScreen(
                         Text("Done")
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                callState.audioRoute.availableEndpoints.forEachIndexed { idx, endpoint ->
-                    AudioEndpointRow(
-                        endpoint = endpoint,
-                        isSelected = endpoint.id == callState.audioRoute.activeEndpoint?.id,
-                        onClick = {
-                            onSelectAudioEndpoint(endpoint.id)
-                            hudInteractionTick++
-                        }
-                    )
-                    if (idx < callState.audioRoute.availableEndpoints.lastIndex) {
-                        HairlineDivider(startIndent = 60.dp)
-                    }
-                }
 
-                Spacer(Modifier.height(14.dp))
-                HairlineDivider()
-                Spacer(Modifier.height(14.dp))
-
+                // Pinned TOP Slider: Video / Call Audio Output Controller
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        text = if (isAnyScreenSharing) "Active Audio Sources" else "Call Volume",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    val callSourceTitle = if (callState.callType == CallType.VIDEO) {
-                        "Video Call Audio"
-                    } else {
-                        "Voice Call Audio"
-                    }
-                    val peerSubtitle = if (callState.peerUsername.isNotBlank()) {
-                        "@${callState.peerUsername}'s voice volume"
-                    } else {
-                        "Other user's voice volume"
-                    }
                     AudioSourceVolumeCard(
                         title = callSourceTitle,
                         subtitle = peerSubtitle,
@@ -402,29 +398,174 @@ fun ActiveCallScreen(
                         sliderTestTag = "call_audio_volume_slider"
                     )
 
-                    if (isAnyScreenSharing) {
-                        val screenSubtitle = when {
-                            callState.isLocalScreenSharing &&
-                                (callState.peerTelemetry.isScreenSharing || callState.hasRemoteScreenVideo) ->
-                                "Shared screen playback & outgoing audio"
-                            callState.isLocalScreenSharing ->
-                                "Outgoing shared device audio level"
-                            callState.peerUsername.isNotBlank() ->
-                                "@${callState.peerUsername}'s shared screen audio"
-                            else ->
-                                "Shared screen audio level"
+                    // Section-wise 2-Tab Switcher: Audio | Audio Output
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(
+                                Triple(0, "Audio", Icons.Filled.Tune),
+                                Triple(1, "Audio Output", Icons.Filled.VolumeUp)
+                            ).forEach { (tabIdx, label, icon) ->
+                                val selected = audioSheetTab == tabIdx
+                                Surface(
+                                    onClick = {
+                                        audioSheetTab = tabIdx
+                                        hudInteractionTick++
+                                    },
+                                    color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag(if (tabIdx == 0) "audio_sheet_tab_audio" else "audio_sheet_tab_output")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = if (selected) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.size(6.dp))
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
-                        AudioSourceVolumeCard(
-                            title = "Screen Share Audio",
-                            subtitle = screenSubtitle,
-                            icon = Icons.Filled.ScreenShare,
-                            volume = callState.screenShareAudioVolume,
-                            onVolumeChange = {
-                                onScreenShareAudioVolumeChange(it)
-                                hudInteractionTick++
-                            },
-                            sliderTestTag = "screen_share_audio_volume_slider"
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+
+                if (audioSheetTab == 0) {
+                    // Tab 0: Audio Volume Controls & Presets + Screen Share Audio Mixer
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "Quick Volume Levels",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                "Mute" to 0f,
+                                "50%" to 0.5f,
+                                "100%" to 1.0f,
+                                "150%" to 1.5f
+                            ).forEach { (presetLabel, presetVal) ->
+                                val isCurrent = abs(callState.callAudioVolume - presetVal) < 0.06f
+                                Surface(
+                                    onClick = {
+                                        onCallAudioVolumeChange(presetVal)
+                                        hudInteractionTick++
+                                    },
+                                    color = if (isCurrent) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("audio_volume_preset_$presetLabel")
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = presetLabel,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (isCurrent) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (isAnyScreenSharing) {
+                            val screenSubtitle = when {
+                                callState.isLocalScreenSharing &&
+                                    (callState.peerTelemetry.isScreenSharing || callState.hasRemoteScreenVideo) ->
+                                    "Shared screen playback & outgoing audio"
+                                callState.isLocalScreenSharing ->
+                                    "Outgoing shared device audio level"
+                                callState.peerUsername.isNotBlank() ->
+                                    "@${callState.peerUsername}'s shared screen audio"
+                                else ->
+                                    "Shared screen audio level"
+                            }
+                            AudioSourceVolumeCard(
+                                title = "Screen Share Audio",
+                                subtitle = screenSubtitle,
+                                icon = Icons.Filled.ScreenShare,
+                                volume = callState.screenShareAudioVolume,
+                                onVolumeChange = {
+                                    onScreenShareAudioVolumeChange(it)
+                                    hudInteractionTick++
+                                },
+                                sliderTestTag = "screen_share_audio_volume_slider"
+                            )
+                        }
+                    }
+                } else {
+                    // Tab 1: Audio Output Device Selector (Speaker, Earpiece, Bluetooth, Wired/USB)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Select Output Device",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                        )
+                        callState.audioRoute.availableEndpoints.forEachIndexed { idx, endpoint ->
+                            AudioEndpointRow(
+                                endpoint = endpoint,
+                                isSelected = endpoint.id == callState.audioRoute.activeEndpoint?.id,
+                                onClick = {
+                                    onSelectAudioEndpoint(endpoint.id)
+                                    hudInteractionTick++
+                                }
+                            )
+                            if (idx < callState.audioRoute.availableEndpoints.lastIndex) {
+                                HairlineDivider(startIndent = 60.dp)
+                            }
+                        }
                     }
                 }
             }
@@ -445,6 +586,7 @@ fun ActiveCallScreen(
             onRequestScreenShare = onRequestScreenShare,
             onStopScreenShare = onStopScreenShare,
             onTogglePrivacyShield = onTogglePrivacyShield,
+            onSelectScreenshotCaptureMode = onSelectScreenshotCaptureMode,
             onEnterPipMode = onEnterPipMode
         )
     }
@@ -493,6 +635,10 @@ fun ActiveCallScreen(
         callState.inCallPopupMedia == null &&
         ((isRemoteScreenSharing && callState.hasRemoteScreenVideo) || (isVideoActive && callState.hasRemoteVideo))
 
+    var primaryVideoAspect by remember(callState.callId, isPreviewSwapped, isRemoteScreenSharing) {
+        mutableFloatStateOf(0f)
+    }
+
     LaunchedEffect(callState.isLocalScreenSharing, isRemoteScreenSharing, callState.isVideoEnabled) {
         isPreviewSwapped = false
     }
@@ -510,16 +656,53 @@ fun ActiveCallScreen(
         val density = LocalDensity.current
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val containerHeightPx = with(density) { maxHeight.toPx() }
+        val viewAspect = if (containerHeightPx > 1f) containerWidthPx / containerHeightPx else (9f / 16f)
+        val isShowingRemoteScreenPrimary = isRemoteScreenSharing &&
+            callState.hasRemoteScreenVideo &&
+            !(isPreviewSwapped && callState.hasRemoteVideo && callState.peerTelemetry.isCameraEnabled)
+        val coverScale = if (isShowingRemoteScreenPrimary || primaryVideoAspect <= 0.01f) {
+            1f
+        } else {
+            maxOf(primaryVideoAspect / viewAspect, viewAspect / primaryVideoAspect).coerceIn(1f, 4f)
+        }
+        val minZoom = if (isShowingRemoteScreenPrimary) 1f else (1f / coverScale).coerceIn(0.25f, 1f)
+        val effectiveVideoScale = coverScale * videoZoom
 
-        // Interactive gesture layer: Discord-style pinch-to-zoom (1x..5x) + pan + double-tap zoom + swipe-up controls
+        fun computeMaxPan(forZoom: Float): Pair<Float, Float> {
+            val effScale = coverScale * forZoom
+            if (primaryVideoAspect <= 0.01f) {
+                val mx = ((effScale - 1f) * containerWidthPx / 2f).coerceAtLeast(0f)
+                val my = ((effScale - 1f) * containerHeightPx / 2f).coerceAtLeast(0f)
+                return mx to my
+            }
+            val baseFitW = if (primaryVideoAspect > viewAspect) containerWidthPx else containerHeightPx * primaryVideoAspect
+            val baseFitH = if (primaryVideoAspect > viewAspect) containerWidthPx / primaryVideoAspect else containerHeightPx
+            val displayedW = baseFitW * effScale
+            val displayedH = baseFitH * effScale
+            val mx = ((displayedW - containerWidthPx) / 2f).coerceAtLeast(0f)
+            val my = ((displayedH - containerHeightPx) / 2f).coerceAtLeast(0f)
+            return mx to my
+        }
+
+        LaunchedEffect(minZoom) {
+            if (videoZoom < minZoom) {
+                videoZoom = minZoom
+                videoPan = Offset.Zero
+            }
+        }
+
+        // Interactive gesture layer: pinch-to-zoom (full actual lens minZoom..5x) + pan + double-tap reset + swipe-up controls
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(canZoomVideo, canSwipeUpForMore, containerWidthPx, containerHeightPx) {
+                .pointerInput(canZoomVideo, canSwipeUpForMore, containerWidthPx, containerHeightPx, minZoom, coverScale, primaryVideoAspect) {
+                    val swipeTriggerPx = 44.dp.toPx()
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
                         var verticalDragTotal = 0f
+                        var horizontalDragTotal = 0f
                         var didMultiTouchZoom = false
+                        var openedSheetThisGesture = false
                         do {
                             val event = awaitPointerEvent()
                             val pressedChanges = event.changes.filter { it.pressed }
@@ -528,10 +711,9 @@ fun ActiveCallScreen(
                                 val panChange = event.calculatePan()
                                 if (zoomChange != 1f || panChange != Offset.Zero) {
                                     didMultiTouchZoom = true
-                                    val nextZoom = (videoZoom * zoomChange).coerceIn(1f, 5f)
-                                    val maxPanX = ((nextZoom - 1f) * containerWidthPx) / 2f
-                                    val maxPanY = ((nextZoom - 1f) * containerHeightPx) / 2f
-                                    val nextPan = if (nextZoom <= 1.01f) {
+                                    val nextZoom = (videoZoom * zoomChange).coerceIn(minZoom, 5f)
+                                    val (maxPanX, maxPanY) = computeMaxPan(nextZoom)
+                                    val nextPan = if (maxPanX <= 1f && maxPanY <= 1f) {
                                         Offset.Zero
                                     } else {
                                         Offset(
@@ -543,28 +725,45 @@ fun ActiveCallScreen(
                                     videoPan = nextPan
                                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                                 }
-                            } else if (canZoomVideo && videoZoom > 1.02f && pressedChanges.size == 1) {
+                            } else if (canZoomVideo && (videoZoom > 1.04f || videoZoom < 0.96f) && pressedChanges.size == 1) {
+                                val (maxPanX, maxPanY) = computeMaxPan(videoZoom)
                                 val panChange = event.calculatePan()
-                                if (panChange != Offset.Zero) {
-                                    val maxPanX = ((videoZoom - 1f) * containerWidthPx) / 2f
-                                    val maxPanY = ((videoZoom - 1f) * containerHeightPx) / 2f
-                                    videoPan = Offset(
-                                        x = (videoPan.x + panChange.x).coerceIn(-maxPanX, maxPanX),
-                                        y = (videoPan.y + panChange.y).coerceIn(-maxPanY, maxPanY)
-                                    )
-                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                if (maxPanX > 1f || maxPanY > 1f) {
+                                    if (panChange != Offset.Zero) {
+                                        videoPan = Offset(
+                                            x = (videoPan.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                            y = (videoPan.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                        )
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    }
+                                } else if (canSwipeUpForMore && !didMultiTouchZoom && !openedSheetThisGesture) {
+                                    verticalDragTotal += panChange.y
+                                    horizontalDragTotal += panChange.x
+                                    if (verticalDragTotal < -swipeTriggerPx &&
+                                        abs(verticalDragTotal) > abs(horizontalDragTotal) * 1.15f
+                                    ) {
+                                        openedSheetThisGesture = true
+                                        hudVisible = true
+                                        hudInteractionTick++
+                                        showMoreSheet = true
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    }
                                 }
-                            } else if (canSwipeUpForMore && !didMultiTouchZoom && videoZoom <= 1.02f && pressedChanges.size == 1) {
+                            } else if (canSwipeUpForMore && !didMultiTouchZoom && !openedSheetThisGesture && videoZoom <= 1.04f && pressedChanges.size == 1) {
                                 val panChange = event.calculatePan()
                                 verticalDragTotal += panChange.y
+                                horizontalDragTotal += panChange.x
+                                if (verticalDragTotal < -swipeTriggerPx &&
+                                    abs(verticalDragTotal) > abs(horizontalDragTotal) * 1.15f
+                                ) {
+                                    openedSheetThisGesture = true
+                                    hudVisible = true
+                                    hudInteractionTick++
+                                    showMoreSheet = true
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
                             }
                         } while (event.changes.any { it.pressed })
-
-                        if (canSwipeUpForMore && !didMultiTouchZoom && videoZoom <= 1.02f && verticalDragTotal < -72f) {
-                            hudVisible = true
-                            hudInteractionTick++
-                            showMoreSheet = true
-                        }
                     }
                 }
                 .pointerInput(canAutoHideHud, canZoomVideo) {
@@ -577,7 +776,7 @@ fun ActiveCallScreen(
                         },
                         onDoubleTap = {
                             if (canZoomVideo) {
-                                if (videoZoom > 1.05f) {
+                                if (videoZoom > 1.05f || videoZoom < 0.95f) {
                                     videoZoom = 1f
                                     videoPan = Offset.Zero
                                 } else {
@@ -593,13 +792,13 @@ fun ActiveCallScreen(
             val zoomTransformModifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = videoZoom
-                    scaleY = videoZoom
+                    scaleX = effectiveVideoScale
+                    scaleY = effectiveVideoScale
                     translationX = videoPan.x
                     translationY = videoPan.y
                 }
 
-            // 1. Primary Full-Screen Surface (supports Discord pinch-to-zoom & WhatsApp double-tap preview swap):
+            // 1. Primary Full-Screen Surface (full-lens pinch-to-zoom & WhatsApp double-tap preview swap):
             if (callState.isLocalScreenSharing) {
                 AtmosphericPeerCenter(
                     username = "Sharing Your Screen",
@@ -621,9 +820,10 @@ fun ActiveCallScreen(
                             WebRtcTextureView(
                                 eglBase = eglBase,
                                 mirror = false,
-                                fitInside = false,
+                                fitInside = true,
                                 onAttachSink = onAddRemoteCameraSink,
                                 onDetachSink = onRemoveRemoteCameraSink,
+                                onVideoAspectRatioChanged = { primaryVideoAspect = it },
                                 modifier = zoomTransformModifier
                             )
                         }
@@ -635,6 +835,7 @@ fun ActiveCallScreen(
                                 fitInside = true,
                                 onAttachSink = onAddRemoteScreenSink,
                                 onDetachSink = onRemoveRemoteScreenSink,
+                                onVideoAspectRatioChanged = { primaryVideoAspect = it },
                                 modifier = zoomTransformModifier
                             )
                         }
@@ -665,27 +866,35 @@ fun ActiveCallScreen(
                 }
             } else if (isVideoActive && callState.hasRemoteVideo) {
                 val showLocalFull = isPreviewSwapped && callState.isVideoEnabled
-                if (showLocalFull) {
-                    key("${callState.callId}_local_camera_swapped_full") {
-                        WebRtcTextureView(
-                            eglBase = eglBase,
-                            mirror = callState.isFrontCamera,
-                            fitInside = false,
-                            onAttachSink = onAddLocalCameraSink,
-                            onDetachSink = onRemoveLocalCameraSink,
-                            modifier = zoomTransformModifier
-                        )
-                    }
-                } else {
-                    key("${callState.callId}_remote_camera_full") {
-                        WebRtcTextureView(
-                            eglBase = eglBase,
-                            mirror = false,
-                            fitInside = false,
-                            onAttachSink = onAddRemoteCameraSink,
-                            onDetachSink = onRemoveRemoteCameraSink,
-                            modifier = zoomTransformModifier
-                        )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                ) {
+                    if (showLocalFull) {
+                        key("${callState.callId}_local_camera_swapped_full") {
+                            WebRtcTextureView(
+                                eglBase = eglBase,
+                                mirror = callState.isFrontCamera,
+                                fitInside = true,
+                                onAttachSink = onAddLocalCameraSink,
+                                onDetachSink = onRemoveLocalCameraSink,
+                                onVideoAspectRatioChanged = { primaryVideoAspect = it },
+                                modifier = zoomTransformModifier
+                            )
+                        }
+                    } else {
+                        key("${callState.callId}_remote_camera_full") {
+                            WebRtcTextureView(
+                                eglBase = eglBase,
+                                mirror = false,
+                                fitInside = true,
+                                onAttachSink = onAddRemoteCameraSink,
+                                onDetachSink = onRemoveRemoteCameraSink,
+                                onVideoAspectRatioChanged = { primaryVideoAspect = it },
+                                modifier = zoomTransformModifier
+                            )
+                        }
                     }
                 }
                 AnimatedVisibility(
@@ -1020,8 +1229,9 @@ fun ActiveCallScreen(
                     .padding(horizontal = 44.dp, vertical = 42.dp)
             )
         } else if (callState.phase != CallPhase.ENDED) {
+            val isZoomModified = videoZoom > 1.04f || videoZoom < 0.96f
             AnimatedVisibility(
-                visible = hudVisible || !canAutoHideHud || videoZoom > 1.04f,
+                visible = hudVisible || !canAutoHideHud || isZoomModified,
                 enter = fadeIn(tween(220)) + slideInVertically(tween(260, easing = FastOutSlowInEasing)) { it / 2 },
                 exit = fadeOut(tween(200)) + slideOutVertically(tween(220, easing = FastOutSlowInEasing)) { it / 2 },
                 modifier = Modifier
@@ -1033,12 +1243,17 @@ fun ActiveCallScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Discord-style Zoom Level Indicator + One-Tap Reset
+                    // Zoom Level Indicator (Full Lens or Zoomed In) + One-Tap Reset
                     AnimatedVisibility(
-                        visible = videoZoom > 1.04f,
+                        visible = isZoomModified,
                         enter = fadeIn(tween(160)),
                         exit = fadeOut(tween(160))
                     ) {
+                        val zoomBadgeText = if (videoZoom <= minZoom + 0.03f && minZoom < 0.96f) {
+                            "Full Lens • Reset"
+                        } else {
+                            String.format("%.1fx • Reset", videoZoom)
+                        }
                         Surface(
                             color = CallHudGlass,
                             shape = RoundedCornerShape(50),
@@ -1064,7 +1279,7 @@ fun ActiveCallScreen(
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(
-                                    text = String.format("%.1fx • Reset", videoZoom),
+                                    text = zoomBadgeText,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = MonoFontFamily,
                                     color = Color.White
@@ -1074,123 +1289,172 @@ fun ActiveCallScreen(
                     }
 
                     if (hudVisible || !canAutoHideHud) {
-                        Surface(
-                            color = CallHudGlass,
-                            shape = RoundedCornerShape(34.dp),
-                            modifier = Modifier.border(1.dp, CallHudGlassBorder, RoundedCornerShape(34.dp))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (callState.callType == CallType.VIDEO) {
-                                    CallControlButton(
-                                        icon = if (callState.isVideoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
-                                        contentDescription = "Toggle camera",
-                                        active = !callState.isVideoEnabled,
-                                        testTag = "toggle_video_button",
-                                        onClick = { hudInteractionTick++; onToggleVideo() }
+                        val showSwipeUpHintText = hudVisible && canSwipeUpForMore && callState.elapsedSeconds < 30L
+                        // Allow pressing anywhere on the bottom control dock, buttons, or handle and slowly
+                        // dragging upward to open the controls panel without breaking normal button taps.
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.pointerInput(canSwipeUpForMore) {
+                                if (!canSwipeUpForMore) return@pointerInput
+                                val touchSlop = viewConfiguration.touchSlop
+                                val triggerDistancePx = 40.dp.toPx()
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(
+                                        requireUnconsumed = false,
+                                        pass = PointerEventPass.Initial
                                     )
-                                }
-
-                                CallControlButton(
-                                    icon = Icons.Filled.AttachFile,
-                                    contentDescription = "Share media or file",
-                                    active = false,
-                                    testTag = "in_call_share_button",
-                                    onClick = { hudInteractionTick++; showShareSheet = true }
-                                )
-
-                                CallControlButton(
-                                    icon = if (callState.isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                                    contentDescription = if (callState.isMuted) stringResource(R.string.action_unmute) else stringResource(R.string.action_mute),
-                                    active = callState.isMuted,
-                                    testTag = "mute_button",
-                                    onClick = { hudInteractionTick++; onToggleMute() }
-                                )
-
-                                val activeAudioIcon = when (callState.audioRoute.activeEndpoint?.type) {
-                                    AudioEndpointType.BLUETOOTH -> Icons.Filled.BluetoothAudio
-                                    AudioEndpointType.WIRED_HEADSET -> Icons.Filled.Headset
-                                    AudioEndpointType.USB_HEADSET -> Icons.Filled.Usb
-                                    AudioEndpointType.SPEAKER -> Icons.Filled.VolumeUp
-                                    else -> Icons.Filled.PhoneInTalk
-                                }
-                                CallControlButton(
-                                    icon = activeAudioIcon,
-                                    contentDescription = stringResource(R.string.action_audio_devices),
-                                    active = callState.audioRoute.isSpeakerOn ||
-                                        callState.audioRoute.activeEndpoint?.type == AudioEndpointType.BLUETOOTH,
-                                    testTag = "audio_route_button",
-                                    onClick = { hudInteractionTick++; showAudioSheet = true }
-                                )
-
-                                if (callState.phase == CallPhase.CONNECTED || callState.phase == CallPhase.CONNECTING) {
-                                    CallControlButton(
-                                        icon = Icons.Filled.PhotoCamera,
-                                        contentDescription = stringResource(R.string.action_take_screenshot),
-                                        active = isCapturingScreenshot,
-                                        testTag = "take_remote_screenshot_button",
-                                        onClick = {
-                                            if (!isCapturingScreenshot) {
+                                    val startX = down.position.x
+                                    val startY = down.position.y
+                                    var isDraggingUp = false
+                                    var opened = false
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed) break
+                                        val dx = change.position.x - startX
+                                        val dy = change.position.y - startY
+                                        if (!isDraggingUp && dy < -touchSlop && abs(dy) > abs(dx) * 1.1f) {
+                                            isDraggingUp = true
+                                        }
+                                        if (isDraggingUp) {
+                                            // Consume so child buttons cancel cleanly instead of triggering click
+                                            change.consume()
+                                            if (!opened && dy <= -triggerDistancePx) {
+                                                opened = true
+                                                hudVisible = true
                                                 hudInteractionTick++
-                                                isCapturingScreenshot = true
-                                                onTakeRemoteScreenshot { saved ->
-                                                    isCapturingScreenshot = false
-                                                    if (saved) showShutterFlash = true
-                                                }
+                                                showMoreSheet = true
                                             }
                                         }
-                                    )
-                                }
-
-                                val endCallDesc = stringResource(R.string.action_end_call)
-                                Box(
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .springPressScale(pressedScale = 0.88f, onClick = onEndCall)
-                                        .clip(CircleShape)
-                                        .background(CallCrimsonDark)
-                                        .semantics {
-                                            role = Role.Button
-                                            contentDescription = endCallDesc
-                                        }
-                                        .testTag("end_call_button"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Filled.CallEnd, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
+                                    }
                                 }
                             }
-                        }
-
-                        // Swipe-up affordance pill to open the controls & telemetry sheet
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable {
-                                    hudInteractionTick++
-                                    showMoreSheet = true
-                                }
-                                .padding(horizontal = 14.dp, vertical = 2.dp)
-                                .testTag("swipe_up_controls_handle"),
-                            contentAlignment = Alignment.Center
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            Surface(
+                                color = CallHudGlass,
+                                shape = RoundedCornerShape(34.dp),
+                                modifier = Modifier.border(1.dp, CallHudGlassBorder, RoundedCornerShape(34.dp))
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(width = 36.dp, height = 4.dp)
-                                        .clip(RoundedCornerShape(50))
-                                        .background(Color.White.copy(alpha = 0.42f))
-                                )
-                                Text(
-                                    text = "Swipe up for controls",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.65f)
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (callState.callType == CallType.VIDEO) {
+                                        CallControlButton(
+                                            icon = if (callState.isVideoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
+                                            contentDescription = "Toggle camera",
+                                            active = !callState.isVideoEnabled,
+                                            testTag = "toggle_video_button",
+                                            onClick = { hudInteractionTick++; onToggleVideo() }
+                                        )
+                                    }
+
+                                    CallControlButton(
+                                        icon = Icons.Filled.AttachFile,
+                                        contentDescription = "Share media or file",
+                                        active = false,
+                                        testTag = "in_call_share_button",
+                                        onClick = { hudInteractionTick++; showShareSheet = true }
+                                    )
+
+                                    CallControlButton(
+                                        icon = if (callState.isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
+                                        contentDescription = if (callState.isMuted) stringResource(R.string.action_unmute) else stringResource(R.string.action_mute),
+                                        active = callState.isMuted,
+                                        testTag = "mute_button",
+                                        onClick = { hudInteractionTick++; onToggleMute() }
+                                    )
+
+                                    val activeAudioIcon = when (callState.audioRoute.activeEndpoint?.type) {
+                                        AudioEndpointType.BLUETOOTH -> Icons.Filled.BluetoothAudio
+                                        AudioEndpointType.WIRED_HEADSET -> Icons.Filled.Headset
+                                        AudioEndpointType.USB_HEADSET -> Icons.Filled.Usb
+                                        AudioEndpointType.SPEAKER -> Icons.Filled.VolumeUp
+                                        else -> Icons.Filled.PhoneInTalk
+                                    }
+                                    CallControlButton(
+                                        icon = activeAudioIcon,
+                                        contentDescription = stringResource(R.string.action_audio_devices),
+                                        active = callState.audioRoute.isSpeakerOn ||
+                                            callState.audioRoute.activeEndpoint?.type == AudioEndpointType.BLUETOOTH,
+                                        testTag = "audio_route_button",
+                                        onClick = { hudInteractionTick++; showAudioSheet = true }
+                                    )
+
+                                    if (callState.phase == CallPhase.CONNECTED || callState.phase == CallPhase.CONNECTING) {
+                                        CallControlButton(
+                                            icon = Icons.Filled.PhotoCamera,
+                                            contentDescription = stringResource(R.string.action_take_screenshot),
+                                            active = isCapturingScreenshot,
+                                            testTag = "take_remote_screenshot_button",
+                                            onClick = {
+                                                if (!isCapturingScreenshot) {
+                                                    hudInteractionTick++
+                                                    isCapturingScreenshot = true
+                                                    onTakeRemoteScreenshot { saved ->
+                                                        isCapturingScreenshot = false
+                                                        if (saved) showShutterFlash = true
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+
+                                    val endCallDesc = stringResource(R.string.action_end_call)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(50.dp)
+                                            .springPressScale(pressedScale = 0.88f, onClick = onEndCall)
+                                            .clip(CircleShape)
+                                            .background(CallCrimsonDark)
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = endCallDesc
+                                            }
+                                            .testTag("end_call_button"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Filled.CallEnd, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
+                                    }
+                                }
+                            }
+
+                            // Swipe-up affordance pill (hint text shown ONLY for the first 30 seconds while HUD is visible)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable {
+                                        hudInteractionTick++
+                                        showMoreSheet = true
+                                    }
+                                    .padding(horizontal = 18.dp, vertical = 6.dp)
+                                    .testTag("swipe_up_controls_handle"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 36.dp, height = 4.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(Color.White.copy(alpha = 0.42f))
+                                    )
+                                    AnimatedVisibility(
+                                        visible = showSwipeUpHintText,
+                                        enter = fadeIn(tween(180)),
+                                        exit = fadeOut(tween(240))
+                                    ) {
+                                        Text(
+                                            text = "Swipe up for controls",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White.copy(alpha = 0.65f)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1225,6 +1489,11 @@ fun ActiveCallScreen(
     }
 }
 
+private enum class PipHiddenEdge {
+    LEFT,
+    RIGHT
+}
+
 @Composable
 private fun DraggablePipPreview(
     containerWidthPx: Float,
@@ -1246,67 +1515,121 @@ private fun DraggablePipPreview(
     val pipHeightDp = if (isLandscape) 94.dp else 160.dp
     val pipWidthPx = with(density) { pipWidthDp.toPx() }
     val pipHeightPx = with(density) { pipHeightDp.toPx() }
-    val horizontalMarginPx = with(density) { (if (isLandscape) 24.dp else 16.dp).toPx() }
-    val topMarginPx = with(density) { (if (isLandscape) 64.dp else 116.dp).toPx() }
-    val bottomMarginPx = with(density) { (if (isLandscape) 90.dp else 132.dp).toPx() }
 
-    val minX = horizontalMarginPx
-    val maxX = (containerWidthPx - pipWidthPx - horizontalMarginPx).coerceAtLeast(minX)
-    val minY = topMarginPx
-    val maxY = (containerHeightPx - pipHeightPx - bottomMarginPx).coerceAtLeast(minY)
+    // Minimal edge padding so the floating preview can move freely across the ENTIRE screen
+    val edgePadXPx = with(density) { 6.dp.toPx() }
+    val edgePadYPx = with(density) { 8.dp.toPx() }
+    val minX = edgePadXPx
+    val maxX = (containerWidthPx - pipWidthPx - edgePadXPx).coerceAtLeast(minX)
+    val minY = edgePadYPx
+    val maxY = (containerHeightPx - pipHeightPx - edgePadYPx).coerceAtLeast(minY)
 
-    val offsetX = remember { Animatable(maxX) }
-    val offsetY = remember { Animatable(minY) }
+    // Initial comfortable resting spot below the top-right camera button (user can drag anywhere after)
+    val initialX = (containerWidthPx - pipWidthPx - with(density) { 14.dp.toPx() }).coerceIn(minX, maxX)
+    val initialY = with(density) { (if (isLandscape) 64.dp else 108.dp).toPx() }.coerceIn(minY, maxY)
+
+    val offsetX = remember { Animatable(initialX) }
+    val offsetY = remember { Animatable(initialY) }
+    var hiddenEdge by remember { mutableStateOf<PipHiddenEdge?>(null) }
     var initialized by remember { mutableStateOf(false) }
 
-    LaunchedEffect(maxX, maxY) {
+    val snapSpec = remember { spring<Float>(dampingRatio = 0.80f, stiffness = 390f) }
+
+    LaunchedEffect(containerWidthPx, containerHeightPx) {
         if (!initialized) {
-            offsetX.snapTo(maxX)
-            offsetY.snapTo(minY)
+            offsetX.snapTo(initialX)
+            offsetY.snapTo(initialY)
             initialized = true
         } else {
-            offsetX.snapTo(offsetX.value.coerceIn(minX, maxX))
-            offsetY.snapTo(offsetY.value.coerceIn(minY, maxY))
+            val clampedY = offsetY.value.coerceIn(minY, maxY)
+            offsetY.snapTo(clampedY)
+            when (hiddenEdge) {
+                PipHiddenEdge.LEFT -> offsetX.snapTo(-pipWidthPx - 14f)
+                PipHiddenEdge.RIGHT -> offsetX.snapTo(containerWidthPx + 14f)
+                null -> offsetX.snapTo(offsetX.value.coerceIn(minX, maxX))
+            }
         }
     }
 
-    val snapSpec = remember { spring<Float>(dampingRatio = 0.78f, stiffness = 360f) }
     val pipShape = RoundedCornerShape(20.dp)
+    val dragMinX = -pipWidthPx * 0.72f
+    val dragMaxX = containerWidthPx - pipWidthPx * 0.28f
 
+    // Floating camera preview: free-roam anywhere on screen + swipe/throw to left or right edge to hide
+    val isOffScreen = offsetX.value <= -pipWidthPx || offsetX.value >= containerWidthPx
     Surface(
         shape = pipShape,
         color = CallBackdropTop,
-        shadowElevation = 14.dp,
+        shadowElevation = if (isOffScreen) 0.dp else 14.dp,
         modifier = Modifier
             .offset { IntOffset(offsetX.value.roundToInt(), offsetY.value.roundToInt()) }
             .size(width = pipWidthDp, height = pipHeightDp)
             .clip(pipShape)
-            .pointerInput(onDoubleTap) {
-                if (onDoubleTap != null) {
+            .pointerInput(onDoubleTap, hiddenEdge) {
+                if (onDoubleTap != null && hiddenEdge == null) {
                     detectTapGestures(onDoubleTap = { onDoubleTap() })
                 }
             }
-            .pointerInput(minX, maxX, minY, maxY) {
+            .pointerInput(minX, maxX, minY, maxY, containerWidthPx, pipWidthPx) {
+                var lastTimeMs = 0L
+                var smoothedVelX = 0f
+                var totalHorizontalDrag = 0f
+
+                fun finishDrag() {
+                    val curX = offsetX.value
+                    val curY = offsetY.value.coerceIn(minY, maxY)
+                    val flungLeft = smoothedVelX < -850f &&
+                        totalHorizontalDrag < -pipWidthPx * 0.22f &&
+                        curX < containerWidthPx * 0.45f
+                    val flungRight = smoothedVelX > 850f &&
+                        totalHorizontalDrag > pipWidthPx * 0.22f &&
+                        curX > containerWidthPx * 0.55f - pipWidthPx
+                    val draggedPastLeft = curX < -pipWidthPx * 0.14f
+                    val draggedPastRight = curX > containerWidthPx - pipWidthPx * 0.86f
+
+                    when {
+                        draggedPastLeft || flungLeft -> {
+                            hiddenEdge = PipHiddenEdge.LEFT
+                            scope.launch { offsetX.animateTo(-pipWidthPx - 14f, snapSpec) }
+                            scope.launch { offsetY.animateTo(curY, snapSpec) }
+                        }
+                        draggedPastRight || flungRight -> {
+                            hiddenEdge = PipHiddenEdge.RIGHT
+                            scope.launch { offsetX.animateTo(containerWidthPx + 14f, snapSpec) }
+                            scope.launch { offsetY.animateTo(curY, snapSpec) }
+                        }
+                        else -> {
+                            hiddenEdge = null
+                            // Stay freely wherever the user dropped it (no forced corner snapping)
+                            scope.launch { offsetX.animateTo(curX.coerceIn(minX, maxX), snapSpec) }
+                            scope.launch { offsetY.animateTo(curY, snapSpec) }
+                        }
+                    }
+                }
+
                 detectDragGestures(
+                    onDragStart = {
+                        lastTimeMs = 0L
+                        smoothedVelX = 0f
+                        totalHorizontalDrag = 0f
+                    },
                     onDrag = { change, dragAmount ->
                         change.consume()
+                        val nowMs = change.uptimeMillis
+                        if (lastTimeMs > 0L && nowMs > lastTimeMs) {
+                            val dtSec = ((nowMs - lastTimeMs).coerceAtLeast(1L)) / 1000f
+                            val instVelX = dragAmount.x / dtSec
+                            smoothedVelX = smoothedVelX * 0.55f + instVelX * 0.45f
+                        }
+                        lastTimeMs = nowMs
+                        totalHorizontalDrag += dragAmount.x
                         scope.launch {
-                            offsetX.snapTo((offsetX.value + dragAmount.x).coerceIn(minX, maxX))
+                            offsetX.snapTo((offsetX.value + dragAmount.x).coerceIn(dragMinX, dragMaxX))
                             offsetY.snapTo((offsetY.value + dragAmount.y).coerceIn(minY, maxY))
                         }
                     },
-                    onDragEnd = {
-                        val targetX = if (offsetX.value < (minX + maxX) / 2f) minX else maxX
-                        val targetY = if (offsetY.value < (minY + maxY) / 2f) minY else maxY
-                        scope.launch { offsetX.animateTo(targetX, snapSpec) }
-                        scope.launch { offsetY.animateTo(targetY, snapSpec) }
-                    },
-                    onDragCancel = {
-                        val targetX = if (offsetX.value < (minX + maxX) / 2f) minX else maxX
-                        val targetY = if (offsetY.value < (minY + maxY) / 2f) minY else maxY
-                        scope.launch { offsetX.animateTo(targetX, snapSpec) }
-                        scope.launch { offsetY.animateTo(targetY, snapSpec) }
-                    }
+                    onDragEnd = { finishDrag() },
+                    onDragCancel = { finishDrag() }
                 )
             }
             .testTag("local_pip_preview")
@@ -1338,6 +1661,108 @@ private fun DraggablePipPreview(
                     .fillMaxSize()
                     .border(1.4.dp, Color.White.copy(alpha = 0.34f), pipShape)
             )
+        }
+    }
+
+    // Sleek Edge Pull-Back Arrow Pill when the floating preview is hidden on the left or right edge
+    val activeHiddenEdge = hiddenEdge
+    if (activeHiddenEdge != null) {
+        val touchWidthDp = 48.dp
+        val touchHeightDp = 68.dp
+        val pillWidthDp = 30.dp
+        val pillHeightDp = 62.dp
+        val touchWidthPx = with(density) { touchWidthDp.toPx() }
+        val touchHeightPx = with(density) { touchHeightDp.toPx() }
+        val restoreDragThresholdPx = with(density) { 22.dp.toPx() }
+
+        val arrowX = if (activeHiddenEdge == PipHiddenEdge.LEFT) {
+            0
+        } else {
+            (containerWidthPx - touchWidthPx).roundToInt().coerceAtLeast(0)
+        }
+        val arrowY = (offsetY.value + (pipHeightPx - touchHeightPx) / 2f)
+            .coerceIn(minY, (containerHeightPx - touchHeightPx - edgePadYPx).coerceAtLeast(minY))
+            .roundToInt()
+
+        val pillShape = if (activeHiddenEdge == PipHiddenEdge.LEFT) {
+            RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp)
+        } else {
+            RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
+        }
+
+        fun restorePreview() {
+            val restoreX = if (activeHiddenEdge == PipHiddenEdge.LEFT) minX else maxX
+            val restoreY = offsetY.value.coerceIn(minY, maxY)
+            hiddenEdge = null
+            scope.launch { offsetX.animateTo(restoreX, snapSpec) }
+            scope.launch { offsetY.animateTo(restoreY, snapSpec) }
+        }
+
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(arrowX, arrowY) }
+                .size(width = touchWidthDp, height = touchHeightDp)
+                .pointerInput(activeHiddenEdge, minX, maxX, minY, maxY) {
+                    var dragInward = 0f
+                    detectDragGestures(
+                        onDragStart = { dragInward = 0f },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val inwardDelta = if (activeHiddenEdge == PipHiddenEdge.LEFT) dragAmount.x else -dragAmount.x
+                            dragInward += inwardDelta
+                            // Also allow sliding the edge arrow smoothly up/down along the side edge
+                            if (abs(dragAmount.y) > 0.5f) {
+                                scope.launch {
+                                    offsetY.snapTo((offsetY.value + dragAmount.y).coerceIn(minY, maxY))
+                                }
+                            }
+                            if (dragInward >= restoreDragThresholdPx) {
+                                dragInward = 0f
+                                restorePreview()
+                            }
+                        }
+                    )
+                }
+                .clickable(onClick = ::restorePreview)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "Show camera preview"
+                }
+                .testTag("pip_edge_restore_arrow"),
+            contentAlignment = if (activeHiddenEdge == PipHiddenEdge.LEFT) {
+                Alignment.CenterStart
+            } else {
+                Alignment.CenterEnd
+            }
+        ) {
+            Surface(
+                shape = pillShape,
+                color = CallHudGlass,
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .size(width = pillWidthDp, height = pillHeightDp)
+                    .border(
+                        width = 1.2.dp,
+                        color = OnlinePulseGreen.copy(alpha = 0.65f),
+                        shape = pillShape
+                    )
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (activeHiddenEdge == PipHiddenEdge.LEFT) {
+                            Icons.Filled.ChevronRight
+                        } else {
+                            Icons.Filled.ChevronLeft
+                        },
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
         }
     }
 }

@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -131,6 +132,7 @@ import com.example.p2p.DiscoveredPeer
 import com.example.p2p.IncomingFriendRequest
 import com.example.ui.InviteSessionUiState
 import com.example.ui.components.CustomAppStatusRow
+import com.example.ui.components.FullscreenAvatarViewerDialog
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
 import com.example.ui.components.OurCallBitmapCache
@@ -193,7 +195,16 @@ fun HomeScreen(
 
     var searchQuery by remember { mutableStateOf("") }
     var inspectedFriend by remember { mutableStateOf<FriendEntity?>(null) }
+    var zoomedAvatarTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showFullQrScanner by remember { mutableStateOf(false) }
+
+    zoomedAvatarTarget?.let { (peerName, peerDeviceId) ->
+        FullscreenAvatarViewerDialog(
+            username = peerName,
+            deviceId = peerDeviceId,
+            onDismiss = { zoomedAvatarTarget = null }
+        )
+    }
 
     if (showFullQrScanner) {
         QrScannerDialog(
@@ -257,11 +268,31 @@ fun HomeScreen(
             onDismissRequest = { inspectedFriend = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             icon = {
-                OurCallAvatar(
-                    username = friend.username,
-                    isOnline = friend.friendDeviceId in discoveredPeers,
-                    size = 62.dp
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                zoomedAvatarTarget = friend.username to friend.friendDeviceId
+                            }
+                            .testTag("friend_profile_card_avatar_${friend.username}")
+                    ) {
+                        OurCallAvatar(
+                            username = friend.username,
+                            deviceId = friend.friendDeviceId,
+                            isOnline = friend.friendDeviceId in discoveredPeers,
+                            size = 76.dp
+                        )
+                    }
+                    Text(
+                        text = "Tap photo to zoom",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             },
             title = {
                 Row(
@@ -791,7 +822,12 @@ private fun PeerRow(
                 .clickable(onClick = onInspectAvatar)
                 .testTag("friend_avatar_${friend.username}")
         ) {
-            OurCallAvatar(username = friend.username, isOnline = isOnline, size = 52.dp)
+            OurCallAvatar(
+                username = friend.username,
+                deviceId = friend.friendDeviceId,
+                isOnline = isOnline,
+                size = 52.dp
+            )
         }
 
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -854,13 +890,33 @@ private fun PeerRow(
                     )
                 } else if (latestMessage != null) {
                     if (latestMessage.isOutgoing && latestMessage.messageType != ChatMessageType.CALL_LOG.name) {
-                        val delivered = latestMessage.deliveryStatus == ChatDeliveryStatus.DELIVERED.name
-                        Icon(
-                            imageVector = if (delivered) Icons.Filled.DoneAll else Icons.Filled.Done,
-                            contentDescription = if (delivered) "Delivered" else "Sent",
-                            tint = if (delivered) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp)
-                        )
+                        when (latestMessage.deliveryStatus) {
+                            ChatDeliveryStatus.WAITING_FOR_ONLINE.name,
+                            ChatDeliveryStatus.SENDING.name -> {
+                                Icon(
+                                    imageVector = Icons.Filled.Schedule,
+                                    contentDescription = "Pending",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            ChatDeliveryStatus.DELIVERED.name -> {
+                                Icon(
+                                    imageVector = Icons.Filled.DoneAll,
+                                    contentDescription = "Delivered",
+                                    tint = OnlinePulseGreen,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                            else -> {
+                                Icon(
+                                    imageVector = Icons.Filled.Done,
+                                    contentDescription = "Sent",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
                     }
 
                     // Inline mini photo thumbnail cached via LruCache for smooth 120Hz scrolling

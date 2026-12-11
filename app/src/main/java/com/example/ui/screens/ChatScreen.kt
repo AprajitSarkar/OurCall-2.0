@@ -154,6 +154,7 @@ import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatMessageType
 import com.example.data.local.FriendEntity
 import com.example.ui.components.CustomAppStatusRow
+import com.example.ui.components.FullscreenAvatarViewerDialog
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
 import com.example.ui.components.OurCallBitmapCache
@@ -578,6 +579,16 @@ fun ChatScreen(
         )
     }
 
+    var showZoomedPeerAvatar by remember { mutableStateOf(false) }
+
+    if (showZoomedPeerAvatar) {
+        FullscreenAvatarViewerDialog(
+            username = friend.username,
+            deviceId = friend.friendDeviceId,
+            onDismiss = { showZoomedPeerAvatar = false }
+        )
+    }
+
     // Peer Profile Sheet split into Media vs Files tabs + Customize Theme shortcut
     if (showSharedProfileSheet) {
         var profileTabIndex by remember { mutableIntStateOf(0) }
@@ -608,13 +619,30 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    OurCallAvatar(username = friend.username, isOnline = isOnline, size = 56.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { showZoomedPeerAvatar = true }
+                            .testTag("chat_profile_sheet_avatar")
+                    ) {
+                        OurCallAvatar(
+                            username = friend.username,
+                            deviceId = friend.friendDeviceId,
+                            isOnline = isOnline,
+                            size = 64.dp
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(friend.username, style = MaterialTheme.typography.titleLarge)
                         Text(
                             text = if (isOnline) "Online • Direct E2EE" else "Offline • Private Local Chat",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Tap photo to zoom",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                     FilledTonalButton(
@@ -820,10 +848,6 @@ fun ChatScreen(
             }
         }
 
-        val hasWaitingPending = remember(messages) {
-            messages.any { it.isOutgoing && it.deliveryStatus == ChatDeliveryStatus.WAITING_FOR_ONLINE.name }
-        }
-
         Column(modifier = Modifier.fillMaxSize()) {
             // Top Bar (compact in landscape so messages & keyboard keep ample space)
             Column(
@@ -889,7 +913,12 @@ fun ChatScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                OurCallAvatar(username = friend.username, isOnline = isOnline, size = if (isLandscape) 32.dp else 38.dp)
+                                OurCallAvatar(
+                                    username = friend.username,
+                                    deviceId = friend.friendDeviceId,
+                                    isOnline = isOnline,
+                                    size = if (isLandscape) 32.dp else 38.dp
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = friend.username,
@@ -918,35 +947,6 @@ fun ChatScreen(
                             }
                         }
                     )
-                }
-            }
-
-            AnimatedVisibility(visible = !isOnline && hasWaitingPending) {
-                Surface(
-                    color = Color(0xFF451A03).copy(alpha = 0.92f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .windowInsetsPadding(horizontalSafeInsets)
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Schedule,
-                            contentDescription = null,
-                            tint = Color(0xFFF59E0B),
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Waiting for ${friend.username} to come online — pending items will upload automatically",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFFDE68A),
-                            maxLines = 2
-                        )
-                    }
                 }
             }
 
@@ -1434,18 +1434,26 @@ private fun InlineCallLogPill(
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    val endStr = if (msg.callEndAt > msg.createdAt) " – ${timeFmt.format(Date(msg.callEndAt))}" else ""
-                    Text(
-                        text = "${timeFmt.format(Date(msg.createdAt))}$endStr",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (msg.isOutgoing && msg.deliveryStatus == ChatDeliveryStatus.WAITING_FOR_ONLINE.name) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        val endStr = if (msg.callEndAt > msg.createdAt) " – ${timeFmt.format(Date(msg.callEndAt))}" else ""
                         Text(
-                            text = "Waiting for online to sync missed call…",
+                            text = "${timeFmt.format(Date(msg.createdAt))}$endStr",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFF59E0B)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (msg.isOutgoing && msg.deliveryStatus == ChatDeliveryStatus.WAITING_FOR_ONLINE.name) {
+                            Icon(
+                                imageVector = Icons.Filled.Schedule,
+                                contentDescription = "Pending delivery",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                modifier = Modifier
+                                    .size(13.dp)
+                                    .testTag("pending_call_clock_icon")
+                            )
+                        }
                     }
                 }
             }
@@ -1847,46 +1855,47 @@ private fun ChatBubbleItem(
                     }
                 }
 
-                // Footer row: Waiting for online status, timestamp, and delivery ticks
+                // Footer row: timestamp and WhatsApp-style clock / delivery ticks
                 Row(
                     modifier = Modifier.align(Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (msg.isOutgoing && msg.deliveryStatus == ChatDeliveryStatus.WAITING_FOR_ONLINE.name) {
-                        Icon(
-                            imageVector = Icons.Filled.Schedule,
-                            contentDescription = "Waiting for online",
-                            tint = Color(0xFFF59E0B),
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Text(
-                            text = "Waiting for $peerUsername online…",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = Color(0xFFF59E0B),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    } else if (msg.isOutgoing && msg.deliveryStatus == ChatDeliveryStatus.SENDING.name && msg.messageType == ChatMessageType.TEXT.name) {
-                        Text(
-                            text = "Sending…",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = OnlinePulseGreen
-                        )
-                    }
                     Text(
                         text = timeFmt.format(Date(msg.createdAt)),
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         color = textColor.copy(alpha = 0.68f)
                     )
-                    if (msg.isOutgoing && msg.deliveryStatus != ChatDeliveryStatus.WAITING_FOR_ONLINE.name && msg.deliveryStatus != ChatDeliveryStatus.SENDING.name) {
-                        val delivered = msg.deliveryStatus == ChatDeliveryStatus.DELIVERED.name
-                        Icon(
-                            imageVector = if (delivered) Icons.Filled.DoneAll else Icons.Filled.Done,
-                            contentDescription = msg.deliveryStatus,
-                            tint = if (delivered) OnlinePulseGreen else textColor.copy(alpha = 0.68f),
-                            modifier = Modifier.size(14.dp)
-                        )
+                    if (msg.isOutgoing) {
+                        when (msg.deliveryStatus) {
+                            ChatDeliveryStatus.WAITING_FOR_ONLINE.name,
+                            ChatDeliveryStatus.SENDING.name -> {
+                                Icon(
+                                    imageVector = Icons.Filled.Schedule,
+                                    contentDescription = "Pending",
+                                    tint = textColor.copy(alpha = 0.68f),
+                                    modifier = Modifier
+                                        .size(13.dp)
+                                        .testTag("pending_message_clock_icon")
+                                )
+                            }
+                            ChatDeliveryStatus.DELIVERED.name -> {
+                                Icon(
+                                    imageVector = Icons.Filled.DoneAll,
+                                    contentDescription = "Delivered",
+                                    tint = OnlinePulseGreen,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            else -> {
+                                Icon(
+                                    imageVector = Icons.Filled.Done,
+                                    contentDescription = "Sent",
+                                    tint = textColor.copy(alpha = 0.68f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }

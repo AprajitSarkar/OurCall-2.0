@@ -61,6 +61,17 @@ enum class FpsOption(val label: String, val fps: Int) {
     FPS_120("120 FPS", 120)
 }
 
+enum class ScreenshotCaptureMode(val label: String, val description: String) {
+    VIDEO_STREAM(
+        "Video Call Stream",
+        "Captures the full received video call camera view as-is (ignores zoom, compact ~100–500 KB)"
+    ),
+    REMOTE_CAMERA_HD(
+        "Peer Camera (Full Sensor HD)",
+        "Takes an actual full-megapixel photo (3–8 MB) directly from the other phone's camera sensor and saves only to your device"
+    )
+}
+
 data class ActiveCallRecoverySnapshot(
     val callId: String,
     val peerDeviceId: String,
@@ -88,7 +99,8 @@ data class UserSettings(
     val saveChatMediaToGallery: Boolean = false,
     val githubRepoSlug: String = BuildConfig.GITHUB_REPO,
     val autoCheckUpdates: Boolean = true,
-    val skippedUpdateId: String = ""
+    val skippedUpdateId: String = "",
+    val screenshotCaptureMode: ScreenshotCaptureMode = ScreenshotCaptureMode.VIDEO_STREAM
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -112,6 +124,7 @@ class SettingsDataStore(private val context: Context) {
         val LAST_BUILD_GITHUB_REPO = stringPreferencesKey("last_build_github_repo")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val SKIPPED_UPDATE_ID = stringPreferencesKey("skipped_update_id")
+        val SCREENSHOT_CAPTURE_MODE = stringPreferencesKey("screenshot_capture_mode")
 
         // Process-kill 60s Active Call Recovery Snapshot
         val RECOV_CALL_ID = stringPreferencesKey("recov_call_id")
@@ -165,7 +178,10 @@ class SettingsDataStore(private val context: Context) {
                 }
             },
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
-            skippedUpdateId = prefs[Keys.SKIPPED_UPDATE_ID].orEmpty()
+            skippedUpdateId = prefs[Keys.SKIPPED_UPDATE_ID].orEmpty(),
+            screenshotCaptureMode = prefs[Keys.SCREENSHOT_CAPTURE_MODE]?.let { raw ->
+                ScreenshotCaptureMode.entries.firstOrNull { it.name == raw }
+            } ?: ScreenshotCaptureMode.VIDEO_STREAM
         )
     }
 
@@ -301,5 +317,9 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setSkippedUpdateId(updateId: String) {
         context.pulseSettingsDataStore.edit { it[Keys.SKIPPED_UPDATE_ID] = updateId.trim() }
+    }
+
+    suspend fun setScreenshotCaptureMode(mode: ScreenshotCaptureMode) {
+        context.pulseSettingsDataStore.edit { it[Keys.SCREENSHOT_CAPTURE_MODE] = mode.name }
     }
 }

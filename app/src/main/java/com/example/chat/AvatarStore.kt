@@ -23,8 +23,8 @@ object AvatarStore {
     private const val AVATAR_DIR = "avatars"
     private const val MY_AVATAR_FILE = "my_avatar.jpg"
     private const val MY_AVATAR_HASH_FILE = "my_avatar.hash"
-    private const val TARGET_SIZE_PX = 240
-    private const val JPEG_QUALITY = 76
+    private const val TARGET_SIZE_PX = 640
+    private const val JPEG_QUALITY = 84
 
     @Volatile
     private var appContext: Context? = null
@@ -115,8 +115,8 @@ object AvatarStore {
     }
 
     /**
-     * Decodes a picked photo Uri via Android Photo Picker, center-crops to a crisp 240x240 JPEG
-     * (~12–22 KB for instant LAN & Relay P2P sync), encrypts locally, and returns the short hash.
+     * Decodes a picked photo Uri via Android Photo Picker, center-crops to a crisp 640x640 JPEG
+     * (~35–65 KB for fast P2P sync and sharp full-screen zooming), encrypts locally, and returns the short hash.
      */
     fun saveMyAvatarFromUri(context: Context, uri: Uri): String? {
         return try {
@@ -167,7 +167,7 @@ object AvatarStore {
     }
 
     fun restoreMyAvatarBytes(context: Context, bytes: ByteArray, expectedHash: String): Boolean {
-        if (bytes.isEmpty() || bytes.size > 512 * 1024) return false
+        if (bytes.isEmpty() || bytes.size > 1024 * 1024) return false
         return try {
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
             val targetFile = getMyAvatarFile(context)
@@ -191,13 +191,23 @@ object AvatarStore {
         _myAvatarVersion.value = System.currentTimeMillis()
     }
 
+    fun clearPeerAvatar(context: Context, peerDeviceId: String) {
+        if (peerDeviceId.isBlank()) return
+        val f = getPeerAvatarFile(context, peerDeviceId)
+        runCatching { f.delete() }
+        runCatching { File(dir(context), "peer_${safeId(peerDeviceId)}.hash").delete() }
+        bitmapMemoryCache.remove(f.absolutePath)
+        val now = System.currentTimeMillis()
+        _peerAvatarVersions.update { it + (peerDeviceId to now) }
+    }
+
     fun savePeerAvatarBytes(
         context: Context,
         peerDeviceId: String,
         expectedHash: String,
         bytes: ByteArray
     ): Boolean {
-        if (peerDeviceId.isBlank() || bytes.isEmpty() || bytes.size > 256 * 1024) return false
+        if (peerDeviceId.isBlank() || bytes.isEmpty() || bytes.size > 512 * 1024) return false
         return try {
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
             val targetFile = getPeerAvatarFile(context, peerDeviceId)

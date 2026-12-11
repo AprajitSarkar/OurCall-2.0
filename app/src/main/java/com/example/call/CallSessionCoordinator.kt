@@ -19,6 +19,7 @@ import com.example.data.local.CallType
 import com.example.data.local.FpsOption
 import com.example.data.local.FriendEntity
 import com.example.data.local.ResolutionOption
+import com.example.data.local.ScreenshotCaptureMode
 import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.p2p.IncomingLanCallOffer
 import com.example.p2p.InviteCodeCodec
@@ -154,6 +155,7 @@ data class ActiveCallUiState(
     val inCallPopupMedia: InCallPopupMedia? = null,
     val pendingFileOffer: PendingFileOffer? = null,
     val activeInCallTransfer: ActiveInCallTransfer? = null,
+    val screenshotCaptureMode: ScreenshotCaptureMode = ScreenshotCaptureMode.VIDEO_STREAM,
     val errorMessage: String? = null
 )
 
@@ -179,6 +181,16 @@ private data class OutgoingPendingFile(
     val mimeType: String,
     val isViewOnce: Boolean = false,
     val viewOnceDurationSeconds: Long = 0L
+)
+
+private data class IncomingHdPhotoBuffer(
+    val requestId: String,
+    val totalChunks: Int,
+    val totalBytes: Long,
+    val expectedSha256: String,
+    val startedAtMs: Long = System.currentTimeMillis(),
+    var receivedBytes: Long = 0L,
+    val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap()
 )
 
 /**
@@ -218,9 +230,13 @@ class CallSessionCoordinator(
 
     private val incomingInCallBuffers = ConcurrentHashMap<String, IncomingInCallBuffer>()
     private val outgoingPendingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
+    private val incomingHdPhotoBuffers = ConcurrentHashMap<String, IncomingHdPhotoBuffer>()
+    private val pendingHdPhotoCallbacks = ConcurrentHashMap<String, (Boolean) -> Unit>()
     private val pendingRemoteIceByCall = ConcurrentHashMap<String, MutableList<Triple<String, Int, String>>>()
     @Volatile
     private var remoteDescriptionReadyCallId: String? = null
+    @Volatile
+    private var cachedScreenshotMode: ScreenshotCaptureMode = ScreenshotCaptureMode.VIDEO_STREAM
 
     private fun isReachableRoute(host: String?, port: Int): Boolean {
         return !host.isNullOrBlank() && (port > 0 || host == LocalNetworkSignaling.RELAY_HOST)
@@ -241,6 +257,8 @@ class CallSessionCoordinator(
         scope.launch(Dispatchers.IO) {
             repository.settingsFlow.collect { settings ->
                 cachedGithubRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                cachedScreenshotMode = settings.screenshotCaptureMode
+                _callState.update { it.copy(screenshotCaptureMode = settings.screenshotCaptureMode) }
             }
         }
         observeSignalingAndEngine()
@@ -594,7 +612,8 @@ class CallSessionCoordinator(
                 cameraFps = settings.cameraFps,
                 screenShareResolution = settings.screenShareResolution,
                 screenShareFps = settings.screenShareFps,
-                audioRoute = audioRouteManager.state.value
+                audioRoute = audioRouteManager.state.value,
+                screenshotCaptureMode = settings.screenshotCaptureMode
             )
 
             remoteDescriptionReadyCallId = null
@@ -678,7 +697,8 @@ class CallSessionCoordinator(
                 screenShareResolution = settings.screenShareResolution,
                 screenShareFps = settings.screenShareFps,
                 audioRoute = audioRouteManager.state.value,
-                reconnectSecondsRemaining = 30
+                reconnectSecondsRemaining = 30,
+                screenshotCaptureMode = settings.screenshotCaptureMode
             )
 
             remoteDescriptionReadyCallId = null
@@ -1005,7 +1025,18 @@ class CallSessionCoordinator(
         val nextEnabled = !_callState.value.isVideoEnabled
         webRtcEngine.setVideoEnabled(nextEnabled)
         _callState.update { it.copy(isVideoEnabled = nextEnabled) }
-        pushTelemetryOnce()
+        scope.launch(Dispatchers.IO) {
+            pushTelemetryOnce()
+        }
+    }
+
+    fun setScreenshotCaptureMode(mode: ScreenshotCaptureMode) {
+        cachedScreenshotMode = mode
+        _callState.update { it.copy(screenshotCaptureMode = mode) }
+        scope.launch(Dispatchers.IO) {
+            repository.setScreenshotCaptureMode(mode)
+        }
+        _events.tryEmit("Screenshot mode: ${mode.label}")
     }
 
     fun switchCamera() {
@@ -1032,7 +1063,9 @@ class CallSessionCoordinator(
     fun setLocalPipMode(inPip: Boolean) {
         if (localInPipMode != inPip) {
             localInPipMode = inPip
-            pushTelemetryOnce()
+            scope.launch(Dispatchers.IO) {
+                pushTelemetryOnce()
+            }
         }
     }
 
@@ -1079,9 +1112,13 @@ class CallSessionCoordinator(
             val cur = _callState.value
             if (cur.phase != CallPhase.CONNECTED && cur.phase != CallPhase.CONNECTING) return@launch
             val settings = repository.settingsFlow.first()
-            // Promote Foreground Service to MEDIA_PROJECTION before starting ScreenCapturerAndroid (Android 14+)
+            // Promote Foreground Service to MEDIA_PROJECTION and WAIT for OS confirmation before starting ScreenCapturerAndroid (Android 14+ / MIUI)
+            CallForegroundService.resetMediaProjectionReady()
             syncOngoingNotification(includeMediaProjection = true)
-            delay(150L)
+            val serviceReady = CallForegroundService.awaitMediaProjectionReady(timeoutMs = 2_500L)
+            if (!serviceReady) {
+                delay(220L)
+            }
 
             val started = webRtcEngine.startScreenShare(
                 projectionIntent = projectionIntent,
@@ -1089,6 +1126,7 @@ class CallSessionCoordinator(
                 fpsOption = settings.screenShareFps,
                 onProjectionStopped = {
                     scope.launch {
+                        _callState.update { it.copy(isLocalScreenSharing = false) }
                         syncOngoingNotification(includeMediaProjection = false)
                         pushTelemetryOnce()
                     }
@@ -1108,7 +1146,7 @@ class CallSessionCoordinator(
                 _events.tryEmit("Screen sharing started (${settings.screenShareResolution.label} • ${settings.screenShareFps.label})")
             } else {
                 syncOngoingNotification(includeMediaProjection = false)
-                _events.tryEmit("Could not start screen sharing")
+                _events.tryEmit("Could not start screen sharing — please allow screen capture and retry")
             }
         }
     }
@@ -1406,7 +1444,12 @@ class CallSessionCoordinator(
 
     /**
      * Takes an instant clean screenshot of ONLY the other person's camera feed (no UI, no local PiP)
-     * and saves it directly to the device Gallery (`Pictures/OurCall`).
+     * and saves it directly to THIS device's Gallery (`Pictures/OurCall`).
+     *
+     * - [ScreenshotCaptureMode.VIDEO_STREAM]: Captures directly from the received WebRTC video stream.
+     * - [ScreenshotCaptureMode.REMOTE_CAMERA_HD]: Requests an uncompressed full-resolution capture
+     *   directly from the other user's phone camera (never saved on their phone) and streams it over
+     *   the E2EE DataChannel straight into this device's Gallery.
      */
     fun captureRemoteCameraScreenshot(onCompleted: ((Boolean) -> Unit)? = null) {
         val cur = _callState.value
@@ -1420,6 +1463,61 @@ class CallSessionCoordinator(
             onCompleted?.invoke(false)
             return
         }
+
+        val mode = cur.screenshotCaptureMode
+        if (mode == ScreenshotCaptureMode.REMOTE_CAMERA_HD) {
+            if (!webRtcEngine.isDataChannelOpen.value) {
+                _events.tryEmit("Peer HD link not ready yet — capturing video screenshot")
+                captureFromReceivedVideoStream(cur.peerUsername, onCompleted)
+                return
+            }
+            val requestId = UUID.randomUUID().toString()
+            if (onCompleted != null) {
+                pendingHdPhotoCallbacks[requestId] = onCompleted
+            }
+            _events.tryEmit("Capturing full-res photo from @${cur.peerUsername}'s camera…")
+            scope.launch(Dispatchers.IO) {
+                val sent = sendEncryptedJson(JSONObject().apply {
+                    put("kind", "CONTROL_COMMAND")
+                    put("cmd", "CAPTURE_HD_PHOTO")
+                    put("requestId", requestId)
+                })
+                if (!sent) {
+                    val cb = pendingHdPhotoCallbacks.remove(requestId)
+                    _events.tryEmit("Could not reach peer camera — capturing video screenshot")
+                    captureFromReceivedVideoStream(cur.peerUsername, cb)
+                    return@launch
+                }
+                // Generous timeout for full-sensor 3–8 MB camera still capture + transfer
+                delay(45_000L)
+                val stillWaiting = pendingHdPhotoCallbacks.remove(requestId)
+                if (stillWaiting != null) {
+                    incomingHdPhotoBuffers.remove(requestId)
+                    clearHdTransferBarIfMatching(requestId)
+                    _events.tryEmit("Peer HD camera capture timed out — try again")
+                    scope.launch(Dispatchers.Main.immediate) { stillWaiting(false) }
+                }
+            }
+            return
+        }
+
+        captureFromReceivedVideoStream(cur.peerUsername, onCompleted)
+    }
+
+    private fun clearHdTransferBarIfMatching(requestId: String) {
+        _callState.update { st ->
+            if (st.activeInCallTransfer?.transferId == "hd_$requestId") {
+                st.copy(activeInCallTransfer = null)
+            } else {
+                st
+            }
+        }
+    }
+
+    private fun captureFromReceivedVideoStream(
+        peerUsername: String,
+        onCompleted: ((Boolean) -> Unit)?
+    ) {
         scope.launch(Dispatchers.IO) {
             val bitmap = webRtcEngine.captureRemoteCameraFrame()
             if (bitmap == null) {
@@ -1427,23 +1525,94 @@ class CallSessionCoordinator(
                 scope.launch(Dispatchers.Main.immediate) { onCompleted?.invoke(false) }
                 return@launch
             }
-            val safePeer = cur.peerUsername
+            val safePeer = peerUsername
                 .replace(Regex("[^A-Za-z0-9_-]"), "")
                 .take(20)
                 .ifBlank { "peer" }
             val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
                 .format(java.util.Date())
             val fileName = "OurCall_${safePeer}_$stamp.jpg"
-            val saved = try {
-                ChatMediaStorage.saveBitmapToPublicGallery(context, bitmap, fileName)
+            // Mode 1: compact video-call screenshot (~100–500 KB) of the exact received camera stream (ignoring local zoom)
+            val jpegBytes = try {
+                val out = ByteArrayOutputStream()
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
+                out.toByteArray()
             } finally {
                 bitmap.recycle()
             }
+            val saved = jpegBytes.isNotEmpty() &&
+                ChatMediaStorage.saveJpegBytesToPublicGallery(context, jpegBytes, fileName)
             _events.tryEmit(
-                if (saved) "Screenshot saved to Gallery"
+                if (saved) "Video screenshot saved (${ChatMediaStorage.formatBytes(jpegBytes.size.toLong())})"
                 else "Could not save screenshot to Gallery"
             )
             scope.launch(Dispatchers.Main.immediate) { onCompleted?.invoke(saved) }
+        }
+    }
+
+    private fun fulfillRemoteHdPhotoRequest(requestId: String) {
+        scope.launch(Dispatchers.IO) {
+            val cur = _callState.value
+            if (!cur.isVideoEnabled || cur.callType != CallType.VIDEO) {
+                sendEncryptedJson(JSONObject().apply {
+                    put("kind", "HD_PHOTO_ERROR")
+                    put("requestId", requestId)
+                    put("reason", "Other person's camera is off")
+                })
+                return@launch
+            }
+            // Capture true full-sensor multi-megapixel JPEG purely in RAM (NEVER written to peer storage/gallery!)
+            val jpegBytes = webRtcEngine.captureFullResHardwareCameraJpeg()
+            if (jpegBytes == null || jpegBytes.isEmpty()) {
+                sendEncryptedJson(JSONObject().apply {
+                    put("kind", "HD_PHOTO_ERROR")
+                    put("requestId", requestId)
+                    put("reason", "Could not capture peer full-res camera photo")
+                })
+                return@launch
+            }
+
+            // 32 KB raw chunks (~43 KB Base64 -> ~58 KB encrypted, well below WebRTC 256 KB SCTP limit)
+            val chunkSize = 32 * 1024
+            val totalChunks = ((jpegBytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+            val hashHex = sha256Hex(jpegBytes)
+
+            val started = sendEncryptedJson(JSONObject().apply {
+                put("kind", "HD_PHOTO_START")
+                put("requestId", requestId)
+                put("totalChunks", totalChunks)
+                put("totalBytes", jpegBytes.size.toLong())
+                put("sha256", hashHex)
+            })
+            if (!started) return@launch
+
+            for (seq in 0 until totalChunks) {
+                if (!webRtcEngine.isDataChannelOpen.value) return@launch
+                var waits = 0
+                while (webRtcEngine.dataChannelBufferedAmount() > 1024 * 1024L && waits < 400) {
+                    delay(20L)
+                    waits++
+                }
+                val from = seq * chunkSize
+                val to = minOf(jpegBytes.size, from + chunkSize)
+                val slice = jpegBytes.copyOfRange(from, to)
+                val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
+                val ok = sendEncryptedJson(JSONObject().apply {
+                    put("kind", "HD_PHOTO_CHUNK")
+                    put("requestId", requestId)
+                    put("seq", seq)
+                    put("b64", encoded)
+                })
+                if (!ok) return@launch
+            }
+
+            sendEncryptedJson(JSONObject().apply {
+                put("kind", "HD_PHOTO_END")
+                put("requestId", requestId)
+                put("totalChunks", totalChunks)
+                put("totalBytes", jpegBytes.size.toLong())
+                put("sha256", hashHex)
+            })
         }
     }
 
@@ -1582,6 +1751,11 @@ class CallSessionCoordinator(
         outgoingTransferJob = null
         incomingInCallBuffers.clear()
         outgoingPendingFiles.clear()
+        incomingHdPhotoBuffers.clear()
+        pendingHdPhotoCallbacks.values.forEach { cb ->
+            scope.launch(Dispatchers.Main.immediate) { cb(false) }
+        }
+        pendingHdPhotoCallbacks.clear()
         pendingRemoteIceByCall.clear()
         remoteDescriptionReadyCallId = null
         pendingIncomingOffer = null
@@ -1590,8 +1764,29 @@ class CallSessionCoordinator(
             repository.clearActiveCallRecovery()
         }
 
+        // Transition phase to ENDED / IDLE *BEFORE* stopping audio routes & WebRTC so no collector
+        // (such as audioRouteManager.state) can ever re-trigger syncOngoingNotification() after call end!
+        if (!endNotice.isNullOrBlank()) {
+            _callState.value = cur.copy(
+                phase = CallPhase.ENDED,
+                endReasonMessage = endNotice,
+                reconnectSecondsRemaining = 0,
+                isLocalScreenSharing = false,
+                activeInCallTransfer = null,
+                pendingFileOffer = null,
+                inCallPopupMedia = null
+            )
+            scope.launch {
+                delay(2600L)
+                if (sessionGeneration.get() == gen && _callState.value.phase == CallPhase.ENDED) {
+                    _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
+                }
+            }
+        } else {
+            _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
+        }
+
         audioRouteManager.stopIncomingRinging()
-        CallNotificationManager.cancelIncomingNotification(context)
         CallForegroundService.stop(context)
 
         if (notifyRemote && !cur.isServerlessQrSession) {
@@ -1635,29 +1830,10 @@ class CallSessionCoordinator(
 
         webRtcEngine.releaseSession()
         audioRouteManager.stopAfterCall()
+        CallForegroundService.stop(context)
         activeRemoteHost = null
         activeRemotePort = 0
         hasSyncedRecoveryOverDc = false
-
-        if (!endNotice.isNullOrBlank()) {
-            _callState.value = cur.copy(
-                phase = CallPhase.ENDED,
-                endReasonMessage = endNotice,
-                reconnectSecondsRemaining = 0,
-                isLocalScreenSharing = false,
-                activeInCallTransfer = null,
-                pendingFileOffer = null,
-                inCallPopupMedia = null
-            )
-            scope.launch {
-                delay(2600L)
-                if (sessionGeneration.get() == gen && _callState.value.phase == CallPhase.ENDED) {
-                    _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
-                }
-            }
-        } else {
-            _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
-        }
     }
 
     private fun startTimer() {
@@ -1852,7 +2028,119 @@ class CallSessionCoordinator(
                             )
                         }
                     }
+                    "CAPTURE_HD_PHOTO" -> {
+                        val reqId = obj.optString("requestId", "")
+                        if (reqId.isNotBlank()) {
+                            fulfillRemoteHdPhotoRequest(reqId)
+                        }
+                    }
                 }
+            }
+            "HD_PHOTO_START" -> {
+                val reqId = obj.optString("requestId", "")
+                if (reqId.isBlank()) return
+                val totalChunks = obj.optInt("totalChunks", 1).coerceAtLeast(1)
+                val totalBytes = obj.optLong("totalBytes", (totalChunks.toLong() * 32 * 1024L)).coerceAtLeast(1L)
+                val expectedSha = obj.optString("sha256", "")
+                incomingHdPhotoBuffers[reqId] = IncomingHdPhotoBuffer(
+                    requestId = reqId,
+                    totalChunks = totalChunks,
+                    totalBytes = totalBytes,
+                    expectedSha256 = expectedSha
+                )
+                _callState.update { st ->
+                    if (st.activeInCallTransfer == null) {
+                        st.copy(
+                            activeInCallTransfer = ActiveInCallTransfer(
+                                transferId = "hd_$reqId",
+                                fileName = "Peer Camera HD Photo",
+                                kind = InCallMediaKind.IMAGE,
+                                isOutgoing = false,
+                                transferredBytes = 0L,
+                                totalBytes = totalBytes,
+                                speedBytesPerSec = 0L
+                            )
+                        )
+                    } else st
+                }
+            }
+            "HD_PHOTO_CHUNK" -> {
+                val reqId = obj.optString("requestId", "")
+                val buf = incomingHdPhotoBuffers[reqId] ?: return
+                val seq = obj.optInt("seq", -1)
+                if (seq < 0) return
+                val chunk = try {
+                    Base64.decode(obj.getString("b64"), Base64.NO_WRAP)
+                } catch (_: Exception) {
+                    return
+                }
+                val prev = buf.chunks.putIfAbsent(seq, chunk)
+                if (prev == null) {
+                    buf.receivedBytes += chunk.size.toLong()
+                    if (seq % 4 == 0 || seq + 1 >= buf.totalChunks) {
+                        val elapsedSec = ((System.currentTimeMillis() - buf.startedAtMs).coerceAtLeast(100L)) / 1000.0
+                        val speed = (buf.receivedBytes / elapsedSec).toLong().coerceAtLeast(0L)
+                        _callState.update { st ->
+                            val curTransfer = st.activeInCallTransfer
+                            if (curTransfer != null && curTransfer.transferId == "hd_$reqId") {
+                                st.copy(
+                                    activeInCallTransfer = curTransfer.copy(
+                                        transferredBytes = buf.receivedBytes.coerceAtMost(buf.totalBytes),
+                                        speedBytesPerSec = speed
+                                    )
+                                )
+                            } else st
+                        }
+                    }
+                }
+            }
+            "HD_PHOTO_END" -> {
+                val reqId = obj.optString("requestId", "")
+                val buf = incomingHdPhotoBuffers.remove(reqId) ?: return
+                val callback = pendingHdPhotoCallbacks.remove(reqId)
+                clearHdTransferBarIfMatching(reqId)
+                val expectedChunks = obj.optInt("totalChunks", buf.totalChunks).coerceAtLeast(1)
+                val expectedSha = obj.optString("sha256", buf.expectedSha256)
+                val assembled = ByteArrayOutputStream()
+                var missing = false
+                for (i in 0 until expectedChunks) {
+                    val part = buf.chunks[i]
+                    if (part == null) {
+                        missing = true
+                        break
+                    }
+                    assembled.write(part)
+                }
+                val finalBytes = assembled.toByteArray()
+                val integrityOk = !missing && finalBytes.isNotEmpty() &&
+                    (expectedSha.isBlank() || sha256Hex(finalBytes).equals(expectedSha, ignoreCase = true))
+                if (!integrityOk) {
+                    _events.tryEmit("HD camera photo was incomplete — try again")
+                    scope.launch(Dispatchers.Main.immediate) { callback?.invoke(false) }
+                    return
+                }
+                val safePeer = _callState.value.peerUsername
+                    .replace(Regex("[^A-Za-z0-9_-]"), "")
+                    .take(20)
+                    .ifBlank { "peer" }
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+                val fileName = "OurCall_HD_${safePeer}_$stamp.jpg"
+                val saved = ChatMediaStorage.saveJpegBytesToPublicGallery(context, finalBytes, fileName)
+                _events.tryEmit(
+                    if (saved) "Full-res photo saved (${ChatMediaStorage.formatBytes(finalBytes.size.toLong())})"
+                    else "Could not save HD camera photo"
+                )
+                scope.launch(Dispatchers.Main.immediate) { callback?.invoke(saved) }
+            }
+            "HD_PHOTO_ERROR" -> {
+                val reqId = obj.optString("requestId", "")
+                incomingHdPhotoBuffers.remove(reqId)
+                clearHdTransferBarIfMatching(reqId)
+                val callback = pendingHdPhotoCallbacks.remove(reqId)
+                val reason = obj.optString("reason", "Could not capture peer HD photo")
+                _events.tryEmit(reason)
+                scope.launch(Dispatchers.Main.immediate) { callback?.invoke(false) }
             }
             "TELEMETRY_SYNC" -> {
                 val pt = PeerTelemetry(

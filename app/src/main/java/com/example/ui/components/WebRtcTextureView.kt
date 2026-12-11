@@ -37,6 +37,7 @@ fun WebRtcTextureView(
     fitInside: Boolean = false,
     onAttachSink: (VideoSink) -> Unit,
     onDetachSink: (VideoSink) -> Unit,
+    onVideoAspectRatioChanged: ((Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var holderRef by remember { mutableStateOf<TextureEglHolder?>(null) }
@@ -60,14 +61,19 @@ fun WebRtcTextureView(
                 textureView = textureView,
                 eglBase = eglBase,
                 initialMirror = mirror,
-                initialFitInside = fitInside
+                initialFitInside = fitInside,
+                onVideoAspectRatioChanged = onVideoAspectRatioChanged
             )
             holderRef = holder
             onAttachSink(holder)
             textureView
         },
         update = {
-            holderRef?.updateOptions(mirror = mirror, fitInside = fitInside)
+            holderRef?.updateOptions(
+                mirror = mirror,
+                fitInside = fitInside,
+                onVideoAspectRatioChanged = onVideoAspectRatioChanged
+            )
         },
         modifier = modifier
     )
@@ -77,7 +83,8 @@ private class TextureEglHolder(
     private val textureView: TextureView,
     eglBase: EglBase,
     initialMirror: Boolean,
-    initialFitInside: Boolean
+    initialFitInside: Boolean,
+    @Volatile private var onVideoAspectRatioChanged: ((Float) -> Unit)? = null
 ) : VideoSink, TextureView.SurfaceTextureListener {
 
     private val eglRenderer = EglRenderer("OurCallTextureView_${System.identityHashCode(this)}")
@@ -110,8 +117,13 @@ private class TextureEglHolder(
         }
     }
 
-    fun updateOptions(mirror: Boolean, fitInside: Boolean) {
+    fun updateOptions(
+        mirror: Boolean,
+        fitInside: Boolean,
+        onVideoAspectRatioChanged: ((Float) -> Unit)?
+    ) {
         if (released.get()) return
+        this.onVideoAspectRatioChanged = onVideoAspectRatioChanged
         eglRenderer.setMirror(mirror)
         if (this.fitInside != fitInside) {
             this.fitInside = fitInside
@@ -126,6 +138,12 @@ private class TextureEglHolder(
         if (rw > 0 && rh > 0 && (rw != frameWidth || rh != frameHeight)) {
             frameWidth = rw
             frameHeight = rh
+            val aspect = rw.toFloat() / rh.toFloat()
+            textureView.post {
+                if (!released.get()) {
+                    onVideoAspectRatioChanged?.invoke(aspect)
+                }
+            }
             applyAspectLayout()
         }
         eglRenderer.onFrame(frame)

@@ -31,6 +31,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -153,6 +156,7 @@ class WebRtcCallEngine(private val context: Context) {
     private var remoteCallAudioVolume: Float = 1.0f
     private var iceGatheringDeferred: CompletableDeferred<Unit>? = null
     private var statsPollingActive = false
+    private val hdStillCaptureMutex = Mutex()
 
     private val _connectionState = MutableStateFlow(PeerConnection.PeerConnectionState.NEW)
     val connectionState: StateFlow<PeerConnection.PeerConnectionState> = _connectionState.asStateFlow()
@@ -636,12 +640,22 @@ class WebRtcCallEngine(private val context: Context) {
             val helper = SurfaceTextureHelper.create("OurCallScreen_${sessionSeq.get()}", eglBase.eglBaseContext)
             screenTextureHelper = helper
             capturer.initialize(helper, context.applicationContext, sSource.capturerObserver)
-            capturer.startCapture(profile.width, profile.height, profile.fps)
+            try {
+                capturer.startCapture(profile.width, profile.height, profile.fps)
+            } catch (firstErr: Exception) {
+                Log.w(TAG, "Screen capture ${profile.width}x${profile.height}@${profile.fps} failed, falling back to 720p@30: ${firstErr.message}")
+                val fallbackW = if (profile.width >= profile.height) 1280 else 720
+                val fallbackH = if (profile.width >= profile.height) 720 else 1280
+                capturer.startCapture(fallbackW, fallbackH, 30)
+            }
 
             // Capture Android 10+ system playback audio and stream encoded 20ms IMA-ADPCM packets over DataChannel
             try {
-                systemAudioMixer.start(capturer.mediaProjection) { encodedPacket ->
-                    sendScreenAudioPacket(encodedPacket)
+                val projection = capturer.mediaProjection
+                if (projection != null) {
+                    systemAudioMixer.start(projection) { encodedPacket ->
+                        sendScreenAudioPacket(encodedPacket)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "System audio mixer start warning: ${e.message}")
@@ -1059,6 +1073,110 @@ class WebRtcCallEngine(private val context: Context) {
      */
     suspend fun captureRemoteCameraFrame(timeoutMs: Long = 2_500L): Bitmap? {
         val track = remoteCameraVideoTrack ?: return null
+        return captureTrackFrame(track, timeoutMs)
+    }
+
+    /**
+     * Captures an uncompressed full-resolution frame directly from THIS device's own local
+     * camera [VideoTrack] (before network/WebRTC bitrate compression) in memory.
+     */
+    suspend fun captureLocalCameraFrame(timeoutMs: Long = 2_500L): Bitmap? {
+        val track = cameraVideoTrack ?: return null
+        if (!track.enabled()) return null
+        return captureTrackFrame(track, timeoutMs)
+    }
+
+    /**
+     * Captures a TRUE native full-sensor multi-megapixel JPEG photo (typically 3–8 MB, full camera
+     * lens FOV) directly from THIS phone's active Camera2 hardware sensor purely in RAM (never
+     * saved to this device's storage).
+     *
+     * Briefly pauses WebRTC's [CameraVideoCapturer] while Camera2 takes the full-resolution still
+     * (keeping the audio call, PeerConnection, and DataChannel 100% live), then immediately resumes
+     * live video streaming. Falls back to [captureLocalCameraFrame] if hardware capture is unavailable.
+     */
+    suspend fun captureFullResHardwareCameraJpeg(): ByteArray? = hdStillCaptureMutex.withLock {
+        val track = cameraVideoTrack ?: return@withLock null
+        if (!track.enabled()) return@withLock null
+
+        val resolvedCameraId = activeCameraId ?: run {
+            try {
+                val enumerator = Camera2Enumerator(context.applicationContext)
+                enumerator.deviceNames.firstOrNull {
+                    if (currentIsFrontCamera) enumerator.isFrontFacing(it) else enumerator.isBackFacing(it)
+                } ?: enumerator.deviceNames.firstOrNull()
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        val capturer = cameraCapturer
+        val profile = lastCameraProfile
+        val tokenBefore = sessionSeq.get()
+
+        if (resolvedCameraId != null && capturer != null) {
+            var hardwareBytes: ByteArray? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    try {
+                        capturer.stopCapture()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "stopCapture warning before HD still: ${e.message}")
+                    }
+                }
+                // Let Camera2 HAL release the active camera device cleanly
+                delay(180L)
+                if (sessionSeq.get() == tokenBefore && peerConnection != null) {
+                    hardwareBytes = withContext(Dispatchers.IO) {
+                        FullResCameraStillCapturer.captureJpegBytes(
+                            context = context.applicationContext,
+                            cameraId = resolvedCameraId,
+                            timeoutMs = 6_500L
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Hardware full-res still failed, will fallback: ${e.message}")
+            } finally {
+                // Always restore live WebRTC camera capture immediately if call is still active
+                if (sessionSeq.get() == tokenBefore && peerConnection != null && cameraCapturer === capturer) {
+                    delay(80L)
+                    withContext(Dispatchers.IO) {
+                        val w = profile?.width ?: 1280
+                        val h = profile?.height ?: 720
+                        val fps = profile?.fps ?: 30
+                        try {
+                            capturer.startCapture(w, h, fps)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Camera resume ${w}x${h}@$fps failed, trying 720p@30: ${e.message}")
+                            try {
+                                capturer.startCapture(1280, 720, 30)
+                            } catch (fallbackErr: Exception) {
+                                Log.e(TAG, "Camera resume fallback failed: ${fallbackErr.message}")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (hardwareBytes != null && hardwareBytes.isNotEmpty()) {
+                Log.d(TAG, "Captured full-sensor hardware JPEG: ${hardwareBytes.size} bytes")
+                return@withLock hardwareBytes
+            }
+        }
+
+        // Graceful fallback if Camera2 still capture was unavailable on this device
+        val fallbackBitmap = captureLocalCameraFrame() ?: return@withLock null
+        return@withLock try {
+            val out = ByteArrayOutputStream()
+            fallbackBitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        } finally {
+            fallbackBitmap.recycle()
+        }
+    }
+
+    private suspend fun captureTrackFrame(track: VideoTrack, timeoutMs: Long): Bitmap? {
         val captured = CompletableDeferred<Bitmap?>()
         val handled = AtomicBoolean(false)
 
@@ -1076,7 +1194,7 @@ class WebRtcCallEngine(private val context: Context) {
                     val bitmap = i420BufferToBitmap(i420, rotation)
                     captured.complete(bitmap)
                 } catch (t: Throwable) {
-                    Log.w(TAG, "Remote camera frame capture failed: ${t.message}")
+                    Log.w(TAG, "Camera frame capture failed: ${t.message}")
                     captured.complete(null)
                 } finally {
                     try { i420?.release() } catch (_: Exception) {}
@@ -1088,7 +1206,7 @@ class WebRtcCallEngine(private val context: Context) {
             track.addSink(oneShotSink)
             withTimeoutOrNull(timeoutMs) { captured.await() }
         } catch (t: Throwable) {
-            Log.w(TAG, "Unable to attach remote camera capture sink: ${t.message}")
+            Log.w(TAG, "Unable to attach camera capture sink: ${t.message}")
             null
         } finally {
             try { track.removeSink(oneShotSink) } catch (_: Exception) {}

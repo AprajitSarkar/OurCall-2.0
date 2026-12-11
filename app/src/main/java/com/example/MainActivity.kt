@@ -66,6 +66,7 @@ import com.example.call.CallNotificationManager
 import com.example.call.CallPhase
 import com.example.data.local.CallType
 import com.example.ui.PulseCallViewModel
+import com.example.ui.components.ConnectivityStatusBanner
 import com.example.ui.components.DynamicIslandCallOverlay
 import com.example.ui.components.DynamicIslandMode
 import com.example.ui.components.HighRefreshRateHelper
@@ -99,6 +100,8 @@ class MainActivity : ComponentActivity() {
     private var expandCallIntentSignal by mutableIntStateOf(0)
     private var deepLinkChatPeerId by mutableStateOf<String?>(null)
     private var isInPipMode by mutableStateOf(false)
+    @Volatile
+    private var keepScreenOnActive: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,7 +130,7 @@ class MainActivity : ComponentActivity() {
             }
 
             // Keep screen awake ONLY while a call is active and at least one participant's camera is ON.
-            // When cameras are off (or in voice-only calls), allow normal system screen timeout.
+            // The moment no cameras are turned on (or call ends), release immediately so system timeout applies.
             LaunchedEffect(
                 activeCall.phase,
                 activeCall.callType,
@@ -143,12 +146,7 @@ class MainActivity : ComponentActivity() {
                 val isLocalCameraOn = activeCall.callType == CallType.VIDEO && activeCall.isVideoEnabled
                 val isRemoteCameraOn = activeCall.hasRemoteVideo && activeCall.peerTelemetry.isCameraEnabled
                 val shouldKeepScreenOn = isCallActive && (isLocalCameraOn || isRemoteCameraOn)
-                val isCurrentlyKeepOn = (window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
-                if (shouldKeepScreenOn && !isCurrentlyKeepOn) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else if (!shouldKeepScreenOn && isCurrentlyKeepOn) {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
+                applyKeepScreenOn(shouldKeepScreenOn)
             }
 
             PulseCallTheme(
@@ -194,7 +192,25 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         maxRefreshRateHz = HighRefreshRateHelper.enableMaxRefreshRate(this)
         hideSystemStatusBar()
+        applyKeepScreenOn(keepScreenOnActive)
         (application as? PulseCallApp)?.updateManager?.checkIfStale()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyKeepScreenOn(keepScreenOnActive)
+        }
+    }
+
+    private fun applyKeepScreenOn(keepOn: Boolean) {
+        keepScreenOnActive = keepOn
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        window.decorView.keepScreenOn = keepOn
     }
 
     override fun onUserLeaveHint() {
@@ -317,6 +333,7 @@ private fun OurCallRoot(
     val backupState by viewModel.backupState.collectAsStateWithLifecycle()
     val peerVersionPrompt by viewModel.peerNewerVersionPrompt.collectAsStateWithLifecycle()
     val inviteState by viewModel.inviteUiState.collectAsStateWithLifecycle()
+    val connectivityBannerState by viewModel.connectivityBannerState.collectAsStateWithLifecycle()
 
     // Navigate automatically to RoomLobbyScreen when creating or joining a Room
     LaunchedEffect(activeRoom?.roomCode) {
@@ -816,6 +833,7 @@ private fun OurCallRoot(
                 onRemoteFlipCamera = viewModel.callCoordinator::sendRemoteFlipCamera,
                 onRemoteToggleCameraPower = viewModel.callCoordinator::sendRemoteToggleCameraPower,
                 onTogglePrivacyShield = viewModel.callCoordinator::togglePrivacyShield,
+                onSelectScreenshotCaptureMode = viewModel.callCoordinator::setScreenshotCaptureMode,
                 onEnterPipMode = onEnterPipMode,
                 onShareInCallMedia = viewModel.callCoordinator::shareInCallMedia,
                 onAcceptFileOffer = viewModel.callCoordinator::acceptPendingFileOffer,
@@ -947,6 +965,14 @@ private fun OurCallRoot(
                 }
             )
         }
+        // Top Internet Connectivity Notice across all main screens (Friends, Chats, Calls, Settings)
+        if (!shouldShowFullCallScreen && !isInPipMode && profile != null) {
+            ConnectivityStatusBanner(
+                state = connectivityBannerState,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+        }
+
         // Modern Dark Glassmorphic Floating Toast Overlay (rendered above all screens including ActiveCallScreen)
         if (!isInPipMode) {
             ModernFloatingToastHost(

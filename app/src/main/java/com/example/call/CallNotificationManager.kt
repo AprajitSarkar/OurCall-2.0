@@ -246,6 +246,12 @@ object CallNotificationManager {
         manager.cancel(NOTIFICATION_ID_ONGOING)
     }
 
+    fun cancelAllCallNotifications(context: Context) {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(NOTIFICATION_ID_ONGOING)
+        manager.cancel(NOTIFICATION_ID_INCOMING)
+    }
+
     fun showChatMessageNotification(
         context: Context,
         peerDeviceId: String,

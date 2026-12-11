@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
@@ -62,9 +63,11 @@ import androidx.compose.material.icons.filled.LooksOne
 import androidx.compose.material.icons.filled.NetworkPing
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PresentToAll
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Timer
@@ -122,6 +125,7 @@ import com.example.call.PendingFileOffer
 import com.example.chat.ChatMediaStorage
 import com.example.data.local.FpsOption
 import com.example.data.local.ResolutionOption
+import com.example.data.local.ScreenshotCaptureMode
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.SelfDestructTimerPicker
 import com.example.ui.components.SelfDestructTimerUtil
@@ -253,10 +257,12 @@ fun InCallMoreOptionsSheet(
     onRequestScreenShare: () -> Unit,
     onStopScreenShare: () -> Unit,
     onTogglePrivacyShield: () -> Unit,
+    onSelectScreenshotCaptureMode: (ScreenshotCaptureMode) -> Unit,
     onEnterPipMode: () -> Unit
 ) {
     // Every setting collapsed by default; ONLY Device Details at the bottom expanded by default
     var qualityExpanded by remember { mutableStateOf(false) }
+    var screenshotModeExpanded by remember { mutableStateOf(false) }
     var privacyExpanded by remember { mutableStateOf(false) }
     var detailsExpanded by remember { mutableStateOf(true) }
 
@@ -427,7 +433,96 @@ fun InCallMoreOptionsSheet(
                 }
             }
 
-            // Section 2 (Collapsed by default): Privacy (Admin only), Screen Share & PiP
+            // Section 2 (Collapsed by default): Screenshot Mode (Image Capture Mode)
+            CollapsibleCallSection(
+                title = "Screenshot Mode",
+                subtitle = callState.screenshotCaptureMode.label,
+                icon = Icons.Filled.PhotoCamera,
+                expanded = screenshotModeExpanded,
+                testTag = "section_screenshot_mode",
+                onToggle = { screenshotModeExpanded = !screenshotModeExpanded }
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Image Capture Mode",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnlinePulseGreen
+                    )
+                    Text(
+                        text = "Choose how the quick screenshot button captures the other person's camera.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    ScreenshotCaptureMode.entries.forEach { mode ->
+                        val selected = callState.screenshotCaptureMode == mode
+                        val tag = if (mode == ScreenshotCaptureMode.VIDEO_STREAM) {
+                            "screenshot_mode_video_stream"
+                        } else {
+                            "screenshot_mode_remote_hd"
+                        }
+                        Surface(
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) {
+                                        OnlinePulseGreen.copy(alpha = 0.78f)
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                    },
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .clickable { onSelectScreenshotCaptureMode(mode) }
+                                .testTag(tag)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (selected) {
+                                        Icons.Filled.CheckCircle
+                                    } else {
+                                        Icons.Filled.RadioButtonUnchecked
+                                    },
+                                    contentDescription = if (selected) "${mode.label} selected" else "Select ${mode.label}",
+                                    tint = if (selected) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = mode.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Section 3 (Collapsed by default): Privacy (Admin only), Screen Share & PiP
             CollapsibleCallSection(
                 title = if (isAdmin) "Privacy, Screen Share & PiP" else "Screen Share & PiP",
                 subtitle = if (isAdmin) {

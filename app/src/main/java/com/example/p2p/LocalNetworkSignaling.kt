@@ -341,6 +341,55 @@ class LocalNetworkSignaling(
         }
     }
 
+    /**
+     * Called automatically when device internet connectivity returns after being offline.
+     * Re-establishes relay inbox, presence watchers, pair code publication, pending message queues,
+     * and avatar sync without requiring the user to manually refresh.
+     */
+    fun onNetworkRestored() {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            if (!isRunning) {
+                startMutex.withLock {
+                    if (!isRunning) {
+                        startServerAndDiscovery(profile, settings.publicDiscoverable)
+                    }
+                }
+                return@launch
+            }
+            runCatching { internetRelay.startInbox(profile.deviceId) }
+            runCatching {
+                internetRelay.startIdentityObservation(
+                    rawUsername = profile.username,
+                    deviceId = profile.deviceId,
+                    publicKeyBase64 = profile.publicKeyBase64,
+                    pairCode = _myPairCode.value
+                )
+            }
+            runCatching {
+                internetRelay.publishPairCode(
+                    pairCode = _myPairCode.value,
+                    deviceId = profile.deviceId,
+                    username = profile.username,
+                    publicKeyBase64 = profile.publicKeyBase64
+                )
+            }
+            runCatching { startFriendsPresenceSync() }
+            runCatching { sendSingleUdpBeacon(profile, settings.publicDiscoverable) }
+            runCatching { pingKnownFriends(profile) }
+            // Flush any queued chats/files and sync latest profile picture to friends who are online
+            val friends = repository.getFriendsOnce()
+            val onlineIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys).toSet()
+            friends.forEach { friend ->
+                if (friend.friendDeviceId in onlineIds || friend.friendDeviceId == activeOpenChatPeerId) {
+                    flushPendingForPeer(friend.friendDeviceId)
+                    syncMyAvatarToPeer(friend.friendDeviceId)
+                }
+            }
+        }
+    }
+
     @Synchronized
     fun stop() {
         isRunning = false
@@ -1631,10 +1680,45 @@ class LocalNetworkSignaling(
     fun broadcastMyAvatarToOnlinePeers() {
         syncedAvatarHashByPeer.clear()
         scope.launch {
-            val onlineIds = _discoveredPeers.value.keys.toList()
             val friendIds = repository.getFriendsOnce().map { it.friendDeviceId }.toSet()
-            onlineIds.filter { it in friendIds }.forEach { peerId ->
-                syncMyAvatarToPeer(peerId)
+            val candidateIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys)
+                .filter { it in friendIds }
+                .distinct()
+            candidateIds.forEach { peerId ->
+                syncMyAvatarToPeer(peerId, force = true)
+            }
+        }
+    }
+
+    /**
+     * Broadcasts profile photo removal to all currently online friends so their UI updates instantly.
+     */
+    fun broadcastMyAvatarRemoval() {
+        syncedAvatarHashByPeer.clear()
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val friendIds = repository.getFriendsOnce().map { it.friendDeviceId }.toSet()
+            val candidateIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys)
+                .filter { it in friendIds }
+                .distinct()
+            candidateIds.forEach { peerId ->
+                val target = resolvePeerTarget(peerId) ?: return@forEach
+                runCatching {
+                    sendPrivateOrSigned(
+                        host = target.first,
+                        port = target.second,
+                        targetDeviceId = peerId,
+                        targetPublicKey = target.third,
+                        type = SignalType.AVATAR_SYNC_START,
+                        profile = profile,
+                        extra = JSONObject().apply {
+                            put("avatarHash", "")
+                            put("totalChunks", 0)
+                            put("removed", true)
+                            put("listenPort", localPort)
+                        }
+                    )
+                }
             }
         }
     }
@@ -1651,6 +1735,9 @@ class LocalNetworkSignaling(
                 val profile = repository.getProfileOnce() ?: return@launch
                 val target = resolvePeerTarget(peerDeviceId) ?: return@launch
                 val isRelayRoute = target.first == RELAY_HOST || target.second <= 0
+                if (isRelayRoute) {
+                    p2pDataTransport.ensureConnectedAsync(peerDeviceId)
+                }
                 val chunkSize = if (isRelayRoute) RELAY_MEDIA_CHUNK_BYTES else MEDIA_CHUNK_BYTES
                 val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
 
@@ -2911,8 +2998,15 @@ class LocalNetworkSignaling(
 
                 SignalType.AVATAR_SYNC_START -> {
                     if (existingFriend == null) return
+                    val isRemoved = payload.optBoolean("removed", false)
+                    val rawTotal = payload.optInt("totalChunks", 1)
+                    if (isRemoved || rawTotal <= 0) {
+                        incomingAvatarBuffers.remove(senderDeviceId)
+                        AvatarStore.clearPeerAvatar(context, senderDeviceId)
+                        return
+                    }
                     val hash = payload.optString("avatarHash", "")
-                    val total = payload.optInt("totalChunks", 1).coerceIn(1, 256)
+                    val total = rawTotal.coerceIn(1, 256)
                     if (hash.isNotBlank() && AvatarStore.getPeerAvatarHash(context, senderDeviceId) == hash) {
                         return
                     }

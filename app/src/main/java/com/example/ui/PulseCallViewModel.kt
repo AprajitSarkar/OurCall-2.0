@@ -26,11 +26,13 @@ import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.data.local.VideoQualityPreset
 import com.example.p2p.ActiveRoomLobby
+import com.example.p2p.ConnectivityBannerState
 import com.example.p2p.DiscoveredPeer
 import com.example.p2p.IncomingFriendRequest
 import com.example.p2p.InviteCodeCodec
 import com.example.p2p.InviteKind
 import com.example.p2p.LocalNetworkSignaling
+import com.example.p2p.NetworkConnectivityMonitor
 import com.example.p2p.PairingCodec
 import com.example.p2p.ServerlessInvitePayload
 import com.example.p2p.UsernameClaimResult
@@ -78,6 +80,7 @@ data class InviteSessionUiState(
 class PulseCallViewModel(
     private val repository: PulseCallRepository,
     private val localSignaling: LocalNetworkSignaling,
+    private val connectivityMonitor: NetworkConnectivityMonitor,
     val callCoordinator: CallSessionCoordinator,
     private val updateManager: GitHubUpdateManager,
     private val backupManager: EncryptedBackupManager
@@ -115,6 +118,7 @@ class PulseCallViewModel(
     val isAdmin: StateFlow<Boolean> = localSignaling.isAdmin
     val updateState: StateFlow<UpdateUiState> = updateManager.state
     val backupState: StateFlow<BackupUiState> = backupManager.state
+    val connectivityBannerState: StateFlow<ConnectivityBannerState> = connectivityMonitor.bannerState
 
     private val _myPairQrUri = MutableStateFlow("")
     val myPairQrUri: StateFlow<String> = _myPairQrUri.asStateFlow()
@@ -384,6 +388,7 @@ class PulseCallViewModel(
     fun removeMyProfileAvatar(context: Context) {
         viewModelScope.launch(Dispatchers.IO) {
             AvatarStore.clearMyAvatar(context)
+            localSignaling.broadcastMyAvatarRemoval()
             _snackbarMessages.tryEmit("Profile photo removed")
         }
     }
@@ -772,6 +777,7 @@ class PulseCallViewModel(
                 return PulseCallViewModel(
                     repository = app.repository,
                     localSignaling = app.localSignaling,
+                    connectivityMonitor = app.connectivityMonitor,
                     callCoordinator = app.callCoordinator,
                     updateManager = app.updateManager,
                     backupManager = app.backupManager

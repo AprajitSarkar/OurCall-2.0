@@ -445,4 +445,6 @@ class PulseCallRepository(
     suspend fun syncBuildGitHubRepoIfChanged() = settingsStore.syncBuildGitHubRepoIfChanged()
     suspend fun setAutoCheckUpdates(enabled: Boolean) = settingsStore.setAutoCheckUpdates(enabled)
     suspend fun setSkippedUpdateId(updateId: String) = settingsStore.setSkippedUpdateId(updateId)
+    suspend fun setScreenshotCaptureMode(mode: com.example.data.local.ScreenshotCaptureMode) =
+        settingsStore.setScreenshotCaptureMode(mode)
 }
