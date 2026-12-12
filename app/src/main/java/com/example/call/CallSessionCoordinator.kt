@@ -1,5 +1,7 @@
 package com.example.call
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -77,6 +79,9 @@ data class PeerTelemetry(
     val isCharging: Boolean = false,
     val isInPipMode: Boolean = false,
     val isCameraEnabled: Boolean = true,
+    val isFrontCamera: Boolean = true,
+    val isTorchEnabled: Boolean = false,
+    val isMicMuted: Boolean = false,
     val isScreenSharing: Boolean = false,
     val appVersion: String = "",
     val appVersionCode: Int = 0,
@@ -111,7 +116,8 @@ data class ActiveInCallTransfer(
     val transferredBytes: Long,
     val totalBytes: Long,
     val speedBytesPerSec: Long,
-    val isOutgoing: Boolean
+    val isOutgoing: Boolean,
+    val isCompactBarOnly: Boolean = false
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
@@ -156,6 +162,9 @@ data class ActiveCallUiState(
     val pendingFileOffer: PendingFileOffer? = null,
     val activeInCallTransfer: ActiveInCallTransfer? = null,
     val screenshotCaptureMode: ScreenshotCaptureMode = ScreenshotCaptureMode.VIDEO_STREAM,
+    val screenshotFlashEnabled: Boolean = false,
+    val isLocalTorchEnabled: Boolean = false,
+    val isScreenFlashGlowing: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -258,7 +267,12 @@ class CallSessionCoordinator(
             repository.settingsFlow.collect { settings ->
                 cachedGithubRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
                 cachedScreenshotMode = settings.screenshotCaptureMode
-                _callState.update { it.copy(screenshotCaptureMode = settings.screenshotCaptureMode) }
+                _callState.update {
+                    it.copy(
+                        screenshotCaptureMode = settings.screenshotCaptureMode,
+                        screenshotFlashEnabled = settings.screenshotFlashEnabled
+                    )
+                }
             }
         }
         observeSignalingAndEngine()
@@ -371,7 +385,9 @@ class CallSessionCoordinator(
                     cameraFps = settings.cameraFps,
                     screenShareResolution = settings.screenShareResolution,
                     screenShareFps = settings.screenShareFps,
-                    audioRoute = audioRouteManager.state.value
+                    audioRoute = audioRouteManager.state.value,
+                    screenshotCaptureMode = settings.screenshotCaptureMode,
+                    screenshotFlashEnabled = settings.screenshotFlashEnabled
                 )
                 audioRouteManager.startIncomingRinging()
                 CallNotificationManager.showIncomingNotification(context, offer.callerUsername, offer.callType)
@@ -525,6 +541,13 @@ class CallSessionCoordinator(
         scope.launch {
             webRtcEngine.isFrontCamera.collect { isFront ->
                 _callState.update { it.copy(isFrontCamera = isFront) }
+                scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
+            }
+        }
+        scope.launch {
+            webRtcEngine.isBackTorchEnabled.collect { torchOn ->
+                _callState.update { it.copy(isLocalTorchEnabled = torchOn) }
+                scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
             }
         }
         scope.launch {
@@ -613,7 +636,8 @@ class CallSessionCoordinator(
                 screenShareResolution = settings.screenShareResolution,
                 screenShareFps = settings.screenShareFps,
                 audioRoute = audioRouteManager.state.value,
-                screenshotCaptureMode = settings.screenshotCaptureMode
+                screenshotCaptureMode = settings.screenshotCaptureMode,
+                screenshotFlashEnabled = settings.screenshotFlashEnabled
             )
 
             remoteDescriptionReadyCallId = null
@@ -698,7 +722,8 @@ class CallSessionCoordinator(
                 screenShareFps = settings.screenShareFps,
                 audioRoute = audioRouteManager.state.value,
                 reconnectSecondsRemaining = 30,
-                screenshotCaptureMode = settings.screenshotCaptureMode
+                screenshotCaptureMode = settings.screenshotCaptureMode,
+                screenshotFlashEnabled = settings.screenshotFlashEnabled
             )
 
             remoteDescriptionReadyCallId = null
@@ -873,7 +898,9 @@ class CallSessionCoordinator(
             screenShareFps = settings.screenShareFps,
             audioRoute = audioRouteManager.state.value,
             isServerlessQrSession = true,
-            generatedOfferCode = signedCode
+            generatedOfferCode = signedCode,
+            screenshotCaptureMode = settings.screenshotCaptureMode,
+            screenshotFlashEnabled = settings.screenshotFlashEnabled
         )
         return signedCode
     }
@@ -947,7 +974,9 @@ class CallSessionCoordinator(
             screenShareFps = settings.screenShareFps,
             audioRoute = audioRouteManager.state.value,
             isServerlessQrSession = true,
-            generatedAnswerCode = replyCode
+            generatedAnswerCode = replyCode,
+            screenshotCaptureMode = settings.screenshotCaptureMode,
+            screenshotFlashEnabled = settings.screenshotFlashEnabled
         )
         syncOngoingNotification()
         return replyCode
@@ -995,6 +1024,9 @@ class CallSessionCoordinator(
         webRtcEngine.setAudioMuted(nextMuted)
         _callState.update { it.copy(isMuted = nextMuted) }
         syncOngoingNotification()
+        scope.launch(Dispatchers.IO) {
+            pushTelemetryOnce()
+        }
     }
 
     fun toggleSpeaker() {
@@ -1037,6 +1069,18 @@ class CallSessionCoordinator(
             repository.setScreenshotCaptureMode(mode)
         }
         _events.tryEmit("Screenshot mode: ${mode.label}")
+    }
+
+    fun setScreenshotFlashEnabled(enabled: Boolean) {
+        _callState.update { it.copy(screenshotFlashEnabled = enabled) }
+        scope.launch(Dispatchers.IO) {
+            repository.setScreenshotFlashEnabled(enabled)
+        }
+        _events.tryEmit(if (enabled) "Camera photo flash ON" else "Camera photo flash OFF")
+    }
+
+    fun toggleScreenshotFlash() {
+        setScreenshotFlashEnabled(!_callState.value.screenshotFlashEnabled)
     }
 
     fun switchCamera() {
@@ -1183,6 +1227,60 @@ class CallSessionCoordinator(
             put("cmd", "TOGGLE_CAMERA_POWER")
         })
         _events.tryEmit("Requested ${_callState.value.peerUsername} to toggle camera")
+    }
+
+    fun sendRemoteToggleMic() {
+        val peerWillMute = !_callState.value.peerTelemetry.isMicMuted
+        val sent = sendEncryptedJson(JSONObject().apply {
+            put("kind", "CONTROL_COMMAND")
+            put("cmd", "TOGGLE_MIC_MUTE")
+        })
+        if (sent) {
+            _events.tryEmit(
+                if (peerWillMute) "Muted @${_callState.value.peerUsername}'s mic"
+                else "Unmuted @${_callState.value.peerUsername}'s mic"
+            )
+        }
+    }
+
+    fun sendRemoteSetBackFlash(enabled: Boolean) {
+        if (_callState.value.peerTelemetry.isFrontCamera) {
+            _events.tryEmit("Switch peer to back camera for live flash")
+            return
+        }
+        val sent = sendEncryptedJson(JSONObject().apply {
+            put("kind", "CONTROL_COMMAND")
+            put("cmd", "SET_BACK_FLASH")
+            put("enabled", enabled)
+        })
+        if (sent) {
+            _callState.update { st ->
+                st.copy(peerTelemetry = st.peerTelemetry.copy(isTorchEnabled = enabled))
+            }
+            _events.tryEmit(
+                if (enabled) "Turned ON @${_callState.value.peerUsername}'s back flash"
+                else "Turned OFF @${_callState.value.peerUsername}'s back flash"
+            )
+        }
+    }
+
+    fun shareInCallText(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        if (!webRtcEngine.isDataChannelOpen.value) {
+            _events.tryEmit("Wait for call encryption channel to connect before sharing")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val sent = sendEncryptedJson(JSONObject().apply {
+                put("kind", "INCALL_CLIPBOARD_TEXT")
+                put("text", cleaned)
+            })
+            _events.tryEmit(
+                if (sent) "Copied to @${_callState.value.peerUsername}'s clipboard"
+                else "Unable to send text right now"
+            )
+        }
     }
 
     // =========================================================================
@@ -1451,7 +1549,17 @@ class CallSessionCoordinator(
      *   directly from the other user's phone camera (never saved on their phone) and streams it over
      *   the E2EE DataChannel straight into this device's Gallery.
      */
-    fun captureRemoteCameraScreenshot(onCompleted: ((Boolean) -> Unit)? = null) {
+    fun captureRemoteCameraScreenshot(
+        modeOverride: ScreenshotCaptureMode? = null,
+        onCompleted: ((Boolean) -> Unit)? = null
+    ) {
+        if (modeOverride != null && modeOverride != _callState.value.screenshotCaptureMode) {
+            cachedScreenshotMode = modeOverride
+            _callState.update { it.copy(screenshotCaptureMode = modeOverride) }
+            scope.launch(Dispatchers.IO) {
+                repository.setScreenshotCaptureMode(modeOverride)
+            }
+        }
         val cur = _callState.value
         if (cur.isPrivacyShieldActive && !localSignaling.isAdmin.value) {
             _events.tryEmit("Screenshots are blocked by Privacy Shield")
@@ -1464,7 +1572,7 @@ class CallSessionCoordinator(
             return
         }
 
-        val mode = cur.screenshotCaptureMode
+        val mode = modeOverride ?: cur.screenshotCaptureMode
         if (mode == ScreenshotCaptureMode.REMOTE_CAMERA_HD) {
             if (!webRtcEngine.isDataChannelOpen.value) {
                 _events.tryEmit("Peer HD link not ready yet — capturing video screenshot")
@@ -1475,12 +1583,13 @@ class CallSessionCoordinator(
             if (onCompleted != null) {
                 pendingHdPhotoCallbacks[requestId] = onCompleted
             }
-            _events.tryEmit("Capturing full-res photo from @${cur.peerUsername}'s camera…")
+            val useFlash = cur.screenshotFlashEnabled
             scope.launch(Dispatchers.IO) {
                 val sent = sendEncryptedJson(JSONObject().apply {
                     put("kind", "CONTROL_COMMAND")
                     put("cmd", "CAPTURE_HD_PHOTO")
                     put("requestId", requestId)
+                    put("useFlash", useFlash)
                 })
                 if (!sent) {
                     val cb = pendingHdPhotoCallbacks.remove(requestId)
@@ -1550,7 +1659,7 @@ class CallSessionCoordinator(
         }
     }
 
-    private fun fulfillRemoteHdPhotoRequest(requestId: String) {
+    private fun fulfillRemoteHdPhotoRequest(requestId: String, useFlash: Boolean = false) {
         scope.launch(Dispatchers.IO) {
             val cur = _callState.value
             if (!cur.isVideoEnabled || cur.callType != CallType.VIDEO) {
@@ -1561,8 +1670,22 @@ class CallSessionCoordinator(
                 })
                 return@launch
             }
-            // Capture true full-sensor multi-megapixel JPEG purely in RAM (NEVER written to peer storage/gallery!)
-            val jpegBytes = webRtcEngine.captureFullResHardwareCameraJpeg()
+            // Front camera flash = pure white full-screen brightness glow during capture;
+            // Back camera flash = hardware Camera2 LED flash.
+            val useFrontScreenGlow = useFlash && cur.isFrontCamera
+            val useRearLedFlash = useFlash && !cur.isFrontCamera
+            val jpegBytes = try {
+                if (useFrontScreenGlow) {
+                    _callState.update { it.copy(isScreenFlashGlowing = true) }
+                    delay(320L)
+                }
+                // Capture true full-sensor multi-megapixel JPEG purely in RAM (NEVER written to peer storage/gallery!)
+                webRtcEngine.captureFullResHardwareCameraJpeg(useFlash = useRearLedFlash)
+            } finally {
+                if (useFrontScreenGlow) {
+                    _callState.update { it.copy(isScreenFlashGlowing = false) }
+                }
+            }
             if (jpegBytes == null || jpegBytes.isEmpty()) {
                 sendEncryptedJson(JSONObject().apply {
                     put("kind", "HD_PHOTO_ERROR")
@@ -1873,6 +1996,9 @@ class CallSessionCoordinator(
             put("charging", charging)
             put("pip", localInPipMode)
             put("cam", cur.isVideoEnabled)
+            put("frontCam", cur.isFrontCamera)
+            put("torch", cur.isLocalTorchEnabled)
+            put("muted", cur.isMuted)
             put("screen", cur.isLocalScreenSharing)
             put("appVersion", BuildConfig.VERSION_NAME)
             put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
@@ -2018,6 +2144,28 @@ class CallSessionCoordinator(
                             _events.tryEmit("${_callState.value.peerUsername} toggled your camera")
                         }
                     }
+                    "TOGGLE_MIC_MUTE" -> {
+                        scope.launch(Dispatchers.Main.immediate) {
+                            toggleMute()
+                            val nowMuted = _callState.value.isMuted
+                            _events.tryEmit(
+                                if (nowMuted) "${_callState.value.peerUsername} muted your mic"
+                                else "${_callState.value.peerUsername} unmuted your mic"
+                            )
+                        }
+                    }
+                    "SET_BACK_FLASH" -> {
+                        val enabled = obj.optBoolean("enabled", false)
+                        scope.launch(Dispatchers.Main.immediate) {
+                            val ok = webRtcEngine.setBackCameraTorch(enabled)
+                            if (ok) {
+                                _events.tryEmit(
+                                    if (enabled) "${_callState.value.peerUsername} turned ON your flash"
+                                    else "${_callState.value.peerUsername} turned OFF your flash"
+                                )
+                            }
+                        }
+                    }
                     "SET_PRIVACY_SHIELD" -> {
                         val enabled = obj.optBoolean("enabled", false)
                         scope.launch(Dispatchers.Main.immediate) {
@@ -2030,8 +2178,23 @@ class CallSessionCoordinator(
                     }
                     "CAPTURE_HD_PHOTO" -> {
                         val reqId = obj.optString("requestId", "")
+                        val useFlash = obj.optBoolean("useFlash", false)
                         if (reqId.isNotBlank()) {
-                            fulfillRemoteHdPhotoRequest(reqId)
+                            fulfillRemoteHdPhotoRequest(reqId, useFlash = useFlash)
+                        }
+                    }
+                }
+            }
+            "INCALL_CLIPBOARD_TEXT" -> {
+                val sharedText = obj.optString("text", "")
+                if (sharedText.isNotBlank()) {
+                    scope.launch(Dispatchers.Main.immediate) {
+                        try {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("OurCall Shared Text", sharedText))
+                            _events.tryEmit("Copied text from @${_callState.value.peerUsername} to clipboard")
+                        } catch (_: Exception) {
+                            _events.tryEmit("Unable to copy shared text to clipboard")
                         }
                     }
                 }
@@ -2058,7 +2221,8 @@ class CallSessionCoordinator(
                                 isOutgoing = false,
                                 transferredBytes = 0L,
                                 totalBytes = totalBytes,
-                                speedBytesPerSec = 0L
+                                speedBytesPerSec = 0L,
+                                isCompactBarOnly = true
                             )
                         )
                     } else st
@@ -2149,6 +2313,9 @@ class CallSessionCoordinator(
                     isCharging = obj.optBoolean("charging", false),
                     isInPipMode = obj.optBoolean("pip", false),
                     isCameraEnabled = obj.optBoolean("cam", true),
+                    isFrontCamera = obj.optBoolean("frontCam", true),
+                    isTorchEnabled = obj.optBoolean("torch", false),
+                    isMicMuted = obj.optBoolean("muted", false),
                     isScreenSharing = obj.optBoolean("screen", false),
                     appVersion = obj.optString("appVersion", ""),
                     appVersionCode = obj.optInt("appVersionCode", 0),

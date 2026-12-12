@@ -166,6 +166,7 @@ class InternetSignalingRelay(
     private var roomAttachJob: Job? = null
     private var identitySyncJob: Job? = null
     private var pairCodePublishJob: Job? = null
+    private var presenceHeartbeatJob: Job? = null
 
     @Volatile
     private var activeDeviceId: String? = null
@@ -185,6 +186,8 @@ class InternetSignalingRelay(
     private var isVerifiedUsernameOwner: Boolean = false
     @Volatile
     private var isListedInAdmins: Boolean = false
+    @Volatile
+    private var isExplicitlyRevokedInAdmins: Boolean = false
     @Volatile
     private var hasRemoteOwnershipConflict: Boolean = false
 
@@ -311,6 +314,7 @@ class InternetSignalingRelay(
                 db.reference.child(NODE_ADMINS).child(ADMIN_USERNAME_KEY).setValue(true).await()
             }
             isListedInAdmins = true
+            isExplicitlyRevokedInAdmins = false
             recomputeAdminState()
         } catch (ce: CancellationException) {
             throw ce
@@ -637,11 +641,16 @@ class InternetSignalingRelay(
             ?: return UsernameClaimResult.AuthUnavailable("Unable to reach Firebase Realtime Database right now.")
 
         val userRef = db.reference.child(NODE_USERNAMES).child(key)
+        var matchedSameDeviceOnServer = false
         return try {
             val existing = readSnapshotOnce(userRef, CLAIM_TIMEOUT_MS)
             val existingClaimedAt: Any = if (existing.exists()) {
                 val existingOwnerUid = existing.child("ownerUid").getValue(String::class.java).orEmpty()
-                if (existingOwnerUid.isNotBlank() && existingOwnerUid != uid) {
+                val existingDeviceId = existing.child("deviceId").getValue(String::class.java).orEmpty()
+                val isSameOwner = existingOwnerUid.isBlank() || existingOwnerUid == uid
+                val isSameDevice = existingDeviceId.isNotBlank() && existingDeviceId == deviceId
+                matchedSameDeviceOnServer = isSameDevice
+                if (!isSameOwner && !isSameDevice) {
                     return UsernameClaimResult.AlreadyTaken
                 }
                 existing.child("claimedAt").getValue(Long::class.java) ?: ServerValue.TIMESTAMP
@@ -678,10 +687,14 @@ class InternetSignalingRelay(
             val msg = t.message.orEmpty()
             Log.w(TAG, "Username claim failed for $key: $msg")
             if (msg.contains("Permission denied", ignoreCase = true)) {
-                val existingOwner = runCatching {
-                    readSnapshotOnce(userRef, 4_000L).child("ownerUid").getValue(String::class.java).orEmpty()
-                }.getOrNull()
-                if (!existingOwner.isNullOrBlank() && existingOwner != uid) {
+                val snap = runCatching { readSnapshotOnce(userRef, 4_000L) }.getOrNull()
+                val existingOwner = snap?.child("ownerUid")?.getValue(String::class.java).orEmpty()
+                val existingDevice = snap?.child("deviceId")?.getValue(String::class.java).orEmpty()
+                if (matchedSameDeviceOnServer || (existingDevice.isNotBlank() && existingDevice == deviceId)) {
+                    UsernameClaimResult.Error(
+                        "This device already owns @$display. Publish the updated database.rules.json in Firebase Realtime Database Rules so same-device login can reclaim it."
+                    )
+                } else if (existingOwner.isNotBlank() && existingOwner != uid) {
                     UsernameClaimResult.AlreadyTaken
                 } else {
                     UsernameClaimResult.Error("Database permission denied. Publish the updated Realtime Database rules in Firebase Console.")
@@ -742,6 +755,7 @@ class InternetSignalingRelay(
         if (deviceId.isNotBlank()) activeDeviceId = deviceId
 
         if (activeIdentityKey == key && (adminListener != null || identitySyncJob?.isActive == true)) {
+            recomputeAdminState()
             // Update publicKey / pairCode in place if newly available
             if (publicKeyBase64.isNotBlank() || PAIR_CODE_REGEX.matches(pairCode.trim())) {
                 scope.launch(Dispatchers.IO) {
@@ -756,6 +770,7 @@ class InternetSignalingRelay(
         if (publicKeyBase64.isNotBlank()) activePublicKeyBase64 = publicKeyBase64
         if (PAIR_CODE_REGEX.matches(pairCode.trim())) activePairCode = pairCode.trim()
         hasRemoteOwnershipConflict = false
+        isExplicitlyRevokedInAdmins = false
         recomputeAdminState()
 
         identitySyncJob = scope.launch(Dispatchers.IO) {
@@ -765,30 +780,44 @@ class InternetSignalingRelay(
                     val uid = ensureAnonymousUid()
                     val db = getDatabaseOrNull()
                     if (uid != null && db != null) {
+                        // Attach /admins/$key and /usernames/$key listeners FIRST so a username write
+                        // failure or rule mismatch can never block real-time admin status detection.
+                        attachIdentityListeners(db, key, uid)
+                        attachConnectedPresenceListener(db)
+
                         val userRef = db.reference.child(NODE_USERNAMES).child(key)
                         if (!alreadyClaimed) {
-                            val snap = readSnapshotOnce(userRef, CLAIM_TIMEOUT_MS)
-                            val existingOwner = snap.child("ownerUid").getValue(String::class.java).orEmpty()
-                            if (!snap.exists() || existingOwner == uid) {
-                                val claimedAtVal: Any = snap.child("claimedAt").getValue(Long::class.java)
-                                    ?: ServerValue.TIMESTAMP
-                                val payload = buildUsernamePayload(
-                                    uid = uid,
-                                    deviceId = deviceId,
-                                    displayName = display,
-                                    publicKeyBase64 = activePublicKeyBase64,
-                                    pairCode = activePairCode,
-                                    claimedAt = claimedAtVal
-                                )
-                                withTimeout(CLAIM_TIMEOUT_MS) { userRef.setValue(payload).await() }
-                                isVerifiedUsernameOwner = true
-                                hasRemoteOwnershipConflict = false
-                                if (key == ADMIN_USERNAME_KEY) {
-                                    ensureCozmoAdminNode(db)
+                            runCatching {
+                                val snap = readSnapshotOnce(userRef, CLAIM_TIMEOUT_MS)
+                                val existingOwner = snap.child("ownerUid").getValue(String::class.java).orEmpty()
+                                val existingDevice = snap.child("deviceId").getValue(String::class.java).orEmpty()
+                                val canClaimOrReclaim = !snap.exists() ||
+                                    existingOwner.isBlank() ||
+                                    existingOwner == uid ||
+                                    (existingDevice.isNotBlank() && existingDevice == deviceId)
+                                if (canClaimOrReclaim) {
+                                    val claimedAtVal: Any = snap.child("claimedAt").getValue(Long::class.java)
+                                        ?: ServerValue.TIMESTAMP
+                                    val payload = buildUsernamePayload(
+                                        uid = uid,
+                                        deviceId = deviceId,
+                                        displayName = display,
+                                        publicKeyBase64 = activePublicKeyBase64,
+                                        pairCode = activePairCode,
+                                        claimedAt = claimedAtVal
+                                    )
+                                    withTimeout(CLAIM_TIMEOUT_MS) { userRef.setValue(payload).await() }
+                                    isVerifiedUsernameOwner = true
+                                    hasRemoteOwnershipConflict = false
+                                    if (key == ADMIN_USERNAME_KEY) {
+                                        ensureCozmoAdminNode(db)
+                                    }
+                                } else {
+                                    isVerifiedUsernameOwner = false
+                                    hasRemoteOwnershipConflict = true
                                 }
-                            } else {
-                                isVerifiedUsernameOwner = false
-                                hasRemoteOwnershipConflict = true
+                            }.onFailure { err ->
+                                Log.w(TAG, "Username claim sync non-fatal for $key: ${err.message}")
                             }
                             recomputeAdminState()
                         } else {
@@ -799,9 +828,8 @@ class InternetSignalingRelay(
                             }
                             recomputeAdminState()
                         }
-                        attachIdentityListeners(db, key, uid)
-                        attachConnectedPresenceListener(db)
                         pushPresenceAndCodeOnline()
+                        startPresenceHeartbeat(key)
                         true
                     } else {
                         false
@@ -815,6 +843,45 @@ class InternetSignalingRelay(
                 if (ok) break
                 delay(backoffMs)
                 backoffMs = (backoffMs * 2).coerceAtMost(20_000L)
+            }
+        }
+    }
+
+    private fun startPresenceHeartbeat(identityKey: String) {
+        presenceHeartbeatJob?.cancel()
+        presenceHeartbeatJob = scope.launch(Dispatchers.IO) {
+            while (isActive && activeIdentityKey == identityKey) {
+                delay(25_000L)
+                if (activeIdentityKey == identityKey && isVerifiedUsernameOwner) {
+                    pushPresenceAndCodeOnline()
+                }
+            }
+        }
+    }
+
+    /**
+     * Immediately restores Firebase RTDB connection, marks this user `online = true`,
+     * re-registers `onDisconnect`, and re-attaches the inbox listener if detached.
+     * Called on app foreground (`onResume`) and network recovery.
+     */
+    fun ensureOnlineNow() {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                getDatabaseOrNull()?.goOnline()
+                val devId = activeDeviceId
+                if (!devId.isNullOrBlank() && inboxListener == null) {
+                    startInbox(devId)
+                }
+                val identityDisplay = activeDisplayName.ifBlank { activeIdentityKey.orEmpty() }
+                if (identityDisplay.isNotBlank() && !devId.isNullOrBlank() && adminListener == null) {
+                    startIdentityObservation(
+                        rawUsername = identityDisplay,
+                        deviceId = devId,
+                        publicKeyBase64 = activePublicKeyBase64,
+                        pairCode = activePairCode
+                    )
+                }
+                pushPresenceAndCodeOnline()
             }
         }
     }
@@ -853,29 +920,50 @@ class InternetSignalingRelay(
 
         // 1. Update live presence (`online = true`, `lastSeen`) + `onDisconnect` offline handler on `/usernames/$key`
         if (!key.isNullOrBlank() && isVerifiedUsernameOwner && devId.isNotBlank() && display.isNotBlank()) {
+            val userRef = db.reference.child(NODE_USERNAMES).child(key)
+            val updates = linkedMapOf<String, Any>(
+                "ownerUid" to uid,
+                "online" to true,
+                "lastSeen" to ServerValue.TIMESTAMP,
+                "deviceId" to devId.take(128),
+                "displayName" to display.take(24)
+            )
+            if (pubKey.isNotBlank()) {
+                updates["publicKeyBase64"] = pubKey.take(512)
+            }
+            if (PAIR_CODE_REGEX.matches(code)) {
+                updates["pairCode"] = code
+            }
             runCatching {
-                val userRef = db.reference.child(NODE_USERNAMES).child(key)
-                userRef.onDisconnect().updateChildren(
-                    mapOf(
-                        "online" to false,
-                        "lastSeen" to ServerValue.TIMESTAMP
-                    )
-                )
-                val updates = linkedMapOf<String, Any>(
-                    "online" to true,
-                    "lastSeen" to ServerValue.TIMESTAMP,
-                    "deviceId" to devId.take(128),
-                    "displayName" to display.take(24)
-                )
-                if (pubKey.isNotBlank()) {
-                    updates["publicKeyBase64"] = pubKey.take(512)
+                // Register onDisconnect FIRST and await it so it never races against setting online=true
+                withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                    userRef.onDisconnect().updateChildren(
+                        mapOf(
+                            "online" to false,
+                            "lastSeen" to ServerValue.TIMESTAMP
+                        )
+                    ).await()
                 }
-                if (PAIR_CODE_REGEX.matches(code)) {
-                    updates["pairCode"] = code
+                withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                    userRef.updateChildren(updates).await()
                 }
-                userRef.updateChildren(updates)
             }.onFailure { err ->
-                Log.w(TAG, "Presence update failed for $key: ${err.message}")
+                Log.w(TAG, "Presence updateChildren failed for $key (${err.message}); retrying full setValue")
+                runCatching {
+                    val existingClaimedAt: Any = readSnapshotOnce(userRef, 4_000L)
+                        .child("claimedAt").getValue(Long::class.java) ?: ServerValue.TIMESTAMP
+                    val fullPayload = buildUsernamePayload(
+                        uid = uid,
+                        deviceId = devId,
+                        displayName = display,
+                        publicKeyBase64 = pubKey,
+                        pairCode = code,
+                        claimedAt = existingClaimedAt
+                    )
+                    withTimeout(OP_TIMEOUT_SEC * 1000L) { userRef.setValue(fullPayload).await() }
+                }.onFailure { err2 ->
+                    Log.w(TAG, "Presence fallback setValue failed for $key: ${err2.message}")
+                }
             }
         }
 
@@ -889,7 +977,9 @@ class InternetSignalingRelay(
             }
             runCatching {
                 val codeRef = db.reference.child(NODE_PAIR_CODES).child(code)
-                codeRef.onDisconnect().removeValue()
+                withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                    codeRef.onDisconnect().removeValue().await()
+                }
                 val payload = mapOf(
                     "ownerUid" to uid,
                     "deviceId" to devId.take(128),
@@ -897,7 +987,9 @@ class InternetSignalingRelay(
                     "publicKeyBase64" to pubKey.take(512),
                     "updatedAt" to ServerValue.TIMESTAMP
                 )
-                codeRef.setValue(payload)
+                withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                    codeRef.setValue(payload).await()
+                }
                 lastPublishedPairCode = code
             }.onFailure { err ->
                 Log.w(TAG, "Pair code publish failed for $code: ${err.message}")
@@ -1073,14 +1165,21 @@ class InternetSignalingRelay(
             val uListener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     val ownerUid = snapshot.child("ownerUid").getValue(String::class.java).orEmpty()
-                    if (snapshot.exists() && ownerUid.isNotBlank() && ownerUid != myUid) {
+                    val nodeDeviceId = snapshot.child("deviceId").getValue(String::class.java).orEmpty()
+                    val nodeOnline = snapshot.child("online").getValue(Boolean::class.java) == true
+                    val isSameDevice = nodeDeviceId.isNotBlank() && nodeDeviceId == activeDeviceId
+                    if (snapshot.exists() && ownerUid.isNotBlank() && ownerUid != myUid && !isSameDevice) {
                         isVerifiedUsernameOwner = false
                         hasRemoteOwnershipConflict = true
-                    } else if (snapshot.exists() && ownerUid == myUid) {
+                    } else if (snapshot.exists() && (ownerUid == myUid || isSameDevice)) {
                         isVerifiedUsernameOwner = true
                         hasRemoteOwnershipConflict = false
                         if (key == ADMIN_USERNAME_KEY && !isListedInAdmins) {
                             scope.launch(Dispatchers.IO) { ensureCozmoAdminNode(db) }
+                        }
+                        // Self-heal if a delayed onDisconnect flipped us to offline while app is active
+                        if (!nodeOnline || ownerUid != myUid) {
+                            scope.launch(Dispatchers.IO) { pushPresenceAndCodeOnline() }
                         }
                     }
                     recomputeAdminState()
@@ -1095,13 +1194,15 @@ class InternetSignalingRelay(
             uRef.addValueEventListener(uListener)
         }
 
-        // 2. Live admin check on /admins/$key (auto-creates /admins/cozmo = true if cozmo owns it)
+        // 2. Live admin check on /admins/$key (supports boolean true, "true", or 1 for ANY admin user)
         runCatching {
             val aRef = db.reference.child(NODE_ADMINS).child(key)
             val aListener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
-                    isListedInAdmins = snapshot.getValue(Boolean::class.java) == true
-                    if (key == ADMIN_USERNAME_KEY && isVerifiedUsernameOwner && !isListedInAdmins) {
+                    val listed = parseAdminSnapshotFlag(snapshot)
+                    isListedInAdmins = listed
+                    isExplicitlyRevokedInAdmins = snapshot.exists() && !listed
+                    if (key == ADMIN_USERNAME_KEY && isVerifiedUsernameOwner && !snapshot.exists()) {
                         scope.launch(Dispatchers.IO) { ensureCozmoAdminNode(db) }
                     }
                     recomputeAdminState()
@@ -1109,7 +1210,7 @@ class InternetSignalingRelay(
 
                 override fun onCancelled(error: DatabaseError) {
                     Log.w(TAG, "Admin listener cancelled for $key: ${error.message}")
-                    isListedInAdmins = false
+                    isExplicitlyRevokedInAdmins = false
                     recomputeAdminState()
                 }
             }
@@ -1119,18 +1220,34 @@ class InternetSignalingRelay(
         }
     }
 
+    private fun parseAdminSnapshotFlag(snapshot: DataSnapshot): Boolean {
+        if (!snapshot.exists()) return false
+        return when (val raw = snapshot.value) {
+            is Boolean -> raw
+            is String -> raw.trim().equals("true", ignoreCase = true) || raw.trim() == "1"
+            is Number -> raw.toInt() == 1
+            else -> false
+        }
+    }
+
     private fun recomputeAdminState() {
-        _isAdmin.value = (activeIdentityKey == ADMIN_USERNAME_KEY) && !hasRemoteOwnershipConflict
+        val key = activeIdentityKey
+        _isAdmin.value = !key.isNullOrBlank() && (
+            isListedInAdmins || (key == ADMIN_USERNAME_KEY && !isExplicitlyRevokedInAdmins)
+        )
     }
 
     private fun stopIdentityObservation() {
         activeIdentityKey = null
         identitySyncJob?.cancel()
         identitySyncJob = null
+        presenceHeartbeatJob?.cancel()
+        presenceHeartbeatJob = null
         detachIdentityListeners()
         detachConnectedPresenceListener()
         isVerifiedUsernameOwner = false
         isListedInAdmins = false
+        isExplicitlyRevokedInAdmins = false
         hasRemoteOwnershipConflict = false
         _isAdmin.value = false
     }

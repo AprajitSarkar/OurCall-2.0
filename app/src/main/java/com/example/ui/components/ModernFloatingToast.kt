@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -51,19 +52,26 @@ data class ToastNotification(
 fun ModernFloatingToastHost(
     toast: ToastNotification?,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    anchorBottom: Boolean = false
 ) {
     AnimatedVisibility(
         visible = toast != null,
         enter = fadeIn(spring(stiffness = 500f)) + slideInVertically(
             animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f)
-        ) { -it },
+        ) { if (anchorBottom) it else -it },
         exit = fadeOut(spring(stiffness = 520f)) + slideOutVertically(
             animationSpec = spring(stiffness = 500f)
-        ) { -it },
-        modifier = modifier
-            .displayCutoutPadding()
-            .padding(top = 56.dp, start = 20.dp, end = 20.dp)
+        ) { if (anchorBottom) it else -it },
+        modifier = if (anchorBottom) {
+            modifier
+                .navigationBarsPadding()
+                .padding(bottom = 112.dp, start = 20.dp, end = 20.dp)
+        } else {
+            modifier
+                .displayCutoutPadding()
+                .padding(top = 56.dp, start = 20.dp, end = 20.dp)
+        }
     ) {
         val current = toast ?: return@AnimatedVisibility
         val lower = current.message.lowercase()
@@ -79,10 +87,13 @@ fun ModernFloatingToastHost(
             lower.contains("busy")
         val isSuccess = lower.contains("shared") ||
             lower.contains("saved") ||
+            lower.contains("copied") ||
             lower.contains("reconnected") ||
             lower.contains("synced") ||
             lower.contains("started") ||
             lower.contains("enabled") ||
+            lower.contains("turned on") ||
+            lower.contains("flash on") ||
             lower.contains("linked") ||
             lower.contains("quality:")
 

@@ -60,7 +60,9 @@ class PeerP2pDataTransport(
             PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer()
+            PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+            PeerConnection.IceServer.builder("stun:global.stun.twilio.com:3478").createIceServer()
         )
     }
 
@@ -152,14 +154,29 @@ class PeerP2pDataTransport(
             return true
         }
 
-        // Initiate or await in-flight direct P2P handshake
-        val session = ensureSessionInitiated(peerDeviceId) ?: return false
-        val opened = withTimeoutOrNull(waitForConnectMs) {
-            session.openDeferred.await()
-        } == true
-        if (!opened) return false
-
-        return sendOverOpenChannel(peerDeviceId, rawEnvelopeJson)
+        // Initiate or await in-flight direct P2P handshake (with 1 clean recovery retry on glare/timeout)
+        repeat(2) { attempt ->
+            val session = ensureSessionInitiated(peerDeviceId)
+            if (session != null) {
+                val timeout = if (attempt == 0) waitForConnectMs else 5_500L
+                val opened = withTimeoutOrNull(timeout) {
+                    session.openDeferred.await()
+                } == true
+                if (opened && sendOverOpenChannel(peerDeviceId, rawEnvelopeJson)) {
+                    return true
+                }
+                if (attempt == 0 && !session.isOpen) {
+                    // Clean up stuck/glared handshake before retrying fresh
+                    handleSessionDropped(session)
+                    lastOfferSentAt.remove(peerDeviceId)
+                    delay(250L)
+                }
+            } else if (attempt == 0) {
+                lastOfferSentAt.remove(peerDeviceId)
+                delay(250L)
+            }
+        }
+        return false
     }
 
     /**

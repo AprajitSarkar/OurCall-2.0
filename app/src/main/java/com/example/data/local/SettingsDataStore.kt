@@ -100,7 +100,8 @@ data class UserSettings(
     val githubRepoSlug: String = BuildConfig.GITHUB_REPO,
     val autoCheckUpdates: Boolean = true,
     val skippedUpdateId: String = "",
-    val screenshotCaptureMode: ScreenshotCaptureMode = ScreenshotCaptureMode.VIDEO_STREAM
+    val screenshotCaptureMode: ScreenshotCaptureMode = ScreenshotCaptureMode.VIDEO_STREAM,
+    val screenshotFlashEnabled: Boolean = false
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -125,6 +126,7 @@ class SettingsDataStore(private val context: Context) {
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val SKIPPED_UPDATE_ID = stringPreferencesKey("skipped_update_id")
         val SCREENSHOT_CAPTURE_MODE = stringPreferencesKey("screenshot_capture_mode")
+        val SCREENSHOT_FLASH_ENABLED = booleanPreferencesKey("screenshot_flash_enabled")
 
         // Process-kill 60s Active Call Recovery Snapshot
         val RECOV_CALL_ID = stringPreferencesKey("recov_call_id")
@@ -181,7 +183,8 @@ class SettingsDataStore(private val context: Context) {
             skippedUpdateId = prefs[Keys.SKIPPED_UPDATE_ID].orEmpty(),
             screenshotCaptureMode = prefs[Keys.SCREENSHOT_CAPTURE_MODE]?.let { raw ->
                 ScreenshotCaptureMode.entries.firstOrNull { it.name == raw }
-            } ?: ScreenshotCaptureMode.VIDEO_STREAM
+            } ?: ScreenshotCaptureMode.VIDEO_STREAM,
+            screenshotFlashEnabled = prefs[Keys.SCREENSHOT_FLASH_ENABLED] ?: false
         )
     }
 
@@ -321,5 +324,9 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setScreenshotCaptureMode(mode: ScreenshotCaptureMode) {
         context.pulseSettingsDataStore.edit { it[Keys.SCREENSHOT_CAPTURE_MODE] = mode.name }
+    }
+
+    suspend fun setScreenshotFlashEnabled(enabled: Boolean) {
+        context.pulseSettingsDataStore.edit { it[Keys.SCREENSHOT_FLASH_ENABLED] = enabled }
     }
 }

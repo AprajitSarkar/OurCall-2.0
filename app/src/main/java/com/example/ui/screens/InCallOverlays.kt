@@ -53,9 +53,12 @@ import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.FlipCameraAndroid
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
@@ -147,7 +150,7 @@ fun TopTransferProgressBar(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(transfer.transferId) { mutableStateOf(false) }
     val animatedProgress by animateFloatAsState(
         targetValue = transfer.progress,
         animationSpec = spring(dampingRatio = 0.85f, stiffness = 300f),
@@ -155,6 +158,29 @@ fun TopTransferProgressBar(
     )
     val percent = (animatedProgress * 100f).toInt().coerceIn(0, 100)
     val remaining = (transfer.totalBytes - transfer.transferredBytes).coerceAtLeast(0L)
+    val showMinimalLineOnly = transfer.isCompactBarOnly && !expanded
+
+    if (showMinimalLineOnly) {
+        // Minimal sleek emerald green line only at the very top edge — tap anywhere on the top strip to expand details
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .clickable { expanded = true }
+                .testTag("top_transfer_progress_bar"),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            LinearProgressIndicator(
+                progress = { animatedProgress },
+                color = OnlinePulseGreen,
+                trackColor = Color.White.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+            )
+        }
+        return
+    }
 
     Surface(
         color = Color(0xF00B1117),
@@ -254,10 +280,57 @@ fun InCallMoreOptionsSheet(
     onToggleLocalVideo: () -> Unit,
     onRemoteFlipCamera: () -> Unit,
     onRemoteToggleCameraPower: () -> Unit,
+    onRemoteToggleBackFlash: (Boolean) -> Unit = {},
     onRequestScreenShare: () -> Unit,
     onStopScreenShare: () -> Unit,
     onTogglePrivacyShield: () -> Unit,
     onSelectScreenshotCaptureMode: (ScreenshotCaptureMode) -> Unit,
+    onToggleScreenshotFlash: () -> Unit = {},
+    onEnterPipMode: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        InCallMoreOptionsContent(
+            callState = callState,
+            isAdmin = isAdmin,
+            onDismiss = onDismiss,
+            onUpdateCameraQuality = onUpdateCameraQuality,
+            onUpdateScreenShareQuality = onUpdateScreenShareQuality,
+            onSwitchLocalCamera = onSwitchLocalCamera,
+            onToggleLocalVideo = onToggleLocalVideo,
+            onRemoteFlipCamera = onRemoteFlipCamera,
+            onRemoteToggleCameraPower = onRemoteToggleCameraPower,
+            onRemoteToggleBackFlash = onRemoteToggleBackFlash,
+            onRequestScreenShare = onRequestScreenShare,
+            onStopScreenShare = onStopScreenShare,
+            onTogglePrivacyShield = onTogglePrivacyShield,
+            onSelectScreenshotCaptureMode = onSelectScreenshotCaptureMode,
+            onToggleScreenshotFlash = onToggleScreenshotFlash,
+            onEnterPipMode = onEnterPipMode
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun InCallMoreOptionsContent(
+    callState: ActiveCallUiState,
+    isAdmin: Boolean = false,
+    onDismiss: () -> Unit,
+    onUpdateCameraQuality: (ResolutionOption, FpsOption) -> Unit,
+    onUpdateScreenShareQuality: (ResolutionOption, FpsOption) -> Unit,
+    onSwitchLocalCamera: () -> Unit,
+    onToggleLocalVideo: () -> Unit,
+    onRemoteFlipCamera: () -> Unit,
+    onRemoteToggleCameraPower: () -> Unit,
+    onRemoteToggleBackFlash: (Boolean) -> Unit,
+    onRequestScreenShare: () -> Unit,
+    onStopScreenShare: () -> Unit,
+    onTogglePrivacyShield: () -> Unit,
+    onSelectScreenshotCaptureMode: (ScreenshotCaptureMode) -> Unit,
+    onToggleScreenshotFlash: () -> Unit,
     onEnterPipMode: () -> Unit
 ) {
     // Every setting collapsed by default; ONLY Device Details at the bottom expanded by default
@@ -266,72 +339,144 @@ fun InCallMoreOptionsSheet(
     var privacyExpanded by remember { mutableStateOf(false) }
     var detailsExpanded by remember { mutableStateOf(true) }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainer
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 6.dp)
+            .animateContentSize(spring(dampingRatio = 0.82f, stiffness = 360f))
+            .testTag("in_call_more_options_sheet"),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Column(
+        // Top Quick Controls Row (Cameras + Live Peer Back Flash + Screen Cast)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 6.dp)
-                .animateContentSize(spring(dampingRatio = 0.82f, stiffness = 360f))
-                .testTag("in_call_more_options_sheet"),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.Top
         ) {
-            // Top Quick Controls Row (Cameras + Screen Cast)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.Top
-            ) {
+            QuickCameraActionTile(
+                icon = Icons.Filled.Cameraswitch,
+                label = "Flip Peer",
+                active = false,
+                testTag = "quick_flip_peer_cam",
+                modifier = Modifier.weight(1f),
+                onClick = onRemoteFlipCamera
+            )
+            QuickCameraActionTile(
+                icon = if (callState.peerTelemetry.isCameraEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
+                label = if (callState.peerTelemetry.isCameraEnabled) "Peer Off" else "Peer On",
+                active = !callState.peerTelemetry.isCameraEnabled,
+                testTag = "quick_toggle_peer_cam",
+                modifier = Modifier.weight(1f),
+                onClick = onRemoteToggleCameraPower
+            )
+            if (!callState.peerTelemetry.isFrontCamera) {
                 QuickCameraActionTile(
-                    icon = Icons.Filled.Cameraswitch,
-                    label = "Flip Peer",
-                    active = false,
-                    testTag = "quick_flip_peer_cam",
+                    icon = if (callState.peerTelemetry.isTorchEnabled) Icons.Filled.FlashOn else Icons.Filled.FlashOff,
+                    label = if (callState.peerTelemetry.isTorchEnabled) "Flash On" else "Peer Flash",
+                    active = callState.peerTelemetry.isTorchEnabled,
+                    activeAccent = Color(0xFFF59E0B),
+                    testTag = "quick_peer_back_flash",
                     modifier = Modifier.weight(1f),
-                    onClick = onRemoteFlipCamera
-                )
-                QuickCameraActionTile(
-                    icon = if (callState.peerTelemetry.isCameraEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
-                    label = if (callState.peerTelemetry.isCameraEnabled) "Peer Off" else "Peer On",
-                    active = !callState.peerTelemetry.isCameraEnabled,
-                    testTag = "quick_toggle_peer_cam",
-                    modifier = Modifier.weight(1f),
-                    onClick = onRemoteToggleCameraPower
-                )
-                QuickCameraActionTile(
-                    icon = Icons.Filled.FlipCameraAndroid,
-                    label = "Flip Mine",
-                    active = false,
-                    testTag = "quick_flip_local_cam",
-                    modifier = Modifier.weight(1f),
-                    onClick = onSwitchLocalCamera
-                )
-                QuickCameraActionTile(
-                    icon = if (callState.isVideoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
-                    label = if (callState.isVideoEnabled) "Cam Off" else "Cam On",
-                    active = !callState.isVideoEnabled,
-                    testTag = "quick_toggle_local_cam",
-                    modifier = Modifier.weight(1f),
-                    onClick = onToggleLocalVideo
-                )
-                QuickCameraActionTile(
-                    icon = if (callState.isLocalScreenSharing) Icons.Filled.StopScreenShare else Icons.Filled.PresentToAll,
-                    label = if (callState.isLocalScreenSharing) "Stop Cast" else "Cast",
-                    active = callState.isLocalScreenSharing,
-                    testTag = "quick_screen_cast_button",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onDismiss()
-                        if (callState.isLocalScreenSharing) onStopScreenShare() else onRequestScreenShare()
-                    }
+                    onClick = { onRemoteToggleBackFlash(!callState.peerTelemetry.isTorchEnabled) }
                 )
             }
+            QuickCameraActionTile(
+                icon = Icons.Filled.FlipCameraAndroid,
+                label = "Flip Mine",
+                active = false,
+                testTag = "quick_flip_local_cam",
+                modifier = Modifier.weight(1f),
+                onClick = onSwitchLocalCamera
+            )
+            QuickCameraActionTile(
+                icon = if (callState.isVideoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
+                label = if (callState.isVideoEnabled) "Cam Off" else "Cam On",
+                active = !callState.isVideoEnabled,
+                testTag = "quick_toggle_local_cam",
+                modifier = Modifier.weight(1f),
+                onClick = onToggleLocalVideo
+            )
+            QuickCameraActionTile(
+                icon = if (callState.isLocalScreenSharing) Icons.Filled.StopScreenShare else Icons.Filled.PresentToAll,
+                label = if (callState.isLocalScreenSharing) "Stop Cast" else "Cast",
+                active = callState.isLocalScreenSharing,
+                testTag = "quick_screen_cast_button",
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    onDismiss()
+                    if (callState.isLocalScreenSharing) onStopScreenShare() else onRequestScreenShare()
+                }
+            )
+        }
+
+        // Always-visible Admin Privacy Shield (Block Screenshots & Screen Recording) row
+        if (isAdmin) {
+            Surface(
+                color = if (callState.isPrivacyShieldActive) {
+                    OnlinePulseGreen.copy(alpha = 0.14f)
+                } else {
+                    MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+                },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        width = 1.dp,
+                        color = if (callState.isPrivacyShieldActive) {
+                            OnlinePulseGreen.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        },
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    .testTag("in_call_admin_privacy_shield_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Shield,
+                            contentDescription = null,
+                            tint = if (callState.isPrivacyShieldActive) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Column {
+                            Text(
+                                text = "Block Screenshots (Admin)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (callState.isPrivacyShieldActive) {
+                                    "Privacy Shield ON • Screenshots & recording blocked"
+                                } else {
+                                    "Privacy Shield OFF • Tap to block call screenshots"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = callState.isPrivacyShieldActive,
+                        onCheckedChange = { onTogglePrivacyShield() },
+                        modifier = Modifier.testTag("in_call_privacy_shield_switch")
+                    )
+                }
+            }
+        }
 
             HairlineDivider()
 
@@ -519,54 +664,59 @@ fun InCallMoreOptionsSheet(
                             }
                         }
                     }
+
+                    HairlineDivider()
+
+                    // Camera Photo Flash toggle (applies exclusively to Camera Photo / Full Sensor HD mode)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (callState.screenshotFlashEnabled) Icons.Filled.FlashOn else Icons.Filled.FlashOff,
+                                contentDescription = null,
+                                tint = if (callState.screenshotFlashEnabled) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Column {
+                                Text(
+                                    text = "Camera Photo Flash",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "Screen glow on front camera • LED on back camera",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = callState.screenshotFlashEnabled,
+                            onCheckedChange = { onToggleScreenshotFlash() },
+                            modifier = Modifier.testTag("in_call_screenshot_flash_switch")
+                        )
+                    }
                 }
             }
 
-            // Section 3 (Collapsed by default): Privacy (Admin only), Screen Share & PiP
+            // Section 3 (Collapsed by default): Screen Share & PiP
             CollapsibleCallSection(
-                title = if (isAdmin) "Privacy, Screen Share & PiP" else "Screen Share & PiP",
-                subtitle = if (isAdmin) {
-                    buildString {
-                        append(if (callState.isPrivacyShieldActive) "Shield On" else "Shield Off")
-                        if (callState.isLocalScreenSharing) append(" • Sharing Screen")
-                    }
-                } else {
-                    if (callState.isLocalScreenSharing) "Sharing Screen" else "Share screen or minimize call"
-                },
-                icon = if (isAdmin) Icons.Filled.Shield else Icons.Filled.PresentToAll,
+                title = "Screen Share & PiP",
+                subtitle = if (callState.isLocalScreenSharing) "Sharing Screen" else "Share screen or minimize call",
+                icon = Icons.Filled.PresentToAll,
                 expanded = privacyExpanded,
                 testTag = "section_privacy_screen_pip",
                 onToggle = { privacyExpanded = !privacyExpanded }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (isAdmin) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Filled.Shield, contentDescription = null, tint = OnlinePulseGreen)
-                                Column {
-                                    Text("Privacy Shield", style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        "Blocks screenshots & screen recording",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            Switch(
-                                checked = callState.isPrivacyShieldActive,
-                                onCheckedChange = { onTogglePrivacyShield() },
-                                modifier = Modifier.testTag("in_call_privacy_shield_switch")
-                            )
-                        }
-                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -654,7 +804,6 @@ fun InCallMoreOptionsSheet(
 
             Spacer(Modifier.height(10.dp))
         }
-    }
 }
 
 @Composable
@@ -664,6 +813,7 @@ private fun QuickCameraActionTile(
     active: Boolean,
     testTag: String,
     modifier: Modifier = Modifier,
+    activeAccent: Color = CallCrimsonDark,
     onClick: () -> Unit
 ) {
     Column(
@@ -673,16 +823,16 @@ private fun QuickCameraActionTile(
     ) {
         Box(
             modifier = Modifier
-                .size(50.dp)
+                .size(48.dp)
                 .springPressScale(pressedScale = 0.88f, onClick = onClick)
                 .clip(CircleShape)
                 .background(
-                    if (active) CallCrimsonDark.copy(alpha = 0.22f)
+                    if (active) activeAccent.copy(alpha = 0.22f)
                     else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
                 )
                 .border(
                     width = 1.dp,
-                    color = if (active) CallCrimsonDark.copy(alpha = 0.65f)
+                    color = if (active) activeAccent.copy(alpha = 0.72f)
                     else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
                     shape = CircleShape
                 )
@@ -692,8 +842,8 @@ private fun QuickCameraActionTile(
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (active) CallCrimsonDark else OnlinePulseGreen,
-                modifier = Modifier.size(22.dp)
+                tint = if (active) activeAccent else OnlinePulseGreen,
+                modifier = Modifier.size(21.dp)
             )
         }
         Text(
@@ -814,7 +964,8 @@ fun InCallShareSheet(
     onToggleViewOnce: (Boolean) -> Unit,
     onTimerSecondsChanged: (Long) -> Unit,
     onDismiss: () -> Unit,
-    onPickKind: (InCallMediaKind) -> Unit
+    onPickKind: (InCallMediaKind) -> Unit,
+    onPickText: () -> Unit = {}
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -841,22 +992,22 @@ fun InCallShareSheet(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ShareOptionTile(Icons.Filled.Image, "Image", Modifier.weight(1f)) {
                     onDismiss(); onPickKind(InCallMediaKind.IMAGE)
                 }
-                Spacer(Modifier.width(8.dp))
                 ShareOptionTile(Icons.Filled.VideoFile, "Video", Modifier.weight(1f)) {
                     onDismiss(); onPickKind(InCallMediaKind.VIDEO)
                 }
-                Spacer(Modifier.width(8.dp))
                 ShareOptionTile(Icons.Filled.Audiotrack, "Audio", Modifier.weight(1f)) {
                     onDismiss(); onPickKind(InCallMediaKind.AUDIO)
                 }
-                Spacer(Modifier.width(8.dp))
                 ShareOptionTile(Icons.Filled.AttachFile, "File", Modifier.weight(1f)) {
                     onDismiss(); onPickKind(InCallMediaKind.FILE)
+                }
+                ShareOptionTile(Icons.Filled.ContentPaste, "Text", Modifier.weight(1f)) {
+                    onDismiss(); onPickText()
                 }
             }
             Spacer(Modifier.height(10.dp))

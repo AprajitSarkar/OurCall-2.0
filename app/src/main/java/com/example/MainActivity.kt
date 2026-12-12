@@ -193,6 +193,7 @@ class MainActivity : ComponentActivity() {
         maxRefreshRateHz = HighRefreshRateHelper.enableMaxRefreshRate(this)
         hideSystemStatusBar()
         applyKeepScreenOn(keepScreenOnActive)
+        (application as? PulseCallApp)?.localSignaling?.onAppForegrounded()
         (application as? PulseCallApp)?.updateManager?.checkIfStale()
     }
 
@@ -825,17 +826,24 @@ private fun OurCallRoot(
                 onScreenShareAudioVolumeChange = viewModel.callCoordinator::setScreenShareAudioVolume,
                 onRequestScreenShare = { requestScreenShareConsent() },
                 onStopScreenShare = viewModel.callCoordinator::stopScreenShare,
-                onTakeRemoteScreenshot = { onDone ->
-                    viewModel.callCoordinator.captureRemoteCameraScreenshot(onDone)
+                onTakeRemoteScreenshot = { modeOverride, onDone ->
+                    viewModel.callCoordinator.captureRemoteCameraScreenshot(
+                        modeOverride = modeOverride,
+                        onCompleted = onDone
+                    )
                 },
+                onToggleScreenshotFlash = viewModel.callCoordinator::toggleScreenshotFlash,
                 onUpdateCameraQuality = viewModel.callCoordinator::updateCameraQuality,
                 onUpdateScreenShareQuality = viewModel.callCoordinator::updateScreenShareQuality,
                 onRemoteFlipCamera = viewModel.callCoordinator::sendRemoteFlipCamera,
                 onRemoteToggleCameraPower = viewModel.callCoordinator::sendRemoteToggleCameraPower,
+                onRemoteToggleMic = viewModel.callCoordinator::sendRemoteToggleMic,
+                onRemoteToggleBackFlash = viewModel.callCoordinator::sendRemoteSetBackFlash,
                 onTogglePrivacyShield = viewModel.callCoordinator::togglePrivacyShield,
                 onSelectScreenshotCaptureMode = viewModel.callCoordinator::setScreenshotCaptureMode,
                 onEnterPipMode = onEnterPipMode,
                 onShareInCallMedia = viewModel.callCoordinator::shareInCallMedia,
+                onShareInCallText = viewModel.callCoordinator::shareInCallText,
                 onAcceptFileOffer = viewModel.callCoordinator::acceptPendingFileOffer,
                 onDeclineFileOffer = viewModel.callCoordinator::declinePendingFileOffer,
                 onCancelInCallTransfer = viewModel.callCoordinator::cancelInCallTransfer,
@@ -973,12 +981,15 @@ private fun OurCallRoot(
             )
         }
 
-        // Modern Dark Glassmorphic Floating Toast Overlay (rendered above all screens including ActiveCallScreen)
+        // Modern Dark Glassmorphic Floating Toast Overlay (bottom above controls during active calls, top elsewhere)
         if (!isInPipMode) {
             ModernFloatingToastHost(
                 toast = activeToast,
                 onDismiss = { clearModernToast() },
-                modifier = Modifier.align(Alignment.TopCenter)
+                anchorBottom = shouldShowFullCallScreen,
+                modifier = Modifier.align(
+                    if (shouldShowFullCallScreen) Alignment.BottomCenter else Alignment.TopCenter
+                )
             )
         }
     }

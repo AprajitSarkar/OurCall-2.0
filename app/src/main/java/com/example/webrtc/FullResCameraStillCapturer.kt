@@ -45,6 +45,7 @@ object FullResCameraStillCapturer {
     suspend fun captureJpegBytes(
         context: Context,
         cameraId: String,
+        useFlash: Boolean = false,
         timeoutMs: Long = 6_500L
     ): ByteArray? {
         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
@@ -73,10 +74,12 @@ object FullResCameraStillCapturer {
             ?: IntArray(0)
         val supportedEdgeModes = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
             ?: IntArray(0)
+        val hasHardwareFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        val activeFlashTorch = useFlash && hasHardwareFlash
 
         Log.d(
             TAG,
-            "Capturing full-sensor photo on cam=$cameraId size=${stillSize.width}x${stillSize.height} orient=$jpegOrientation"
+            "Capturing full-sensor photo on cam=$cameraId size=${stillSize.width}x${stillSize.height} orient=$jpegOrientation flash=$activeFlashTorch"
         )
 
         val thread = HandlerThread("OurCallStillCam_${System.nanoTime()}").apply { start() }
@@ -197,6 +200,9 @@ object FullResCameraStillCapturer {
                         set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                        if (activeFlashTorch) {
+                            set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                        }
                         if (supportedAfModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                         } else if (supportedAfModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
@@ -229,6 +235,9 @@ object FullResCameraStillCapturer {
                 set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                if (activeFlashTorch) {
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                }
                 if (supportedAfModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 }

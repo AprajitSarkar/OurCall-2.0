@@ -8,10 +8,19 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
+import android.os.Handler
 import android.util.Log
+import android.util.Range
+import android.view.Surface
 import com.example.crypto.CryptoManager
 import com.example.data.local.FpsOption
 import com.example.data.local.ResolutionOption
@@ -169,6 +178,9 @@ class WebRtcCallEngine(private val context: Context) {
 
     private val _isFrontCamera = MutableStateFlow(true)
     val isFrontCamera: StateFlow<Boolean> = _isFrontCamera.asStateFlow()
+
+    private val _isBackTorchEnabled = MutableStateFlow(false)
+    val isBackTorchEnabled: StateFlow<Boolean> = _isBackTorchEnabled.asStateFlow()
 
     private val _isScreenSharing = MutableStateFlow(false)
     val isScreenSharing: StateFlow<Boolean> = _isScreenSharing.asStateFlow()
@@ -996,6 +1008,9 @@ class WebRtcCallEngine(private val context: Context) {
             override fun onCameraSwitchDone(isFront: Boolean) {
                 currentIsFrontCamera = isFront
                 _isFrontCamera.value = isFront
+                if (isFront) {
+                    _isBackTorchEnabled.value = false
+                }
                 // Re-apply the call's locked resolution & FPS on the newly active camera lens!
                 try {
                     val enumerator = Camera2Enumerator(context.applicationContext)
@@ -1027,6 +1042,129 @@ class WebRtcCallEngine(private val context: Context) {
                 Log.w(TAG, "Camera switch error: $errorDescription")
             }
         })
+    }
+
+    /**
+     * Toggles the rear camera hardware LED torch live during an active WebRTC video call.
+     * Automatically ignored when the front camera is active.
+     */
+    fun setBackCameraTorch(enabled: Boolean): Boolean {
+        if (currentIsFrontCamera) {
+            _isBackTorchEnabled.value = false
+            return false
+        }
+        val camId = activeCameraId ?: run {
+            try {
+                val enumerator = Camera2Enumerator(context.applicationContext)
+                enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (camId != null) {
+            try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                val chars = cm?.getCameraCharacteristics(camId)
+                if (chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) != true) {
+                    _isBackTorchEnabled.value = false
+                    return false
+                }
+            } catch (_: Exception) {}
+        }
+
+        val appliedViaSession = applyTorchToActiveCamera2Session(enabled)
+        if (appliedViaSession) {
+            _isBackTorchEnabled.value = enabled
+            return true
+        }
+
+        // Fallback if Camera2Session wasn't open yet
+        if (camId != null) {
+            try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                cm?.setTorchMode(camId, enabled)
+                _isBackTorchEnabled.value = enabled
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "Fallback setTorchMode($enabled) failed: ${e.message}")
+            }
+        }
+        if (!enabled) _isBackTorchEnabled.value = false
+        return false
+    }
+
+    private fun findDeclaredField(targetClass: Class<*>, name: String): java.lang.reflect.Field? {
+        var cls: Class<*>? = targetClass
+        while (cls != null) {
+            try {
+                return cls.getDeclaredField(name).apply { isAccessible = true }
+            } catch (_: NoSuchFieldException) {
+                cls = cls.superclass
+            }
+        }
+        return null
+    }
+
+    private fun applyTorchToActiveCamera2Session(enabled: Boolean): Boolean {
+        val capturer = cameraCapturer ?: return false
+        return try {
+            val sessionField = findDeclaredField(capturer.javaClass, "currentSession") ?: return false
+            val session = sessionField.get(capturer) ?: return false
+            val sessionClass = session.javaClass
+
+            val cameraDevice = findDeclaredField(sessionClass, "cameraDevice")?.get(session) as? CameraDevice
+                ?: return false
+            val captureSession = findDeclaredField(sessionClass, "captureSession")?.get(session) as? CameraCaptureSession
+                ?: return false
+            val surface = findDeclaredField(sessionClass, "surface")?.get(session) as? Surface
+                ?: return false
+            val handler = findDeclaredField(sessionClass, "cameraThreadHandler")?.get(session) as? Handler
+
+            // Preserve active FPS range if available on Camera2Session
+            val fpsRange: Range<Int>? = try {
+                val captureFormat = findDeclaredField(sessionClass, "captureFormat")?.get(session)
+                val fpsUnitFactor = (findDeclaredField(sessionClass, "fpsUnitFactor")?.get(session) as? Int)
+                    ?.coerceAtLeast(1) ?: 1000
+                val framerateObj = captureFormat?.javaClass?.getField("framerate")?.get(captureFormat)
+                val minFps = framerateObj?.javaClass?.getField("min")?.getInt(framerateObj) ?: 0
+                val maxFps = framerateObj?.javaClass?.getField("max")?.getInt(framerateObj) ?: 0
+                if (minFps > 0 && maxFps >= minFps) {
+                    Range(minFps / fpsUnitFactor, maxFps / fpsUnitFactor)
+                } else null
+            } catch (_: Exception) {
+                null
+            }
+
+            val applyBlock = Runnable {
+                try {
+                    val builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        addTarget(surface)
+                        set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                        if (fpsRange != null) {
+                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                        }
+                        set(
+                            CaptureRequest.FLASH_MODE,
+                            if (enabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                        )
+                    }
+                    captureSession.setRepeatingRequest(builder.build(), null, handler)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Camera2Session repeating torch update failed: ${e.message}")
+                }
+            }
+            if (handler != null) {
+                handler.post(applyBlock)
+            } else {
+                applyBlock.run()
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to access Camera2Session for torch: ${e.message}")
+            false
+        }
     }
 
     // --- Per-Instance Safe Sink Registration (fixes PiP black-screen onDispose race!) ---
@@ -1095,7 +1233,7 @@ class WebRtcCallEngine(private val context: Context) {
      * (keeping the audio call, PeerConnection, and DataChannel 100% live), then immediately resumes
      * live video streaming. Falls back to [captureLocalCameraFrame] if hardware capture is unavailable.
      */
-    suspend fun captureFullResHardwareCameraJpeg(): ByteArray? = hdStillCaptureMutex.withLock {
+    suspend fun captureFullResHardwareCameraJpeg(useFlash: Boolean = false): ByteArray? = hdStillCaptureMutex.withLock {
         val track = cameraVideoTrack ?: return@withLock null
         if (!track.enabled()) return@withLock null
 
@@ -1113,6 +1251,8 @@ class WebRtcCallEngine(private val context: Context) {
         val capturer = cameraCapturer
         val profile = lastCameraProfile
         val tokenBefore = sessionSeq.get()
+        val restoreBackTorch = _isBackTorchEnabled.value && !currentIsFrontCamera
+        val effectiveRearFlash = (useFlash || restoreBackTorch) && !currentIsFrontCamera
 
         if (resolvedCameraId != null && capturer != null) {
             var hardwareBytes: ByteArray? = null
@@ -1131,6 +1271,7 @@ class WebRtcCallEngine(private val context: Context) {
                         FullResCameraStillCapturer.captureJpegBytes(
                             context = context.applicationContext,
                             cameraId = resolvedCameraId,
+                            useFlash = effectiveRearFlash,
                             timeoutMs = 6_500L
                         )
                     }
@@ -1155,6 +1296,10 @@ class WebRtcCallEngine(private val context: Context) {
                                 Log.e(TAG, "Camera resume fallback failed: ${fallbackErr.message}")
                             }
                         }
+                    }
+                    if (restoreBackTorch && !currentIsFrontCamera) {
+                        delay(260L)
+                        setBackCameraTorch(true)
                     }
                 }
             }
@@ -1349,6 +1494,7 @@ class WebRtcCallEngine(private val context: Context) {
             // discard
         }
 
+        _isBackTorchEnabled.value = false
         systemAudioMixer.stop()
 
         localCameraSinks.forEach { sink ->

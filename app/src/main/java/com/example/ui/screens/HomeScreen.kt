@@ -965,8 +965,22 @@ private fun PeerRow(
                         modifier = Modifier.weight(1f)
                     )
                 } else {
+                    val isPendingOfflinePair = !isOnline &&
+                        friend.pairingSource == com.example.p2p.LocalNetworkSignaling.PENDING_OFFLINE_PAIR_SOURCE
+                    if (isPendingOfflinePair) {
+                        Icon(
+                            imageVector = Icons.Filled.Schedule,
+                            contentDescription = "Pending online pairing",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                     Text(
-                        text = if (isOnline) "Online • Tap to chat" else "Last seen ${timeFormatter.format(Date(friend.lastSeenAt))}",
+                        text = when {
+                            isOnline -> "Online • Tap to chat"
+                            isPendingOfflinePair -> "Waiting for online to pair"
+                            else -> "Last seen ${timeFormatter.format(Date(friend.lastSeenAt))}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (isOnline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

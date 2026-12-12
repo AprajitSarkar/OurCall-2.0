@@ -19,6 +19,7 @@ import com.example.data.local.CallType
 import com.example.data.local.ChatDeliveryStatus
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatMessageType
+import com.example.data.local.FriendEntity
 import com.example.data.local.LocalProfileEntity
 import com.example.diagnostics.AppDiagnosticsLogger
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -71,6 +72,8 @@ class LocalNetworkSignaling(
 ) {
     companion object {
         const val RELAY_HOST = "relay"
+        const val PENDING_OFFLINE_PAIR_SOURCE = "Pending online sync"
+        const val PENDING_RECOVERY_PAIR_SOURCE = "Restoring when online"
         private const val TAG = "LocalNetSignaling"
         private const val SERVICE_TYPE = "_pulsecall._tcp."
         private const val UDP_DISCOVERY_PORT = 45991
@@ -222,13 +225,25 @@ class LocalNetworkSignaling(
             onChannelOpened = { peerDeviceId ->
                 flushPendingForPeer(peerDeviceId)
                 syncMyAvatarToPeer(peerDeviceId)
+                scope.launch {
+                    val friend = repository.getFriendByDeviceId(peerDeviceId)
+                    if (peerDeviceId in pendingRecoveryPeers ||
+                        friend?.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                    ) {
+                        sendRecoveryBundleToPeer(peerDeviceId)
+                    }
+                }
             }
         )
     }
 
     private val rtdbOnlinePeers = ConcurrentHashMap<String, Boolean>()
     private val ackedPairPeers = ConcurrentHashMap.newKeySet<String>()
+    private val pendingRecoveryPeers = ConcurrentHashMap.newKeySet<String>()
+    private val activeRecoveryPushPeers = ConcurrentHashMap.newKeySet<String>()
+    private val lastPairSyncSentAt = ConcurrentHashMap<String, Long>()
     private var friendsPresenceJob: Job? = null
+    private var onlineSyncLoopJob: Job? = null
 
     val isAdmin: StateFlow<Boolean>
         get() = internetRelay.isAdmin
@@ -313,12 +328,24 @@ class LocalNetworkSignaling(
         )
     }
 
+    fun syncIdentityNow(profile: LocalProfileEntity) {
+        runCatching {
+            internetRelay.startIdentityObservation(
+                rawUsername = profile.username,
+                deviceId = profile.deviceId,
+                publicKeyBase64 = profile.publicKeyBase64,
+                pairCode = _myPairCode.value
+            )
+        }
+    }
+
     fun startIfReady() {
-        if (isRunning) return
         scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            syncIdentityNow(profile)
+            if (isRunning) return@launch
             startMutex.withLock {
                 if (isRunning) return@withLock
-                val profile = repository.getProfileOnce() ?: return@withLock
                 val settings = repository.settingsFlow.first()
                 startServerAndDiscovery(profile, settings.publicDiscoverable)
             }
@@ -333,6 +360,7 @@ class LocalNetworkSignaling(
                 if (!isRunning) {
                     startServerAndDiscovery(profile, settings.publicDiscoverable)
                 } else {
+                    syncIdentityNow(profile)
                     unregisterNsd()
                     registerNsdService(profile, settings.publicDiscoverable)
                     sendSingleUdpBeacon(profile, settings.publicDiscoverable)
@@ -378,13 +406,68 @@ class LocalNetworkSignaling(
             runCatching { startFriendsPresenceSync() }
             runCatching { sendSingleUdpBeacon(profile, settings.publicDiscoverable) }
             runCatching { pingKnownFriends(profile) }
-            // Flush any queued chats/files and sync latest profile picture to friends who are online
+            // Flush any queued chats/files, pending offline pairs, recovery bundles, and avatars
             val friends = repository.getFriendsOnce()
             val onlineIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys).toSet()
             friends.forEach { friend ->
                 if (friend.friendDeviceId in onlineIds || friend.friendDeviceId == activeOpenChatPeerId) {
+                    if (friend.pairingSource == PENDING_OFFLINE_PAIR_SOURCE ||
+                        friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                    ) {
+                        sendPairHandshakeToFriend(profile, friend, force = true)
+                    }
+                    if (friend.friendDeviceId in pendingRecoveryPeers ||
+                        friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                    ) {
+                        sendRecoveryBundleToPeer(friend.friendDeviceId)
+                    }
                     flushPendingForPeer(friend.friendDeviceId)
                     syncMyAvatarToPeer(friend.friendDeviceId)
+                }
+            }
+        }
+    }
+
+    /**
+     * Called when MainActivity resumes so real-time database presence immediately flips back
+     * to online=true and any pending offline pairings, recoveries, or queued messages flush now.
+     */
+    fun onAppForegrounded() {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            if (!isRunning) {
+                val settings = repository.settingsFlow.first()
+                startMutex.withLock {
+                    if (!isRunning) {
+                        startServerAndDiscovery(profile, settings.publicDiscoverable)
+                    }
+                }
+                return@launch
+            }
+            syncIdentityNow(profile)
+            runCatching { internetRelay.ensureOnlineNow() }
+            runCatching {
+                val friends = repository.getFriendsOnce()
+                val onlineIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys).toSet()
+                friends.forEach { friend ->
+                    if (friend.friendDeviceId in onlineIds) {
+                        if (friend.pairingSource == PENDING_OFFLINE_PAIR_SOURCE ||
+                            friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                        ) {
+                            sendPairHandshakeToFriend(profile, friend)
+                        }
+                        if (friend.friendDeviceId in pendingRecoveryPeers ||
+                            friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                        ) {
+                            sendRecoveryBundleToPeer(friend.friendDeviceId)
+                        }
+                    }
+                }
+                val pendingPeers = repository.getPeersWithPendingOutgoingMessages()
+                pendingPeers.forEach { peerId ->
+                    if (peerId in onlineIds) {
+                        flushPendingForPeer(peerId)
+                    }
                 }
             }
         }
@@ -396,7 +479,12 @@ class LocalNetworkSignaling(
         _isLocalActive.value = false
         friendsPresenceJob?.cancel()
         friendsPresenceJob = null
+        onlineSyncLoopJob?.cancel()
+        onlineSyncLoopJob = null
         rtdbOnlinePeers.clear()
+        pendingRecoveryPeers.clear()
+        activeRecoveryPushPeers.clear()
+        lastPairSyncSentAt.clear()
         p2pDataTransport.stopAll()
         internetRelay.stopAll()
         unregisterNsd()
@@ -465,11 +553,130 @@ class LocalNetworkSignaling(
                 )
             }
             runCatching { startFriendsPresenceSync() }
+            runCatching { startOnlinePendingSyncLoop() }
             runCatching { pingKnownFriends(profile) }
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to start local signaling", t)
             AppDiagnosticsLogger.logError("LocalNetwork", "Failed starting LAN signaling server", t)
             _isLocalActive.value = false
+        }
+    }
+
+    private fun startOnlinePendingSyncLoop() {
+        onlineSyncLoopJob?.cancel()
+        onlineSyncLoopJob = scope.launch {
+            while (isRunning) {
+                delay(8_000L)
+                try {
+                    val profile = repository.getProfileOnce() ?: continue
+                    val onlineIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys).toSet()
+                    if (onlineIds.isEmpty()) continue
+
+                    val friends = repository.getFriendsOnce()
+                    friends.forEach { friend ->
+                        val peerId = friend.friendDeviceId
+                        if (peerId !in onlineIds) return@forEach
+                        if (friend.pairingSource == PENDING_OFFLINE_PAIR_SOURCE ||
+                            friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                        ) {
+                            sendPairHandshakeToFriend(profile, friend)
+                        }
+                        if (peerId in pendingRecoveryPeers ||
+                            friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                        ) {
+                            sendRecoveryBundleToPeer(peerId)
+                        }
+                    }
+
+                    val pendingPeers = repository.getPeersWithPendingOutgoingMessages()
+                    pendingPeers.forEach { peerId ->
+                        if (peerId in onlineIds) {
+                            flushPendingForPeer(peerId)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private suspend fun sendPairHandshakeToFriend(
+        profile: LocalProfileEntity,
+        friend: FriendEntity,
+        force: Boolean = false
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        val last = lastPairSyncSentAt[friend.friendDeviceId] ?: 0L
+        if (!force && now - last < 6_000L) return false
+        lastPairSyncSentAt[friend.friendDeviceId] = now
+
+        val settings = repository.settingsFlow.first()
+        val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+        val target = resolvePeerTarget(friend.friendDeviceId)
+        val host = target?.first ?: friend.lastHostAddress.orEmpty().ifBlank { RELAY_HOST }
+        val port = target?.second ?: friend.lastPort
+        return sendSignedEnvelope(
+            host = host,
+            port = port,
+            type = SignalType.PAIR_HANDSHAKE,
+            profile = profile,
+            extra = JSONObject().apply {
+                put("listenPort", localPort)
+                put("targetCode", _discoveredPeers.value[friend.friendDeviceId]?.pairCode.orEmpty())
+                put("appVersion", BuildConfig.VERSION_NAME)
+                put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                put("githubRepo", repoSlug)
+                put("retryNonce", UUID.randomUUID().toString().take(8))
+            },
+            targetDeviceId = friend.friendDeviceId,
+            preferRelayAlso = true
+        )
+    }
+
+    private fun sendRecoveryBundleToPeer(peerDeviceId: String) {
+        if (!activeRecoveryPushPeers.add(peerDeviceId)) return
+        scope.launch {
+            try {
+                val profile = repository.getProfileOnce() ?: return@launch
+                val friend = repository.getFriendByDeviceId(peerDeviceId) ?: return@launch
+                if (friend.publicKeyBase64.isBlank()) return@launch
+                val rawBundle = repository.buildRecoveryBundleIfMatched(
+                    probeDeviceId = peerDeviceId,
+                    probeUsername = friend.username,
+                    probeNewPublicKey = friend.publicKeyBase64
+                ) ?: return@launch
+                val target = resolvePeerTarget(peerDeviceId) ?: Triple(RELAY_HOST, 0, friend.publicKeyBase64)
+                val encryptedBundle = CryptoManager.encryptForPeer(
+                    myPrivateKeyBase64 = profile.privateKeyBase64,
+                    peerPublicKeyBase64 = friend.publicKeyBase64,
+                    plaintext = rawBundle,
+                    aad = "pulsecall-recovery"
+                )
+                // Delivered strictly phone-to-phone (LAN TCP or WebRTC P2P DataChannel — NEVER Firebase RTDB)
+                val sent = sendSignedEnvelope(
+                    host = target.first,
+                    port = target.second,
+                    type = SignalType.RECOVERY_BUNDLE,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("ciphertext", encryptedBundle)
+                        put("listenPort", localPort)
+                    },
+                    targetDeviceId = peerDeviceId,
+                    preferRelayAlso = false
+                )
+                if (sent) {
+                    pendingRecoveryPeers.remove(peerDeviceId)
+                    if (friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE) {
+                        repository.updateFriendPairingSource(peerDeviceId, "Paired E2EE")
+                    }
+                    syncMyAvatarToPeer(peerDeviceId, force = true)
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Recovery bundle push to $peerDeviceId deferred: ${e.message}")
+            } finally {
+                activeRecoveryPushPeers.remove(peerDeviceId)
+            }
         }
     }
 
@@ -490,14 +697,33 @@ class LocalNetworkSignaling(
         if (record.lastSeen > 0L) {
             repository.updateFriendLastSeen(record.deviceId, record.lastSeen)
         }
+
+        // Detect when an existing friend reinstalled on the SAME deviceId (new identity keypair):
+        // update pinned key automatically and schedule mutual re-pair + encrypted P2P recovery bundle.
+        val keyChanged = record.publicKeyBase64.isNotBlank() &&
+            existingFriend.publicKeyBase64.isNotBlank() &&
+            record.publicKeyBase64 != existingFriend.publicKeyBase64
+        if (keyChanged) {
+            repository.updateFriendPublicKey(record.deviceId, record.publicKeyBase64)
+            repository.updateFriendPairingSource(record.deviceId, PENDING_RECOVERY_PAIR_SOURCE)
+            pendingRecoveryPeers.add(record.deviceId)
+            p2pDataTransport.closePeer(record.deviceId)
+        }
+
+        val updatedFriend = if (keyChanged) {
+            repository.getFriendByDeviceId(record.deviceId) ?: existingFriend
+        } else {
+            existingFriend
+        }
+
         if (record.online) {
             rtdbOnlinePeers[record.deviceId] = true
             val current = _discoveredPeers.value[record.deviceId]
-            val pubKey = existingFriend.publicKeyBase64.ifBlank { record.publicKeyBase64 }
-            if (current == null || current.hostAddress == RELAY_HOST) {
+            val pubKey = record.publicKeyBase64.ifBlank { updatedFriend.publicKeyBase64 }
+            if (current == null || current.hostAddress == RELAY_HOST || keyChanged) {
                 recordDiscoveredPeer(
                     deviceId = record.deviceId,
-                    username = existingFriend.username.ifBlank { record.username },
+                    username = updatedFriend.username.ifBlank { record.username },
                     publicKey = pubKey,
                     host = current?.hostAddress ?: RELAY_HOST,
                     port = current?.port ?: 0,
@@ -505,8 +731,35 @@ class LocalNetworkSignaling(
                     pairCode = record.pairCode
                 )
             }
-            if (activeOpenChatPeerId == record.deviceId && (current == null || current.hostAddress == RELAY_HOST)) {
+
+            val needsPairSync = updatedFriend.pairingSource == PENDING_OFFLINE_PAIR_SOURCE ||
+                updatedFriend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE ||
+                keyChanged ||
+                record.deviceId in pendingRecoveryPeers
+            if (needsPairSync) {
+                val myProfile = repository.getProfileOnce()
+                if (myProfile != null) {
+                    sendPairHandshakeToFriend(myProfile, updatedFriend, force = true)
+                }
+            }
+
+            val needsRecovery = record.deviceId in pendingRecoveryPeers ||
+                updatedFriend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+            if (needsRecovery) {
+                scope.launch {
+                    delay(1_200L)
+                    sendRecoveryBundleToPeer(record.deviceId)
+                }
+            }
+
+            val hasPendingMessages = repository.getPendingOutgoingMessagesForPeer(record.deviceId).isNotEmpty()
+            if ((activeOpenChatPeerId == record.deviceId || hasPendingMessages || needsRecovery) &&
+                (current == null || current.hostAddress == RELAY_HOST || keyChanged)
+            ) {
                 p2pDataTransport.ensureConnectedAsync(record.deviceId)
+            }
+            if (hasPendingMessages) {
+                flushPendingForPeer(record.deviceId)
             }
         } else {
             rtdbOnlinePeers.remove(record.deviceId)
@@ -1006,13 +1259,14 @@ class LocalNetworkSignaling(
     ) {
         ackedPairPeers.remove(targetDeviceId)
 
+        val storedSource = if (peerCurrentlyOnline) pairingSource else PENDING_OFFLINE_PAIR_SOURCE
         repository.upsertFriend(
             friendDeviceId = targetDeviceId,
             username = targetUsername,
             peerPublicKeyBase64 = targetPublicKey,
             hostAddress = targetHost,
             port = targetPort,
-            pairingSource = pairingSource
+            pairingSource = storedSource
         )
         if (peerLastSeen > 0L) {
             repository.updateFriendLastSeen(targetDeviceId, peerLastSeen)
@@ -1038,42 +1292,51 @@ class LocalNetworkSignaling(
             put("githubRepo", repoSlug)
         }
 
-        val delivered = sendSignedEnvelope(
-            host = targetHost,
-            port = targetPort,
-            type = SignalType.PAIR_HANDSHAKE,
-            profile = profile,
-            extra = handshakeExtra,
-            targetDeviceId = targetDeviceId,
-            preferRelayAlso = true
-        )
-
-        if (delivered) {
-            val statusMsg = if (peerCurrentlyOnline) {
-                "Paired with @$targetUsername! Syncing both devices…"
-            } else {
-                "Added @$targetUsername — they'll pair automatically when online."
-            }
-            _toastEvents.tryEmit(statusMsg)
+        val delivered = if (peerCurrentlyOnline) {
+            sendSignedEnvelope(
+                host = targetHost,
+                port = targetPort,
+                type = SignalType.PAIR_HANDSHAKE,
+                profile = profile,
+                extra = handshakeExtra,
+                targetDeviceId = targetDeviceId,
+                preferRelayAlso = true
+            )
         } else {
-            _toastEvents.tryEmit("Added @$targetUsername locally — check internet or Wi-Fi to finish sync.")
+            // Peer is currently offline — skip sending an ephemeral 12s inbox packet that would expire;
+            // handleFriendDirectoryPresence will automatically send PAIR_HANDSHAKE the instant they come online.
+            false
         }
 
-        // Safety retry after 3.5s if the remote device hasn't ACKed yet (covers brief auth/network warm-up)
-        scope.launch {
-            delay(3_500L)
-            if (targetDeviceId !in ackedPairPeers) {
-                sendSignedEnvelope(
-                    host = targetHost,
-                    port = targetPort,
-                    type = SignalType.PAIR_HANDSHAKE,
-                    profile = profile,
-                    extra = JSONObject(handshakeExtra.toString()).apply {
-                        put("retryNonce", UUID.randomUUID().toString().take(8))
-                    },
-                    targetDeviceId = targetDeviceId,
-                    preferRelayAlso = true
-                )
+        if (!peerCurrentlyOnline) {
+            _toastEvents.tryEmit("Added @$targetUsername — waiting for them to come online to sync both devices.")
+        } else if (delivered) {
+            _toastEvents.tryEmit("Paired with @$targetUsername! Syncing both devices…")
+        } else {
+            repository.updateFriendPairingSource(targetDeviceId, PENDING_OFFLINE_PAIR_SOURCE)
+            _toastEvents.tryEmit("Added @$targetUsername — will finish syncing when connected.")
+        }
+
+        if (peerCurrentlyOnline) {
+            // Safety retry after 3.5s if the remote device hasn't ACKed yet (covers brief auth/network warm-up)
+            scope.launch {
+                delay(3_500L)
+                if (targetDeviceId !in ackedPairPeers) {
+                    val retried = sendSignedEnvelope(
+                        host = targetHost,
+                        port = targetPort,
+                        type = SignalType.PAIR_HANDSHAKE,
+                        profile = profile,
+                        extra = JSONObject(handshakeExtra.toString()).apply {
+                            put("retryNonce", UUID.randomUUID().toString().take(8))
+                        },
+                        targetDeviceId = targetDeviceId,
+                        preferRelayAlso = true
+                    )
+                    if (!retried) {
+                        repository.updateFriendPairingSource(targetDeviceId, PENDING_OFFLINE_PAIR_SOURCE)
+                    }
+                }
             }
         }
     }
@@ -1557,8 +1820,14 @@ class LocalNetworkSignaling(
             try {
                 val pending = repository.getPendingOutgoingMessagesForPeer(peerDeviceId)
                 if (pending.isEmpty()) return@launch
-                val target = resolvePeerTarget(peerDeviceId) ?: return@launch
                 val profile = repository.getProfileOnce() ?: return@launch
+                val friend = repository.getFriendByDeviceId(peerDeviceId)
+                if (friend != null && friend.pairingSource == PENDING_OFFLINE_PAIR_SOURCE) {
+                    // Ensure the remote peer has us in their Friends list before opening P2P_OFFER
+                    sendPairHandshakeToFriend(profile, friend)
+                    delay(800L)
+                }
+                val target = resolvePeerTarget(peerDeviceId) ?: return@launch
 
                 for (msg in pending) {
                     if (cancelledTransfers.contains(msg.messageId)) continue
@@ -2244,7 +2513,7 @@ class LocalNetworkSignaling(
             if (senderDeviceId == myProfile.deviceId) return
 
             val outerPayload = JSONObject(outerPayloadStr)
-            val existingFriend = repository.getFriendByDeviceId(senderDeviceId)
+            var existingFriend = repository.getFriendByDeviceId(senderDeviceId)
 
             // Unwrap E2EE ENCRYPTED_ENVELOPE if present, verifying against pinned friend key & AAD
             val type: SignalType
@@ -2257,17 +2526,31 @@ class LocalNetworkSignaling(
                 val ciphertext = outerPayload.optString("ciphertext", "")
                 if (targetId != myProfile.deviceId || ciphertext.isBlank()) return
 
-                // Enforce pinned-key isolation for known friends
-                val pinnedKey = existingFriend?.publicKeyBase64?.takeIf { it.isNotBlank() }
-                if (pinnedKey != null && pinnedKey != senderPublicKey) {
-                    Log.w(TAG, "Dropped encrypted envelope: pinned key mismatch for $senderDeviceId")
-                    AppDiagnosticsLogger.logError("E2EE", "Pinned key mismatch from $senderUsername", details = "Rejected packet from $remoteHost")
-                    return
+                // Enforce pinned-key isolation for known friends, with automatic RTDB same-device
+                // key refresh when a friend legitimately reinstalled on the exact same phone.
+                var effectivePinnedKey = existingFriend?.publicKeyBase64?.takeIf { it.isNotBlank() }
+                if (effectivePinnedKey != null && effectivePinnedKey != senderPublicKey) {
+                    val verifiedDir = existingFriend?.username?.let {
+                        internetRelay.lookupPeerByUsername(it)
+                    }
+                    if (verifiedDir != null &&
+                        verifiedDir.deviceId == senderDeviceId &&
+                        verifiedDir.publicKeyBase64 == senderPublicKey
+                    ) {
+                        repository.updateFriendPublicKey(senderDeviceId, senderPublicKey)
+                        existingFriend = repository.getFriendByDeviceId(senderDeviceId)
+                        pendingRecoveryPeers.add(senderDeviceId)
+                        effectivePinnedKey = senderPublicKey
+                    } else {
+                        Log.w(TAG, "Dropped encrypted envelope: pinned key mismatch for $senderDeviceId")
+                        AppDiagnosticsLogger.logError("E2EE", "Pinned key mismatch from $senderUsername", details = "Rejected packet from $remoteHost")
+                        return
+                    }
                 }
                 val aad = "$senderDeviceId|${myProfile.deviceId}|$envelopeId"
                 val decrypted = CryptoManager.decryptFromPeer(
                     myPrivateKeyBase64 = myProfile.privateKeyBase64,
-                    peerPublicKeyBase64 = pinnedKey ?: senderPublicKey,
+                    peerPublicKeyBase64 = effectivePinnedKey ?: senderPublicKey,
                     encodedCiphertext = ciphertext,
                     aad = aad
                 ) ?: run {
@@ -2403,6 +2686,9 @@ class LocalNetworkSignaling(
 
                 SignalType.PAIR_HANDSHAKE -> {
                     val alreadyPaired = existingFriend != null
+                    val peerReinstalled = alreadyPaired &&
+                        existingFriend!!.publicKeyBase64.isNotBlank() &&
+                        existingFriend.publicKeyBase64 != senderPublicKey
                     val peerAppVersion = payload.optString("appVersion", "")
                     val peerAppVersionCode = payload.optInt("appVersionCode", 0)
                     val peerGithubRepo = payload.optString("githubRepo", "")
@@ -2412,7 +2698,7 @@ class LocalNetworkSignaling(
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
                         port = effectivePort,
-                        pairingSource = "Paired via QR / Code / @username"
+                        pairingSource = if (peerReinstalled) PENDING_RECOVERY_PAIR_SOURCE else "Paired via QR / Code / @username"
                     )
                     rtdbOnlinePeers[senderDeviceId] = true
                     recordDiscoveredPeer(
@@ -2445,6 +2731,14 @@ class LocalNetworkSignaling(
                     if (!alreadyPaired) {
                         _toastEvents.tryEmit("@$senderUsername paired with your device!")
                     }
+                    if (peerReinstalled) {
+                        pendingRecoveryPeers.add(senderDeviceId)
+                        p2pDataTransport.closePeer(senderDeviceId)
+                        scope.launch {
+                            delay(1_000L)
+                            sendRecoveryBundleToPeer(senderDeviceId)
+                        }
+                    }
                     if (remoteHost == RELAY_HOST) {
                         p2pDataTransport.ensureConnectedAsync(senderDeviceId)
                     }
@@ -2455,12 +2749,21 @@ class LocalNetworkSignaling(
                     val peerAppVersion = payload.optString("appVersion", "")
                     val peerAppVersionCode = payload.optInt("appVersionCode", 0)
                     val peerGithubRepo = payload.optString("githubRepo", "")
+                    val wasPendingOffline = existingFriend?.pairingSource == PENDING_OFFLINE_PAIR_SOURCE
+                    val needsRecovery = senderDeviceId in pendingRecoveryPeers ||
+                        existingFriend?.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
+                    val nextSource = when {
+                        needsRecovery -> PENDING_RECOVERY_PAIR_SOURCE
+                        wasPendingOffline -> "Paired via @username"
+                        else -> existingFriend?.pairingSource.orEmpty().ifBlank { "Paired via @username" }
+                    }
                     repository.upsertFriend(
                         friendDeviceId = senderDeviceId,
                         username = senderUsername,
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
-                        port = effectivePort
+                        port = effectivePort,
+                        pairingSource = nextSource
                     )
                     rtdbOnlinePeers[senderDeviceId] = true
                     recordDiscoveredPeer(
@@ -2474,10 +2777,19 @@ class LocalNetworkSignaling(
                         appVersionCode = peerAppVersionCode,
                         githubRepoSlug = peerGithubRepo
                     )
-                    _toastEvents.tryEmit("@$senderUsername is now connected on both devices!")
+                    if (wasPendingOffline || existingFriend == null) {
+                        _toastEvents.tryEmit("@$senderUsername is now connected on both devices!")
+                    }
+                    if (needsRecovery) {
+                        scope.launch {
+                            delay(600L)
+                            sendRecoveryBundleToPeer(senderDeviceId)
+                        }
+                    }
                     if (remoteHost == RELAY_HOST) {
                         p2pDataTransport.ensureConnectedAsync(senderDeviceId)
                     }
+                    flushPendingForPeer(senderDeviceId)
                 }
 
                 SignalType.P2P_OFFER -> {
@@ -2883,7 +3195,7 @@ class LocalNetworkSignaling(
                         probeUsername = senderUsername,
                         probeNewPublicKey = senderPublicKey
                     ) ?: return
-                    if (senderPort > 0) {
+                    if (senderPort > 0 || remoteHost == RELAY_HOST) {
                         val encryptedBundle = CryptoManager.encryptForPeer(
                             myPrivateKeyBase64 = myProfile.privateKeyBase64,
                             peerPublicKeyBase64 = senderPublicKey,
@@ -2892,13 +3204,15 @@ class LocalNetworkSignaling(
                         )
                         sendSignedEnvelope(
                             host = remoteHost,
-                            port = senderPort,
+                            port = effectivePort,
                             type = SignalType.RECOVERY_BUNDLE,
                             profile = myProfile,
                             extra = JSONObject().apply {
                                 put("ciphertext", encryptedBundle)
                                 put("listenPort", localPort)
-                            }
+                            },
+                            targetDeviceId = senderDeviceId,
+                            preferRelayAlso = false
                         )
                     }
                 }
@@ -2912,10 +3226,29 @@ class LocalNetworkSignaling(
                         encodedCiphertext = ciphertext,
                         aad = "pulsecall-recovery"
                     ) ?: return
-                    val restored = repository.ingestRecoveryBundle(plaintext, remoteHost, senderPort)
+                    val restored = repository.ingestRecoveryBundle(plaintext, remoteHost, effectivePort)
                     if (restored != null) {
-                        val (friendName, callCount) = restored
-                        _toastEvents.tryEmit("Recovered friendship with $friendName and $callCount call record(s)!")
+                        val (friendName, callCount, msgCount) = restored
+                        rtdbOnlinePeers[senderDeviceId] = true
+                        recordDiscoveredPeer(
+                            deviceId = senderDeviceId,
+                            username = friendName,
+                            publicKey = senderPublicKey,
+                            host = remoteHost,
+                            port = effectivePort,
+                            publicDiscoverable = true
+                        )
+                        val summary = when {
+                            msgCount > 0 && callCount > 0 ->
+                                "Restored @$friendName ($msgCount messages, $callCount calls)"
+                            msgCount > 0 ->
+                                "Restored @$friendName ($msgCount messages)"
+                            callCount > 0 ->
+                                "Restored @$friendName ($callCount calls)"
+                            else ->
+                                "Restored friendship with @$friendName"
+                        }
+                        _toastEvents.tryEmit(summary)
                     }
                 }
 

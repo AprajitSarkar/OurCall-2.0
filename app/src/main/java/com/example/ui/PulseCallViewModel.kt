@@ -181,6 +181,7 @@ class PulseCallViewModel(
         viewModelScope.launch {
             profile.collect { prof ->
                 if (prof != null) {
+                    localSignaling.syncIdentityNow(prof)
                     localSignaling.startIfReady()
                     refreshMyPairQrUri()
                 }

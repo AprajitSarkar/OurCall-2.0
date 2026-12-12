@@ -44,6 +44,9 @@ interface PulseCallDao {
     @Query("UPDATE friends SET publicKeyBase64 = :publicKey, safetyCode = :safetyCode, lastSeenAt = :seenAt WHERE friendDeviceId = :deviceId")
     suspend fun updateFriendKey(deviceId: String, publicKey: String, safetyCode: String, seenAt: Long)
 
+    @Query("UPDATE friends SET pairingSource = :pairingSource WHERE friendDeviceId = :deviceId")
+    suspend fun updateFriendPairingSource(deviceId: String, pairingSource: String)
+
     @Query("UPDATE friends SET isFavorite = :favorite WHERE friendDeviceId = :deviceId")
     suspend fun setFriendFavorite(deviceId: String, favorite: Boolean)
 
@@ -127,8 +130,14 @@ interface PulseCallDao {
     )
     suspend fun getPeersWithPendingOutgoingMessages(): List<String>
 
+    @Query("SELECT * FROM chat_messages WHERE peerDeviceId = :peerDeviceId ORDER BY createdAt ASC")
+    suspend fun getChatMessagesForPeerOnce(peerDeviceId: String): List<ChatMessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertChatMessage(message: ChatMessageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertChatMessagesIfAbsent(messages: List<ChatMessageEntity>)
 
     @Query("UPDATE chat_messages SET deliveryStatus = :status WHERE messageId = :messageId")
     suspend fun updateChatDeliveryStatus(messageId: String, status: String)

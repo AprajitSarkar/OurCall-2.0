@@ -155,6 +155,22 @@ class PulseCallRepository(
         }
     }
 
+    suspend fun updateFriendPublicKey(deviceId: String, newPublicKeyBase64: String) {
+        if (newPublicKeyBase64.isBlank()) return
+        val myProfile = dao.getProfileOnce() ?: return
+        val updatedSafety = CryptoManager.computeSafetyCode(myProfile.publicKeyBase64, newPublicKeyBase64)
+        dao.updateFriendKey(
+            deviceId = deviceId,
+            publicKey = newPublicKeyBase64,
+            safetyCode = updatedSafety,
+            seenAt = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun updateFriendPairingSource(deviceId: String, pairingSource: String) {
+        dao.updateFriendPairingSource(deviceId, pairingSource)
+    }
+
     suspend fun setFriendFavorite(deviceId: String, favorite: Boolean) {
         dao.setFriendFavorite(deviceId, favorite)
     }
@@ -352,7 +368,7 @@ class PulseCallRepository(
             )
         }
 
-        val calls = dao.getCallHistoryForFriend(probeDeviceId)
+        val calls = dao.getCallHistoryForFriend(probeDeviceId).take(120)
         val callsArray = JSONArray()
         calls.forEach { call ->
             val peerDirection = if (call.direction == CallDirection.OUTGOING.name) {
@@ -372,12 +388,49 @@ class PulseCallRepository(
             )
         }
 
+        // Bundle recent text & call-log messages so the reinstalled peer automatically restores
+        // their conversation history directly phone-to-phone (capped safely under WebRTC DC limit).
+        val allMessages = dao.getChatMessagesForPeerOnce(probeDeviceId)
+            .map { decryptMessageFromDisk(it) }
+            .filter {
+                it.messageType == ChatMessageType.TEXT.name ||
+                    it.messageType == ChatMessageType.CALL_LOG.name
+            }
+        val selectedMessages = mutableListOf<ChatMessageEntity>()
+        var approxChars = 0
+        for (msg in allMessages.asReversed()) {
+            val est = msg.textContent.length.coerceAtMost(1500) + 140
+            if (selectedMessages.size >= 200 || approxChars + est > 38_000) break
+            selectedMessages.add(msg)
+            approxChars += est
+        }
+        selectedMessages.reverse()
+
+        val messagesArray = JSONArray()
+        selectedMessages.forEach { msg ->
+            val peerIsOutgoing = !msg.isOutgoing
+            messagesArray.put(
+                JSONObject().apply {
+                    put("messageId", msg.messageId)
+                    put("senderDeviceId", if (peerIsOutgoing) probeDeviceId else myProfile.deviceId)
+                    put("isOutgoing", peerIsOutgoing)
+                    put("messageType", msg.messageType)
+                    put("textContent", msg.textContent.take(1500))
+                    put("durationSeconds", msg.durationSeconds)
+                    put("createdAt", msg.createdAt)
+                    if (!msg.callType.isNullOrBlank()) put("callType", msg.callType)
+                    put("callEndAt", msg.callEndAt)
+                }
+            )
+        }
+
         return JSONObject().apply {
             put("senderDeviceId", myProfile.deviceId)
             put("senderUsername", myProfile.username)
             put("senderPublicKey", myProfile.publicKeyBase64)
             put("addedAt", friend.addedAt)
             put("calls", callsArray)
+            put("messages", messagesArray)
         }.toString()
     }
 
@@ -385,7 +438,7 @@ class PulseCallRepository(
         bundleJson: String,
         hostAddress: String? = null,
         port: Int = 0
-    ): Pair<String, Int>? {
+    ): Triple<String, Int, Int>? {
         return try {
             val obj = JSONObject(bundleJson)
             val senderDeviceId = obj.getString("senderDeviceId")
@@ -396,7 +449,8 @@ class PulseCallRepository(
                 username = senderUsername,
                 peerPublicKeyBase64 = senderPublicKey,
                 hostAddress = hostAddress,
-                port = port
+                port = port,
+                pairingSource = "Recovered automatically"
             )
             val callsArray = obj.optJSONArray("calls") ?: JSONArray()
             val records = mutableListOf<CallRecordEntity>()
@@ -418,7 +472,33 @@ class PulseCallRepository(
             if (records.isNotEmpty()) {
                 dao.insertCallRecords(records)
             }
-            senderUsername to records.size
+
+            val messagesArray = obj.optJSONArray("messages") ?: JSONArray()
+            val restoredMessages = mutableListOf<ChatMessageEntity>()
+            for (i in 0 until messagesArray.length()) {
+                val m = messagesArray.getJSONObject(i)
+                val msgId = m.optString("messageId", "")
+                if (msgId.isBlank()) continue
+                val entity = ChatMessageEntity(
+                    messageId = msgId,
+                    peerDeviceId = senderDeviceId,
+                    senderDeviceId = m.optString("senderDeviceId", senderDeviceId),
+                    isOutgoing = m.optBoolean("isOutgoing", false),
+                    messageType = m.optString("messageType", ChatMessageType.TEXT.name),
+                    textContent = m.optString("textContent", ""),
+                    durationSeconds = m.optLong("durationSeconds", 0L),
+                    deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                    isUnread = false,
+                    createdAt = m.optLong("createdAt", System.currentTimeMillis()),
+                    callType = m.optString("callType", "").takeIf { it.isNotBlank() },
+                    callEndAt = m.optLong("callEndAt", 0L)
+                )
+                restoredMessages.add(encryptMessageForDisk(entity))
+            }
+            if (restoredMessages.isNotEmpty()) {
+                dao.insertChatMessagesIfAbsent(restoredMessages)
+            }
+            Triple(senderUsername, records.size, restoredMessages.size)
         } catch (_: Exception) {
             null
         }
@@ -447,4 +527,6 @@ class PulseCallRepository(
     suspend fun setSkippedUpdateId(updateId: String) = settingsStore.setSkippedUpdateId(updateId)
     suspend fun setScreenshotCaptureMode(mode: com.example.data.local.ScreenshotCaptureMode) =
         settingsStore.setScreenshotCaptureMode(mode)
+    suspend fun setScreenshotFlashEnabled(enabled: Boolean) =
+        settingsStore.setScreenshotFlashEnabled(enabled)
 }
