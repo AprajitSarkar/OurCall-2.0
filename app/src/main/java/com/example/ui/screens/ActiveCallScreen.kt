@@ -1292,14 +1292,11 @@ fun ActiveCallScreen(
                         )
                     }
 
-                    val showSwipeUpHintText = hudVisible && canSwipeUpForMore &&
-                        callState.elapsedSeconds < 30L && dockMorphMode == DockMorphMode.NONE
-
                     // Allow pressing anywhere on the bottom control dock or handle and smoothly
                     // dragging upward 1:1 with finger to slide up the controls panel.
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.pointerInput(canSwipeUpForMore, dockMorphMode, controlsSheetHeightPx) {
                             if (!canSwipeUpForMore || dockMorphMode != DockMorphMode.NONE) return@pointerInput
                             val touchSlop = viewConfiguration.touchSlop
@@ -1344,6 +1341,23 @@ fun ActiveCallScreen(
                             }
                         }
                     ) {
+                        // Small swipe-up drag handle bar positioned ABOVE the island (no hint text)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { openControlsSheet() }
+                                .padding(horizontal = 24.dp, vertical = 6.dp)
+                                .testTag("swipe_up_controls_handle"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 36.dp, height = 4.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.48f))
+                            )
+                        }
+
                         MorphingCallDock(
                             callState = callState,
                             morphMode = dockMorphMode,
@@ -1393,39 +1407,6 @@ fun ActiveCallScreen(
                             },
                             onUserActivity = { hudInteractionTick++ }
                         )
-
-                        // Swipe-up affordance pill (hint text shown ONLY for the first 30 seconds while HUD is visible)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable { openControlsSheet() }
-                                .padding(horizontal = 18.dp, vertical = 6.dp)
-                                .testTag("swipe_up_controls_handle"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(width = 36.dp, height = 4.dp)
-                                        .clip(RoundedCornerShape(50))
-                                        .background(Color.White.copy(alpha = 0.42f))
-                                )
-                                AnimatedVisibility(
-                                    visible = showSwipeUpHintText,
-                                    enter = fadeIn(tween(180)),
-                                    exit = fadeOut(tween(240))
-                                ) {
-                                    Text(
-                                        text = "Swipe up for controls",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White.copy(alpha = 0.65f)
-                                    )
-                                }
-                            }
-                        }
                     }
                 }
             }

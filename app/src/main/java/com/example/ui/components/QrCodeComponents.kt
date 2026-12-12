@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.app.Activity
 import android.graphics.Bitmap
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -48,7 +49,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.p2p.InviteCodeCodec
 
 /**
- * Razor-sharp QR code container (`FilterQuality.None` on pure white quiet zone) that pops up
+ * Bold, razor-sharp QR code container (`FilterQuality.None` on pure white quiet zone) that pops up
  * into a full-brightness enlarged modal dialog whenever tapped so phones scan effortlessly.
  */
 @Composable
@@ -56,13 +57,13 @@ fun TappableQrCode(
     content: String,
     title: String,
     subtitle: String = "Tap QR to enlarge for easy scanning",
-    previewSize: Dp = 200.dp,
+    previewSize: Dp = 216.dp,
     showTapHint: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     var showEnlarged by remember { mutableStateOf(false) }
     val bitmap: Bitmap? = remember(content) {
-        if (content.isNotBlank()) InviteCodeCodec.generateQrBitmap(content, 720) else null
+        if (content.isNotBlank()) InviteCodeCodec.generateQrBitmap(content, 768) else null
     }
 
     if (showEnlarged && bitmap != null) {
@@ -82,46 +83,42 @@ fun TappableQrCode(
         if (bitmap != null) {
             Surface(
                 color = Color.White,
-                shape = RoundedCornerShape(18.dp),
-                shadowElevation = 4.dp,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                shadowElevation = 6.dp,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(22.dp))
                     .clickable { showEnlarged = true }
                     .testTag("tappable_qr_code")
             ) {
-                Box(contentAlignment = Alignment.BottomEnd) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = title,
-                        contentScale = ContentScale.Fit,
-                        filterQuality = FilterQuality.None,
-                        modifier = Modifier
-                            .size(previewSize)
-                            .padding(12.dp)
-                    )
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.72f),
-                        shape = CircleShape,
-                        modifier = Modifier.padding(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.ZoomOutMap,
-                            contentDescription = "Tap to enlarge QR",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .padding(5.dp)
-                                .size(14.dp)
-                        )
-                    }
-                }
-            }
-            if (showTapHint && subtitle.isNotBlank()) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = title,
+                    contentScale = ContentScale.Fit,
+                    filterQuality = FilterQuality.None,
+                    modifier = Modifier
+                        .size(previewSize)
+                        .padding(14.dp)
                 )
+            }
+            if (showTapHint) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ZoomOutMap,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = subtitle.ifBlank { "Tap QR to enlarge" },
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
     }

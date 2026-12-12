@@ -2,16 +2,16 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -22,6 +22,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -92,13 +93,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -165,8 +164,6 @@ fun MorphingCallDock(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
-    val density = LocalDensity.current
-    var lockedDockSize by remember { mutableStateOf<IntSize?>(null) }
     var interactionTick by remember { mutableIntStateOf(0) }
 
     // Auto-revert timer: 2s for Volume slider, 3s for all other long-press morph menus
@@ -186,56 +183,48 @@ fun MorphingCallDock(
         else -> Icons.Filled.PhoneInTalk
     }
 
-    val lockedModifier = if (morphMode != DockMorphMode.NONE && lockedDockSize != null) {
-        with(density) {
-            Modifier.size(
-                width = lockedDockSize!!.width.toDp(),
-                height = lockedDockSize!!.height.toDp()
-            )
-        }
-    } else {
-        Modifier
-    }
+    val hasVideoButton = callState.callType == CallType.VIDEO
+    val hasScreenshotButton = isVideoCall
+    val primaryButtonCount = 3 + (if (hasVideoButton) 1 else 0) + (if (hasScreenshotButton) 1 else 0)
+    val idealDockWidth = (24 + primaryButtonCount * 48 + 50 + primaryButtonCount * 9).dp
+    val fixedDockHeight = 70.dp
 
-    Surface(
-        color = Color(0xBD0D141F),
-        shape = RoundedCornerShape(34.dp),
-        modifier = modifier
-            .then(lockedModifier)
-            .onSizeChanged { size ->
-                if (morphMode == DockMorphMode.NONE && size.width > 0 && size.height > 0) {
-                    lockedDockSize = size
-                }
-            }
-            .border(
-                width = 1.dp,
-                color = if (morphMode != DockMorphMode.NONE) {
-                    OnlinePulseGreen.copy(alpha = 0.34f)
-                } else {
-                    Color.White.copy(alpha = 0.14f)
-                },
-                shape = RoundedCornerShape(34.dp)
-            )
-            .testTag("call_morphing_dock")
+    BoxWithConstraints(
+        modifier = modifier,
+        contentAlignment = Alignment.Center
     ) {
-        AnimatedContent(
-            targetState = morphMode,
-            transitionSpec = {
-                (fadeIn(tween(150)) + scaleIn(
-                    initialScale = 0.94f,
-                    animationSpec = spring(dampingRatio = 0.68f, stiffness = 560f)
-                )) togetherWith (fadeOut(tween(110)) + scaleOut(targetScale = 0.96f))
-            },
-            label = "dock_morph_content"
-        ) { activeMode ->
-            when (activeMode) {
-                DockMorphMode.NONE -> {
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+        val fixedDockWidth = minOf(idealDockWidth, maxWidth)
+
+        Surface(
+            color = Color(0xBD0D141F),
+            shape = RoundedCornerShape(34.dp),
+            modifier = Modifier
+                .size(width = fixedDockWidth, height = fixedDockHeight)
+                .border(
+                    width = 1.dp,
+                    color = Color.White.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(34.dp)
+                )
+                .testTag("call_morphing_dock")
+        ) {
+            AnimatedContent(
+                targetState = morphMode,
+                modifier = Modifier.fillMaxSize(),
+                transitionSpec = {
+                    (fadeIn(tween(150)) togetherWith fadeOut(tween(100)))
+                        .using(SizeTransform(clip = true) { _, _ -> snap() })
+                },
+                label = "dock_morph_content"
+            ) { activeMode ->
+                when (activeMode) {
+                    DockMorphMode.NONE -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                         if (callState.callType == CallType.VIDEO) {
                             DockPrimaryActionButton(
                                 icon = if (callState.isVideoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
@@ -462,6 +451,7 @@ fun MorphingCallDock(
         }
     }
 }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -513,24 +503,23 @@ private fun WaveEntranceItem(
     val progress by animateFloatAsState(
         targetValue = if (revealed) 1f else 0f,
         animationSpec = spring(
-            dampingRatio = 0.56f,
-            stiffness = 540f
+            dampingRatio = 0.76f,
+            stiffness = 580f
         ),
         label = "wave_item_progress"
     )
     val startOffsetX = when (direction) {
-        WaveDirection.LEFT_TO_RIGHT -> -44f
-        WaveDirection.RIGHT_TO_LEFT -> 44f
-        WaveDirection.CENTER_LEFT -> 48f
-        WaveDirection.CENTER_RIGHT -> -48f
+        WaveDirection.LEFT_TO_RIGHT -> -28f
+        WaveDirection.RIGHT_TO_LEFT -> 28f
+        WaveDirection.CENTER_LEFT -> 30f
+        WaveDirection.CENTER_RIGHT -> -30f
     }
     Box(
         modifier = modifier.graphicsLayer {
             val inv = 1f - progress
             translationX = startOffsetX * inv
-            translationY = 14f * inv
-            scaleX = 0.72f + (0.28f * progress)
-            scaleY = 0.72f + (0.28f * progress)
+            scaleX = 0.86f + (0.14f * progress)
+            scaleY = 0.86f + (0.14f * progress)
             alpha = progress.coerceIn(0f, 1f)
         },
         contentAlignment = Alignment.Center

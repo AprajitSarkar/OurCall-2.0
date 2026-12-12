@@ -486,7 +486,12 @@ class PulseCallViewModel(
 
     fun processScannedOrPastedCode(rawCode: String) {
         val trimmed = rawCode.trim()
-        // 1. Signed OurCall Room QR URI (ourcall://room?d=...)
+        // 1a. Compact bold OurCall Room QR URI (ourcall://r/12345)
+        PairingCodec.parseCompactRoomUri(trimmed)?.let { roomCode ->
+            localSignaling.joinRoom(roomCode)
+            return
+        }
+        // 1b. Legacy Signed OurCall Room QR URI (ourcall://room?d=...)
         if (trimmed.startsWith(PairingCodec.ROOM_URI_PREFIX, ignoreCase = true)) {
             val roomPayload = PairingCodec.decodeAndVerifyRoomUri(trimmed)
             if (roomPayload != null) {
@@ -497,7 +502,12 @@ class PulseCallViewModel(
                 return
             }
         }
-        // 2. Signed OurCall Pair QR URI (ourcall://pair?d=...)
+        // 2a. Compact bold OurCall Pair QR URI (ourcall://p/33056/username)
+        PairingCodec.parseCompactPairUri(trimmed)?.let { (pairCode, username) ->
+            localSignaling.pairByCompactQr(pairCode, username)
+            return
+        }
+        // 2b. Legacy Signed OurCall Pair QR URI (ourcall://pair?d=...)
         if (trimmed.startsWith(PairingCodec.PAIR_URI_PREFIX, ignoreCase = true)) {
             val pairPayload = PairingCodec.decodeAndVerifyPairUri(trimmed)
             if (pairPayload != null) {
@@ -513,23 +523,25 @@ class PulseCallViewModel(
             localSignaling.pairByCodeOrUsername(trimmed)
             return
         }
-        // 4. Short 6-digit Direct Call Invite / Reply code
-        if (trimmed.matches(Regex("^\\d{6}$"))) {
+        // 4. Short 6-digit Direct Call Invite / Reply code (raw or compact ourcall://c/123456)
+        val shortCallCode = PairingCodec.parseCompactCallUri(trimmed)
+            ?: trimmed.takeIf { it.matches(Regex("^\\d{6}$")) }
+        if (shortCallCode != null) {
             viewModelScope.launch {
                 _inviteUiState.value = _inviteUiState.value.copy(
                     isGenerating = true,
                     errorNote = null,
-                    statusNote = "Looking up call code $trimmed…"
+                    statusNote = "Looking up call code $shortCallCode…"
                 )
                 val resolved = withContext(Dispatchers.IO) {
-                    localSignaling.resolveShortCallCode(trimmed)
+                    localSignaling.resolveShortCallCode(shortCallCode)
                 }
                 _inviteUiState.value = _inviteUiState.value.copy(isGenerating = false)
                 if (resolved.isNullOrBlank()) {
                     _inviteUiState.value = _inviteUiState.value.copy(
-                        errorNote = "Call code $trimmed was not found or expired."
+                        errorNote = "Call code $shortCallCode was not found or expired."
                     )
-                    _snackbarMessages.tryEmit("Call code $trimmed not found")
+                    _snackbarMessages.tryEmit("Call code $shortCallCode not found")
                 } else {
                     applyDecodedInviteCode(resolved)
                 }

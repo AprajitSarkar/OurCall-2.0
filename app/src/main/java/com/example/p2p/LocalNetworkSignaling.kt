@@ -332,16 +332,9 @@ class LocalNetworkSignaling(
 
     suspend fun buildMySignedPairQrUri(): String? {
         val profile = repository.getProfileOnce() ?: return null
-        val host = PairingCodec.getLocalIpv4Address()
-        val port = localPort.takeIf { it > 0 } ?: 41414
-        return PairingCodec.encodeSignedPairUri(
+        return PairingCodec.encodeCompactPairUri(
             pairCode = _myPairCode.value,
-            deviceId = profile.deviceId,
-            username = profile.username,
-            publicKeyBase64 = profile.publicKeyBase64,
-            privateKeyBase64 = profile.privateKeyBase64,
-            hostAddress = host,
-            port = port
+            username = profile.username
         )
     }
 
@@ -1138,6 +1131,67 @@ class LocalNetworkSignaling(
         pairByCodeOrUsername(code)
     }
 
+    /**
+     * Pairs from a compact OurCall QR code (`ourcall://p/<5-digit-code>/<username>`).
+     * Tries the active 5-digit code first (LAN or RTDB), and seamlessly falls back to the
+     * permanent @username if the friend rotated their code or is currently offline.
+     */
+    fun pairByCompactQr(pairCode: String, fallbackUsername: String?) {
+        val cleanCode = pairCode.trim()
+        val cleanUser = fallbackUsername?.trim()?.removePrefix("@").orEmpty()
+        if (cleanCode.isEmpty() && cleanUser.isEmpty()) return
+
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+
+            if (InternetSignalingRelay.isValidPairCode(cleanCode)) {
+                if (cleanCode == _myPairCode.value) {
+                    _toastEvents.tryEmit("That is your own QR code.")
+                    return@launch
+                }
+                val lanMatch = _discoveredPeers.value.values.firstOrNull { it.pairCode == cleanCode }
+                val rtdbMatch = if (lanMatch == null) {
+                    internetRelay.lookupPeerByPairCode(cleanCode)
+                } else null
+
+                val targetDeviceId = lanMatch?.deviceId ?: rtdbMatch?.deviceId.orEmpty()
+                val targetUsername = lanMatch?.username ?: rtdbMatch?.username.orEmpty()
+                val targetPubKey = lanMatch?.publicKeyBase64 ?: rtdbMatch?.publicKeyBase64.orEmpty()
+                val targetHost = lanMatch?.hostAddress ?: RELAY_HOST
+                val targetPort = lanMatch?.port ?: 0
+
+                if (targetDeviceId.isNotBlank() && targetUsername.isNotBlank()) {
+                    if (targetDeviceId == profile.deviceId) {
+                        _toastEvents.tryEmit("That is your own QR code.")
+                        return@launch
+                    }
+                    completeMutualPairing(
+                        profile = profile,
+                        repoSlug = repoSlug,
+                        targetDeviceId = targetDeviceId,
+                        targetUsername = targetUsername,
+                        targetPublicKey = targetPubKey,
+                        targetHost = targetHost,
+                        targetPort = targetPort,
+                        pairCode = cleanCode,
+                        pairingSource = "QR scanned by you",
+                        peerCurrentlyOnline = true,
+                        peerLastSeen = System.currentTimeMillis()
+                    )
+                    return@launch
+                }
+            }
+
+            if (cleanUser.isNotBlank()) {
+                pairByCodeOrUsername("@$cleanUser")
+            } else {
+                _toastEvents.tryEmit("No active device found for this QR code.")
+            }
+        }
+    }
+
     fun pairByCodeOrUsername(rawInput: String) {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return
@@ -1375,15 +1429,7 @@ class LocalNetworkSignaling(
             val code = PairingCodec.generateFiveDigitCode("room-${System.nanoTime()}")
             val localIp = PairingCodec.getLocalIpv4Address()
             val port = localPort.takeIf { it > 0 } ?: 41414
-            val qrUri = PairingCodec.encodeSignedRoomUri(
-                roomCode = code,
-                hostDeviceId = profile.deviceId,
-                hostUsername = profile.username,
-                hostPublicKeyBase64 = profile.publicKeyBase64,
-                privateKeyBase64 = profile.privateKeyBase64,
-                hostAddress = localIp,
-                hostPort = port
-            )
+            val qrUri = PairingCodec.encodeCompactRoomUri(code)
             val me = RoomParticipant(
                 deviceId = profile.deviceId,
                 username = profile.username,
@@ -1413,15 +1459,7 @@ class LocalNetworkSignaling(
             val profile = repository.getProfileOnce() ?: return@launch
             val localIp = PairingCodec.getLocalIpv4Address()
             val port = localPort.takeIf { it > 0 } ?: 41414
-            val qrUri = PairingCodec.encodeSignedRoomUri(
-                roomCode = clean,
-                hostDeviceId = profile.deviceId,
-                hostUsername = profile.username,
-                hostPublicKeyBase64 = profile.publicKeyBase64,
-                privateKeyBase64 = profile.privateKeyBase64,
-                hostAddress = localIp,
-                hostPort = port
-            )
+            val qrUri = PairingCodec.encodeCompactRoomUri(clean)
             val me = RoomParticipant(
                 deviceId = profile.deviceId,
                 username = profile.username,
@@ -1486,15 +1524,7 @@ class LocalNetworkSignaling(
                 )
             } else null
 
-            val qrUri = PairingCodec.encodeSignedRoomUri(
-                roomCode = payload.roomCode,
-                hostDeviceId = profile.deviceId,
-                hostUsername = profile.username,
-                hostPublicKeyBase64 = profile.publicKeyBase64,
-                privateKeyBase64 = profile.privateKeyBase64,
-                hostAddress = localIp,
-                hostPort = port
-            )
+            val qrUri = PairingCodec.encodeCompactRoomUri(payload.roomCode)
             _activeRoom.value = ActiveRoomLobby(
                 roomCode = payload.roomCode,
                 hostDeviceId = payload.hostDeviceId,

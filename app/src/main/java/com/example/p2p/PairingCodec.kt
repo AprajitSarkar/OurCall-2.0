@@ -40,6 +40,49 @@ object PairingCodec {
 
     const val PAIR_URI_PREFIX = "ourcall://pair?d="
     const val ROOM_URI_PREFIX = "ourcall://room?d="
+    const val COMPACT_PAIR_PREFIX = "ourcall://p/"
+    const val COMPACT_ROOM_PREFIX = "ourcall://r/"
+    const val COMPACT_CALL_PREFIX = "ourcall://c/"
+
+    fun encodeCompactPairUri(pairCode: String, username: String): String {
+        val cleanCode = pairCode.trim()
+        val cleanUser = username.trim().removePrefix("@")
+        return if (cleanUser.isNotBlank()) {
+            "$COMPACT_PAIR_PREFIX$cleanCode/$cleanUser"
+        } else {
+            "$COMPACT_PAIR_PREFIX$cleanCode"
+        }
+    }
+
+    fun parseCompactPairUri(raw: String): Pair<String, String?>? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith(COMPACT_PAIR_PREFIX, ignoreCase = true)) return null
+        val body = trimmed.substring(COMPACT_PAIR_PREFIX.length).trim('/')
+        if (body.isBlank()) return null
+        val parts = body.split('/')
+        val code = parts.getOrNull(0)?.trim().orEmpty()
+        val user = parts.getOrNull(1)?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+        if (!code.matches(Regex("^\\d{5}$")) && user.isNullOrBlank()) return null
+        return code to user
+    }
+
+    fun encodeCompactRoomUri(roomCode: String): String = "$COMPACT_ROOM_PREFIX${roomCode.trim()}"
+
+    fun parseCompactRoomUri(raw: String): String? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith(COMPACT_ROOM_PREFIX, ignoreCase = true)) return null
+        val code = trimmed.substring(COMPACT_ROOM_PREFIX.length).trim().trim('/')
+        return code.takeIf { it.length >= 4 && it.all { ch -> ch.isDigit() } }
+    }
+
+    fun encodeCompactCallUri(shortCallCode: String): String = "$COMPACT_CALL_PREFIX${shortCallCode.trim()}"
+
+    fun parseCompactCallUri(raw: String): String? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith(COMPACT_CALL_PREFIX, ignoreCase = true)) return null
+        val code = trimmed.substring(COMPACT_CALL_PREFIX.length).trim().trim('/')
+        return code.takeIf { it.matches(Regex("^\\d{6}$")) }
+    }
 
     fun generateFiveDigitCode(seed: String = "${System.nanoTime()}"): String {
         val num = abs(seed.hashCode()) % 90000 + 10000

@@ -52,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +77,7 @@ import com.example.data.local.CallType
 import com.example.data.local.FriendEntity
 import com.example.p2p.DiscoveredPeer
 import com.example.p2p.InternetSignalingRelay
+import com.example.p2p.PairingCodec
 import com.example.ui.InviteSessionUiState
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
@@ -124,10 +126,21 @@ fun ConnectPeerPane(
 
     var pairDeviceExpanded by remember { mutableStateOf(false) }
     var roomExpanded by remember { mutableStateOf(false) }
+    var directCallExpanded by remember { mutableStateOf(false) }
     var recentExpanded by remember { mutableStateOf(false) }
     var friendCodeInput by remember { mutableStateOf("") }
     var roomCodeInput by remember { mutableStateOf("") }
     var pastedInviteCode by remember { mutableStateOf("") }
+
+    // Auto-expand Direct Cross-Network Call when an active call invite/reply is generated
+    LaunchedEffect(inviteState.isGenerating, inviteState.generatedOfferCode, inviteState.generatedAnswerCode) {
+        if (inviteState.isGenerating ||
+            !inviteState.generatedOfferCode.isNullOrBlank() ||
+            !inviteState.generatedAnswerCode.isNullOrBlank()
+        ) {
+            directCallExpanded = true
+        }
+    }
 
     val recentFriends = remember(friends) {
         friends.sortedByDescending { it.addedAt }.take(12)
@@ -433,8 +446,20 @@ fun ConnectPeerPane(
                                             .fillMaxWidth()
                                             .padding(16.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
+                                        // 1. Bold QR Code FIRST when expanded
+                                        if (myPairQrUri.isNotBlank()) {
+                                            TappableQrCode(
+                                                content = myPairQrUri,
+                                                title = "Your Pairing QR",
+                                                subtitle = "Tap QR to enlarge • Code $myPairCode",
+                                                previewSize = 216.dp,
+                                                showTapHint = true
+                                            )
+                                        }
+
+                                        // 2. Permanent ID, 5-Digit Pair Code & Copy/New/Share BELOW the QR
                                         if (myUsername.isNotBlank()) {
                                             Surface(
                                                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
@@ -574,17 +599,6 @@ fun ConnectPeerPane(
                                                 )
                                             }
                                         }
-
-                                        if (myPairQrUri.isNotBlank()) {
-                                            Spacer(Modifier.height(4.dp))
-                                            TappableQrCode(
-                                                content = myPairQrUri,
-                                                title = "Your Signed Pairing QR",
-                                                subtitle = "Code $myPairCode • Scan from another OurCall device to pair E2EE keys",
-                                                previewSize = 180.dp,
-                                                showTapHint = true
-                                            )
-                                        }
                                     }
                                 }
                             }
@@ -697,7 +711,304 @@ fun ConnectPeerPane(
                 }
             }
 
-            // 3. Collapsible Recent Connectivity Card (Collapsed by default)
+            // 3. Collapsible Direct Cross-Network Call (Call Code Entry on Top, Create/Join on Expand)
+            item(key = "direct_call_invite_section") {
+                fun submitDirectCallCode() {
+                    val trimmed = pastedInviteCode.trim()
+                    if (trimmed.isNotBlank()) {
+                        onSubmitInviteCode(trimmed)
+                        pastedInviteCode = ""
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Collapsible Header Row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { directCallExpanded = !directCallExpanded }
+                                .padding(horizontal = 18.dp, vertical = 16.dp)
+                                .testTag("direct_call_toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Call,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Direct Cross-Network Call",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                                Text(
+                                    text = "Enter a call code below or expand to create / join",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = if (directCallExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = if (directCallExpanded) "Collapse" else "Expand",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        // Always-visible Call Code Entry on Top (even when collapsed)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = pastedInviteCode,
+                                    onValueChange = { pastedInviteCode = it },
+                                    placeholder = {
+                                        Text(
+                                            text = "Enter 6-digit call code",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = { submitDirectCallCode() }),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("paste_invite_code_input")
+                                )
+                                Button(
+                                    onClick = { submitDirectCallCode() },
+                                    enabled = pastedInviteCode.isNotBlank(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    modifier = Modifier
+                                        .height(54.dp)
+                                        .testTag("connect_invite_code_button")
+                                ) {
+                                    Text(
+                                        text = "Join",
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onOpenQrScanner,
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(MaterialTheme.colorScheme.primaryContainer)
+                                        .testTag("scan_qr_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.QrCodeScanner,
+                                        contentDescription = "Scan Call QR",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+
+                            inviteState.statusNote?.let {
+                                Text(
+                                    text = it,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            inviteState.errorNote?.let {
+                                Text(
+                                    text = it,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+
+                        // Expanded Body: Create Call & Join Call Options + Active Bold Call QR
+                        AnimatedVisibility(visible = directCallExpanded) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                HairlineDivider(startIndent = 0.dp)
+
+                                Text(
+                                    text = "CREATE CALL",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.8.sp
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = { onGenerateInvite(CallType.VIDEO) },
+                                        enabled = !inviteState.isGenerating,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("create_video_invite_button")
+                                    ) {
+                                        Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Video Call", maxLines = 1, softWrap = false)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { onGenerateInvite(CallType.AUDIO) },
+                                        enabled = !inviteState.isGenerating,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("create_audio_invite_button")
+                                    ) {
+                                        Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Voice Call", maxLines = 1, softWrap = false)
+                                    }
+                                }
+
+                                OutlinedButton(
+                                    onClick = onOpenQrScanner,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("direct_call_join_qr_button")
+                                ) {
+                                    Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Join Call via QR Scan")
+                                }
+
+                                if (inviteState.isGenerating) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        Text(
+                                            text = "Creating encrypted call code & QR…",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
+                                val activeCode = inviteState.generatedAnswerCode ?: inviteState.generatedOfferCode
+                                val activeShortCode = if (inviteState.generatedAnswerCode != null) {
+                                    inviteState.shortAnswerCode
+                                } else {
+                                    inviteState.shortOfferCode
+                                }
+                                if (!activeCode.isNullOrBlank()) {
+                                    val isReply = inviteState.generatedAnswerCode != null
+                                    val copyableCode = activeShortCode?.takeIf { it.isNotBlank() } ?: activeCode
+                                    val qrPayload = if (!activeShortCode.isNullOrBlank()) {
+                                        PairingCodec.encodeCompactCallUri(activeShortCode)
+                                    } else {
+                                        activeCode
+                                    }
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        TappableQrCode(
+                                            content = qrPayload,
+                                            title = if (isReply) "Reply Call QR" else "Direct Call QR",
+                                            subtitle = if (!activeShortCode.isNullOrBlank()) {
+                                                "Tap QR to enlarge • Code $activeShortCode"
+                                            } else {
+                                                "Tap QR to enlarge"
+                                            },
+                                            previewSize = 216.dp,
+                                            showTapHint = true
+                                        )
+                                        Text(
+                                            text = if (isReply) "Send this Reply Code back" else "Share this Call Code or QR, then enter their Reply",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        if (!activeShortCode.isNullOrBlank()) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                                shape = RoundedCornerShape(14.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 12.dp, horizontal = 16.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (isReply) "6-DIGIT REPLY CODE" else "6-DIGIT CALL CODE",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    Text(
+                                                        text = activeShortCode,
+                                                        style = MaterialTheme.typography.headlineMedium.copy(
+                                                            fontFamily = MonoFontFamily,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 5.sp
+                                                        ),
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    clipboard.setText(AnnotatedString(copyableCode))
+                                                    onCopyFeedback(
+                                                        if (!activeShortCode.isNullOrBlank()) "Call code $activeShortCode copied"
+                                                        else "Call code copied"
+                                                    )
+                                                },
+                                                shape = RoundedCornerShape(50),
+                                                modifier = Modifier.testTag("copy_invite_code_button")
+                                            ) {
+                                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Copy Code")
+                                            }
+                                            TextButton(onClick = onResetInvite) {
+                                                Text("Reset")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Collapsible Recent Connectivity Card (Always at the VERY LAST, collapsed by default)
             item(key = "recent_connectivity_card") {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -806,217 +1117,6 @@ fun ConnectPeerPane(
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            // 4. Direct Cross-Network Serverless WebRTC Call Invite
-            item(key = "direct_call_invite_section") {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text(
-                            text = "DIRECT CROSS-NETWORK CALL",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.8.sp
-                            ),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "Start a zero-server WebRTC call across different networks with signed QR / Invite codes.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Button(
-                                onClick = { onGenerateInvite(CallType.VIDEO) },
-                                enabled = !inviteState.isGenerating,
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("create_video_invite_button")
-                            ) {
-                                Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Video Invite")
-                            }
-                            FilledTonalButton(
-                                onClick = { onGenerateInvite(CallType.AUDIO) },
-                                enabled = !inviteState.isGenerating,
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("create_audio_invite_button")
-                            ) {
-                                Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Voice Invite")
-                            }
-                        }
-
-                        if (inviteState.isGenerating) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                                Text(
-                                    text = "Gathering P2P routes & signing keys…",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        val activeCode = inviteState.generatedAnswerCode ?: inviteState.generatedOfferCode
-                        val activeShortCode = if (inviteState.generatedAnswerCode != null) {
-                            inviteState.shortAnswerCode
-                        } else {
-                            inviteState.shortOfferCode
-                        }
-                        if (!activeCode.isNullOrBlank()) {
-                            val isReply = inviteState.generatedAnswerCode != null
-                            val copyableCode = activeShortCode?.takeIf { it.isNotBlank() } ?: activeCode
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text(
-                                    text = if (isReply) "Send this Reply Code back" else "Share Invite Code or QR, then enter their Reply",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    textAlign = TextAlign.Center
-                                )
-                                if (!activeShortCode.isNullOrBlank()) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.surfaceVariant,
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 12.dp, horizontal = 16.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Text(
-                                                text = if (isReply) "6-DIGIT REPLY CODE" else "6-DIGIT CALL CODE",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            Text(
-                                                text = activeShortCode,
-                                                style = MaterialTheme.typography.headlineMedium.copy(
-                                                    fontFamily = MonoFontFamily,
-                                                    fontWeight = FontWeight.Bold,
-                                                    letterSpacing = 5.sp
-                                                ),
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
-                                }
-                                TappableQrCode(
-                                    content = activeCode,
-                                    title = if (isReply) "Signed Reply QR" else "Encrypted Call Invite QR",
-                                    subtitle = if (!activeShortCode.isNullOrBlank()) {
-                                        "Code $activeShortCode • Tap outside or Close when done scanning"
-                                    } else {
-                                        "Tap outside or Close when done scanning"
-                                    },
-                                    previewSize = 196.dp,
-                                    showTapHint = true
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilledTonalButton(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(copyableCode))
-                                            onCopyFeedback(
-                                                if (!activeShortCode.isNullOrBlank()) "Call code $activeShortCode copied"
-                                                else "Call code copied"
-                                            )
-                                        },
-                                        shape = RoundedCornerShape(50),
-                                        modifier = Modifier.testTag("copy_invite_code_button")
-                                    ) {
-                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Copy Code")
-                                    }
-                                    TextButton(onClick = onResetInvite) {
-                                        Text("Reset")
-                                    }
-                                }
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = pastedInviteCode,
-                            onValueChange = { pastedInviteCode = it },
-                            placeholder = { Text("Enter 6-digit call code") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("paste_invite_code_input")
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = onOpenQrScanner,
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("scan_qr_button")
-                            ) {
-                                Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Scan QR")
-                            }
-                            Button(
-                                onClick = {
-                                    if (pastedInviteCode.isNotBlank()) {
-                                        onSubmitInviteCode(pastedInviteCode)
-                                        pastedInviteCode = ""
-                                    }
-                                },
-                                enabled = pastedInviteCode.isNotBlank(),
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("connect_invite_code_button")
-                            ) {
-                                Text("Connect")
-                            }
-                        }
-
-                        inviteState.statusNote?.let {
-                            Text(text = it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                        }
-                        inviteState.errorNote?.let {
-                            Text(text = it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
