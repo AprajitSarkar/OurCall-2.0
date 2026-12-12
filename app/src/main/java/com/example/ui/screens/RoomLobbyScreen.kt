@@ -171,13 +171,7 @@ fun RoomLobbyScreen(
                                 onShowMessage("Room code ${room.roomCode} copied")
                             },
                             onShareRoom = {
-                                val shareText = buildString {
-                                    append("Join my OurCall Room: ${room.roomCode}")
-                                    if (room.roomQrUri.isNotBlank()) {
-                                        append("\n")
-                                        append(room.roomQrUri)
-                                    }
-                                }
+                                val shareText = "Join my OurCall Room: ${room.roomCode}"
                                 val intent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_TEXT, shareText)
@@ -232,13 +226,7 @@ fun RoomLobbyScreen(
                                         onShowMessage("Room code ${room.roomCode} copied")
                                     },
                                     onShareRoom = {
-                                        val shareText = buildString {
-                                            append("Join my OurCall Room: ${room.roomCode}")
-                                            if (room.roomQrUri.isNotBlank()) {
-                                                append("\n")
-                                                append(room.roomQrUri)
-                                            }
-                                        }
+                                        val shareText = "Join my OurCall Room: ${room.roomCode}"
                                         val intent = Intent(Intent.ACTION_SEND).apply {
                                             type = "text/plain"
                                             putExtra(Intent.EXTRA_TEXT, shareText)

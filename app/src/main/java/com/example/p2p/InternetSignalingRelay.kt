@@ -101,6 +101,8 @@ class InternetSignalingRelay(
             "https://ourcall20-default-rtdb.asia-southeast1.firebasedatabase.app"
         private val USERNAME_KEY_REGEX = Regex("^[a-z0-9_]{3,24}$")
         private val PAIR_CODE_REGEX = Regex("^[0-9]{5}$")
+        private val SHORT_CALL_CODE_REGEX = Regex("^[0-9]{6}$")
+        private const val SHORT_CALL_CODE_TTL_MS = 30 * 60_000L
 
         const val ADMIN_USERNAME_KEY = "cozmo"
 
@@ -115,6 +117,9 @@ class InternetSignalingRelay(
 
         fun isValidPairCode(raw: String): Boolean =
             PAIR_CODE_REGEX.matches(raw.trim())
+
+        fun isValidShortCallCode(raw: String): Boolean =
+            SHORT_CALL_CODE_REGEX.matches(raw.trim())
 
         fun topicForDevice(deviceId: String): String {
             return "oc_v1_" + sha256Hex("ourcall:inbox:v1:$deviceId").take(32)
@@ -1073,6 +1078,85 @@ class InternetSignalingRelay(
         } catch (t: Throwable) {
             Log.w(TAG, "Pair code lookup failed for $code: ${t.message}")
             null
+        }
+    }
+
+    /**
+     * Publishes a signed serverless call offer/reply payload (`PC1:...`) behind a short 6-digit code
+     * using the existing `/rooms/{topic}/payload` RTDB path (auto-removed on disconnect).
+     */
+    suspend fun publishShortCallCode(signedPayload: String): String? {
+        val trimmed = signedPayload.trim()
+        if (trimmed.isBlank()) return null
+        val uid = ensureAnonymousUid() ?: return null
+        val db = getDatabaseOrNull() ?: return null
+        val wire = encodeWirePayload(trimmed)
+        if (wire.length > MAX_PAYLOAD_CHARS) return null
+
+        val shortCode = kotlin.random.Random.nextInt(100_000, 1_000_000).toString()
+        val topic = topicForRoom("call:$shortCode")
+        return try {
+            val ref = db.reference.child(NODE_ROOMS).child(topic).child("invite")
+            withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                ref.onDisconnect().removeValue().await()
+            }
+            val payload = mapOf(
+                "senderUid" to uid,
+                "payload" to wire,
+                "ts" to ServerValue.TIMESTAMP
+            )
+            withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                ref.setValue(payload).await()
+            }
+            shortCode
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed publishing short call code: ${t.message}")
+            null
+        }
+    }
+
+    /**
+     * Resolves a short 6-digit call code back into its cryptographically signed `PC1:...` payload.
+     */
+    suspend fun resolveShortCallCode(rawCode: String): String? {
+        val code = rawCode.trim()
+        if (!SHORT_CALL_CODE_REGEX.matches(code)) return null
+        ensureAnonymousUid() ?: return null
+        val db = getDatabaseOrNull() ?: return null
+        val topic = topicForRoom("call:$code")
+        return try {
+            val snap = readSnapshotOnce(
+                db.reference.child(NODE_ROOMS).child(topic).child("invite"),
+                LOOKUP_TIMEOUT_MS
+            )
+            if (!snap.exists()) return null
+            val ts = snap.child("ts").getValue(Long::class.java) ?: 0L
+            if (ts > 0L && System.currentTimeMillis() - ts > SHORT_CALL_CODE_TTL_MS) {
+                runCatching { snap.ref.removeValue() }
+                return null
+            }
+            val rawWire = snap.child("payload").getValue(String::class.java).orEmpty()
+            if (rawWire.isBlank()) return null
+            decodeWirePayload(rawWire)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Short call code lookup failed for $code: ${t.message}")
+            null
+        }
+    }
+
+    fun clearShortCallCode(rawCode: String) {
+        val code = rawCode.trim()
+        if (!SHORT_CALL_CODE_REGEX.matches(code)) return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val db = getDatabaseOrNull() ?: return@launch
+                val topic = topicForRoom("call:$code")
+                db.reference.child(NODE_ROOMS).child(topic).child("invite").removeValue()
+            }
         }
     }
 

@@ -265,6 +265,15 @@ class LocalNetworkSignaling(
         )
     }
 
+    suspend fun publishShortCallCode(signedPayload: String): String? =
+        internetRelay.publishShortCallCode(signedPayload)
+
+    suspend fun resolveShortCallCode(shortCode: String): String? =
+        internetRelay.resolveShortCallCode(shortCode)
+
+    fun clearShortCallCode(shortCode: String) =
+        internetRelay.clearShortCallCode(shortCode)
+
     private data class IncomingMediaBuffer(
         val messageId: String,
         val peerDeviceId: String,

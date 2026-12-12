@@ -71,7 +71,9 @@ data class PeerVersionUpdateNotice(
 data class InviteSessionUiState(
     val isGenerating: Boolean = false,
     val generatedOfferCode: String? = null,
+    val shortOfferCode: String? = null,
     val generatedAnswerCode: String? = null,
+    val shortAnswerCode: String? = null,
     val pendingScannedOffer: ServerlessInvitePayload? = null,
     val statusNote: String? = null,
     val errorNote: String? = null
@@ -452,16 +454,26 @@ class PulseCallViewModel(
 
     fun generateServerlessOffer(callType: CallType) {
         viewModelScope.launch {
+            _inviteUiState.value.shortOfferCode?.let { localSignaling.clearShortCallCode(it) }
+            _inviteUiState.value.shortAnswerCode?.let { localSignaling.clearShortCallCode(it) }
             _inviteUiState.value = InviteSessionUiState(
                 isGenerating = true,
-                statusNote = "Gathering direct ICE routes & signing E2EE keys…"
+                statusNote = "Creating encrypted call code…"
             )
             val code = callCoordinator.createServerlessInviteOffer(callType)
             if (code != null) {
+                val shortCode = withContext(Dispatchers.IO) {
+                    localSignaling.publishShortCallCode(code)
+                }
                 _inviteUiState.value = InviteSessionUiState(
                     isGenerating = false,
                     generatedOfferCode = code,
-                    statusNote = "Share this QR or Invite Code with your friend, then scan or paste their Reply Code."
+                    shortOfferCode = shortCode,
+                    statusNote = if (!shortCode.isNullOrBlank()) {
+                        "Share code $shortCode or QR with your friend, then enter their 6-digit Reply Code."
+                    } else {
+                        "Share this QR with your friend, then scan their Reply QR."
+                    }
                 )
             } else {
                 _inviteUiState.value = InviteSessionUiState(
@@ -501,11 +513,38 @@ class PulseCallViewModel(
             localSignaling.pairByCodeOrUsername(trimmed)
             return
         }
-        // 3. Serverless WebRTC Invite Offer / Reply Code (PC1:...)
-        val decoded = InviteCodeCodec.decodeAndVerifyInvite(trimmed)
+        // 4. Short 6-digit Direct Call Invite / Reply code
+        if (trimmed.matches(Regex("^\\d{6}$"))) {
+            viewModelScope.launch {
+                _inviteUiState.value = _inviteUiState.value.copy(
+                    isGenerating = true,
+                    errorNote = null,
+                    statusNote = "Looking up call code $trimmed…"
+                )
+                val resolved = withContext(Dispatchers.IO) {
+                    localSignaling.resolveShortCallCode(trimmed)
+                }
+                _inviteUiState.value = _inviteUiState.value.copy(isGenerating = false)
+                if (resolved.isNullOrBlank()) {
+                    _inviteUiState.value = _inviteUiState.value.copy(
+                        errorNote = "Call code $trimmed was not found or expired."
+                    )
+                    _snackbarMessages.tryEmit("Call code $trimmed not found")
+                } else {
+                    applyDecodedInviteCode(resolved)
+                }
+            }
+            return
+        }
+        // 5. Direct offline Serverless WebRTC Invite Offer / Reply Code (PC1:...)
+        applyDecodedInviteCode(trimmed)
+    }
+
+    private fun applyDecodedInviteCode(rawSignedCode: String) {
+        val decoded = InviteCodeCodec.decodeAndVerifyInvite(rawSignedCode)
         if (decoded == null) {
             _inviteUiState.value = _inviteUiState.value.copy(
-                errorNote = "Invalid or tampered OurCall code (ECDSA signature check failed)."
+                errorNote = "Invalid or expired OurCall code."
             )
             _snackbarMessages.tryEmit("Invalid OurCall code")
             return
@@ -516,13 +555,14 @@ class PulseCallViewModel(
                 _inviteUiState.value = _inviteUiState.value.copy(
                     pendingScannedOffer = decoded,
                     errorNote = null,
-                    statusNote = "Verified signed ${decoded.callType.name.lowercase()} invite from ${decoded.username}."
+                    statusNote = "Verified ${decoded.callType.name.lowercase()} invite from ${decoded.username}."
                 )
             }
             InviteKind.ANSWER -> {
                 viewModelScope.launch {
                     val ok = callCoordinator.applyServerlessReplyAnswer(decoded)
                     if (ok) {
+                        _inviteUiState.value.shortOfferCode?.let { localSignaling.clearShortCallCode(it) }
                         _inviteUiState.value = InviteSessionUiState(
                             statusNote = "Verified ${decoded.username}'s reply! Opening direct E2EE tunnel…"
                         )
@@ -542,14 +582,22 @@ class PulseCallViewModel(
             _inviteUiState.value = _inviteUiState.value.copy(
                 isGenerating = true,
                 errorNote = null,
-                statusNote = "Creating signed E2EE Reply Code…"
+                statusNote = "Creating Reply Code…"
             )
             val replyCode = callCoordinator.acceptServerlessInviteOffer(offer)
             if (replyCode != null) {
+                val shortReply = withContext(Dispatchers.IO) {
+                    localSignaling.publishShortCallCode(replyCode)
+                }
                 _inviteUiState.value = InviteSessionUiState(
                     isGenerating = false,
                     generatedAnswerCode = replyCode,
-                    statusNote = "Have ${offer.username} scan or paste this Reply Code to start the encrypted call!"
+                    shortAnswerCode = shortReply,
+                    statusNote = if (!shortReply.isNullOrBlank()) {
+                        "Send reply code $shortReply (or QR) to ${offer.username} to start the call!"
+                    } else {
+                        "Have ${offer.username} scan this Reply QR to start the encrypted call!"
+                    }
                 )
             } else {
                 _inviteUiState.value = _inviteUiState.value.copy(
@@ -565,6 +613,8 @@ class PulseCallViewModel(
     }
 
     fun resetInviteSession() {
+        _inviteUiState.value.shortOfferCode?.let { localSignaling.clearShortCallCode(it) }
+        _inviteUiState.value.shortAnswerCode?.let { localSignaling.clearShortCallCode(it) }
         if (callCoordinator.callState.value.isServerlessQrSession &&
             callCoordinator.callState.value.phase != com.example.call.CallPhase.CONNECTED
         ) {
