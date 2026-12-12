@@ -1159,7 +1159,12 @@ private fun GroupedCallHistoryPane(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    OurCallAvatar(username = rec.friendUsername, isOnline = false, size = 46.dp)
+                    OurCallAvatar(
+                        username = rec.friendUsername,
+                        deviceId = rec.friendDeviceId,
+                        isOnline = false,
+                        size = 46.dp
+                    )
                     Column {
                         Text(
                             text = rec.friendUsername,
@@ -1311,7 +1316,12 @@ private fun GroupedCallHistoryPane(
                     IconButton(onClick = { drilldownGroup = null }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Calls")
                     }
-                    OurCallAvatar(username = group.friendUsername, isOnline = false, size = 36.dp)
+                    OurCallAvatar(
+                        username = group.friendUsername,
+                        deviceId = group.friendDeviceId,
+                        isOnline = false,
+                        size = 36.dp
+                    )
                     Column {
                         Text(group.friendUsername, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
                         Text("${group.calls.size} total calls", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1432,7 +1442,12 @@ private fun GroupedCallHistoryPane(
                                             tint = if (allGroupSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    OurCallAvatar(username = group.friendUsername, isOnline = false, size = 48.dp)
+                                    OurCallAvatar(
+                                        username = group.friendUsername,
+                                        deviceId = group.friendDeviceId,
+                                        isOnline = false,
+                                        size = 48.dp
+                                    )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -1574,7 +1589,12 @@ private fun SingleCallRow(
             )
         }
         if (!compact) {
-            OurCallAvatar(username = record.friendUsername, isOnline = false, size = 48.dp)
+            OurCallAvatar(
+                username = record.friendUsername,
+                deviceId = record.friendDeviceId,
+                isOnline = false,
+                size = 48.dp
+            )
         }
         Column(modifier = Modifier.weight(1f)) {
             if (!compact) {

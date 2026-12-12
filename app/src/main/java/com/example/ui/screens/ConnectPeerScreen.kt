@@ -764,7 +764,12 @@ fun ConnectPeerPane(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            OurCallAvatar(username = friend.username, isOnline = isOnline, size = 42.dp)
+                                            OurCallAvatar(
+                                                username = friend.username,
+                                                deviceId = friend.friendDeviceId,
+                                                isOnline = isOnline,
+                                                size = 42.dp
+                                            )
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     text = friend.username,

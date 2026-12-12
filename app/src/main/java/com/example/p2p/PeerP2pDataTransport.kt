@@ -6,6 +6,7 @@ import com.example.diagnostics.AppDiagnosticsLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -88,6 +89,8 @@ class PeerP2pDataTransport(
         val openDeferred = CompletableDeferred<Boolean>()
         val iceGatherDeferred = CompletableDeferred<Unit>()
         val pendingRemoteIce = CopyOnWriteArrayList<IceCandidate>()
+        val incomingFrames = Channel<String>(Channel.UNLIMITED)
+        val framePumpStarted = AtomicBoolean(false)
     }
 
     private val sessions = ConcurrentHashMap<String, PeerSession>()
@@ -468,9 +471,15 @@ class PeerP2pDataTransport(
                     data.get(bytes)
                     val text = String(bytes, Charsets.UTF_8)
                     if (text.isNotBlank()) {
-                        scope.launch(Dispatchers.IO) {
-                            runCatching { onChannelMessageReceived(session.peerDeviceId, text) }
+                        if (session.framePumpStarted.compareAndSet(false, true)) {
+                            scope.launch(Dispatchers.IO) {
+                                for (frame in session.incomingFrames) {
+                                    if (session.isClosed) break
+                                    runCatching { onChannelMessageReceived(session.peerDeviceId, frame) }
+                                }
+                            }
                         }
+                        session.incomingFrames.trySend(text)
                     }
                 } catch (t: Throwable) {
                     Log.w(TAG, "Error decoding P2P DataChannel frame: ${t.message}")
@@ -503,6 +512,7 @@ class PeerP2pDataTransport(
         session.isOpen = false
         session.openDeferred.complete(false)
         session.iceGatherDeferred.complete(Unit)
+        runCatching { session.incomingFrames.close() }
         val dc = session.dc
         val pc = session.pc
         session.dc = null

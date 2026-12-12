@@ -123,6 +123,13 @@ class LocalNetworkSignaling(
             SignalType.CALL_REJECT,
             SignalType.CALL_END
         )
+
+        private val AVATAR_RELAY_FALLBACK_TYPES = setOf(
+            SignalType.AVATAR_REQUEST,
+            SignalType.AVATAR_SYNC_START,
+            SignalType.AVATAR_SYNC_CHUNK,
+            SignalType.AVATAR_SYNC_END
+        )
     }
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -294,7 +301,8 @@ class LocalNetworkSignaling(
         val peerDeviceId: String,
         val avatarHash: String,
         val totalChunks: Int,
-        val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
+        val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
+        @Volatile var endReceived: Boolean = false
     )
 
     private val incomingMediaBuffers = ConcurrentHashMap<String, IncomingMediaBuffer>()
@@ -470,6 +478,7 @@ class LocalNetworkSignaling(
                         ) {
                             sendRecoveryBundleToPeer(friend.friendDeviceId)
                         }
+                        syncMyAvatarToPeer(friend.friendDeviceId)
                     }
                 }
                 val pendingPeers = repository.getPeersWithPendingOutgoingMessages()
@@ -582,6 +591,7 @@ class LocalNetworkSignaling(
                     if (onlineIds.isEmpty()) continue
 
                     val friends = repository.getFriendsOnce()
+                    val myAvatarHash = AvatarStore.getMyAvatarHash(context)
                     friends.forEach { friend ->
                         val peerId = friend.friendDeviceId
                         if (peerId !in onlineIds) return@forEach
@@ -594,6 +604,9 @@ class LocalNetworkSignaling(
                             friend.pairingSource == PENDING_RECOVERY_PAIR_SOURCE
                         ) {
                             sendRecoveryBundleToPeer(peerId)
+                        }
+                        if (myAvatarHash.isNotBlank() && syncedAvatarHashByPeer[peerId] != myAvatarHash) {
+                            syncMyAvatarToPeer(peerId)
                         }
                     }
 
@@ -739,6 +752,8 @@ class LocalNetworkSignaling(
                     publicDiscoverable = true,
                     pairCode = record.pairCode
                 )
+            } else {
+                syncMyAvatarToPeer(record.deviceId)
             }
 
             val needsPairSync = updatedFriend.pairingSource == PENDING_OFFLINE_PAIR_SOURCE ||
@@ -1952,17 +1967,17 @@ class LocalNetworkSignaling(
     }
 
     /**
-     * Broadcasts our newly uploaded profile photo to all currently online friends immediately.
+     * Broadcasts our newly uploaded profile photo to all online friends immediately (and also
+     * attempts saved friends whose presence heartbeat may be catching up).
      * Offline friends will receive it automatically the instant they come online.
      */
     fun broadcastMyAvatarToOnlinePeers() {
         syncedAvatarHashByPeer.clear()
         scope.launch {
-            val friendIds = repository.getFriendsOnce().map { it.friendDeviceId }.toSet()
-            val candidateIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys)
-                .filter { it in friendIds }
-                .distinct()
-            candidateIds.forEach { peerId ->
+            val allFriendIds = repository.getFriendsOnce().map { it.friendDeviceId }.distinct()
+            val onlineSet = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys).toSet()
+            val prioritized = allFriendIds.sortedByDescending { it in onlineSet }
+            prioritized.forEach { peerId ->
                 syncMyAvatarToPeer(peerId, force = true)
             }
         }
@@ -1975,11 +1990,8 @@ class LocalNetworkSignaling(
         syncedAvatarHashByPeer.clear()
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            val friendIds = repository.getFriendsOnce().map { it.friendDeviceId }.toSet()
-            val candidateIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys)
-                .filter { it in friendIds }
-                .distinct()
-            candidateIds.forEach { peerId ->
+            val allFriendIds = repository.getFriendsOnce().map { it.friendDeviceId }.distinct()
+            allFriendIds.forEach { peerId ->
                 val target = resolvePeerTarget(peerId) ?: return@forEach
                 runCatching {
                     sendPrivateOrSigned(
@@ -2018,6 +2030,11 @@ class LocalNetworkSignaling(
                 }
                 val chunkSize = if (isRelayRoute) RELAY_MEDIA_CHUNK_BYTES else MEDIA_CHUNK_BYTES
                 val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+                val inlineBase64 = if (bytes.size <= 72 * 1024) {
+                    Base64.encodeToString(bytes, Base64.NO_WRAP)
+                } else {
+                    ""
+                }
 
                 val startOk = sendPrivateOrSigned(
                     host = target.first,
@@ -2030,51 +2047,69 @@ class LocalNetworkSignaling(
                         put("avatarHash", myHash)
                         put("totalChunks", totalChunks)
                         put("listenPort", localPort)
+                        if (inlineBase64.isNotBlank()) {
+                            put("inlineData", inlineBase64)
+                        }
                     }
                 )
                 if (!startOk) return@launch
 
-                for (idx in 0 until totalChunks) {
-                    val from = idx * chunkSize
-                    val to = minOf(bytes.size, from + chunkSize)
-                    val slice = bytes.copyOfRange(from, to)
-                    val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
-                    var ok = false
-                    val attempts = if (isRelayRoute) 3 else 1
-                    for (a in 1..attempts) {
-                        ok = sendPrivateOrSigned(
-                            host = target.first,
-                            port = target.second,
-                            targetDeviceId = peerDeviceId,
-                            targetPublicKey = target.third,
-                            type = SignalType.AVATAR_SYNC_CHUNK,
-                            profile = profile,
-                            extra = JSONObject().apply {
-                                put("avatarHash", myHash)
-                                put("index", idx)
-                                put("data", encoded)
+                // If direct P2P DataChannel or LAN is open, also send chunk sequence for backwards
+                // compatibility with peers running older versions that don't read inlineData.
+                val hasDirectPath = p2pDataTransport.isChannelOpen(peerDeviceId) || !isRelayRoute
+                if (inlineBase64.isBlank() || hasDirectPath) {
+                    for (idx in 0 until totalChunks) {
+                        val from = idx * chunkSize
+                        val to = minOf(bytes.size, from + chunkSize)
+                        val slice = bytes.copyOfRange(from, to)
+                        val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
+                        var ok = false
+                        val attempts = if (isRelayRoute) 3 else 1
+                        for (a in 1..attempts) {
+                            ok = sendPrivateOrSigned(
+                                host = target.first,
+                                port = target.second,
+                                targetDeviceId = peerDeviceId,
+                                targetPublicKey = target.third,
+                                type = SignalType.AVATAR_SYNC_CHUNK,
+                                profile = profile,
+                                extra = JSONObject().apply {
+                                    put("avatarHash", myHash)
+                                    put("index", idx)
+                                    put("data", encoded)
+                                }
+                            )
+                            if (ok) break
+                            if (a < attempts) delay(250L * a)
+                        }
+                        if (!ok) {
+                            if (inlineBase64.isNotBlank()) {
+                                // Atomic inlineData in AVATAR_SYNC_START already delivered the avatar
+                                syncedAvatarHashByPeer[peerDeviceId] = myHash
                             }
-                        )
-                        if (ok) break
-                        if (a < attempts) delay(300L * a)
+                            return@launch
+                        }
+                        if (isRelayRoute) delay(60L)
                     }
-                    if (!ok) return@launch
-                    if (isRelayRoute) delay(80L)
-                }
 
-                val endOk = sendPrivateOrSigned(
-                    host = target.first,
-                    port = target.second,
-                    targetDeviceId = peerDeviceId,
-                    targetPublicKey = target.third,
-                    type = SignalType.AVATAR_SYNC_END,
-                    profile = profile,
-                    extra = JSONObject().apply {
-                        put("avatarHash", myHash)
-                        put("listenPort", localPort)
+                    // Brief settle pause so older concurrent receivers finish decrypting final chunk before END
+                    delay(120L)
+                    val endOk = sendPrivateOrSigned(
+                        host = target.first,
+                        port = target.second,
+                        targetDeviceId = peerDeviceId,
+                        targetPublicKey = target.third,
+                        type = SignalType.AVATAR_SYNC_END,
+                        profile = profile,
+                        extra = JSONObject().apply {
+                            put("avatarHash", myHash)
+                            put("listenPort", localPort)
+                        }
+                    )
+                    if (endOk || inlineBase64.isNotBlank()) {
+                        syncedAvatarHashByPeer[peerDeviceId] = myHash
                     }
-                )
-                if (endOk) {
+                } else {
                     syncedAvatarHashByPeer[peerDeviceId] = myHash
                 }
             } catch (_: Exception) {
@@ -2446,6 +2481,11 @@ class LocalNetworkSignaling(
             p2pDataTransport.sendIfAlreadyOpen(targetDeviceId, envelopeJson)
         } else if (logicalType == SignalType.HELLO || logicalType == SignalType.HELLO_ACK) {
             false
+        } else if (logicalType in AVATAR_RELAY_FALLBACK_TYPES) {
+            // Prefer direct P2P DataChannel; if NAT/emulator blocks STUN-only DataChannel,
+            // fall back to ephemeral auto-deleted E2EE inbox delivery so profile photos always sync.
+            p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson, waitForConnectMs = 4_500L) ||
+                internetRelay.publishToDevice(targetDeviceId, envelopeJson)
         } else {
             p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson)
         }
@@ -3348,45 +3388,80 @@ class LocalNetworkSignaling(
                         return
                     }
                     val hash = payload.optString("avatarHash", "")
-                    val total = rawTotal.coerceIn(1, 256)
                     if (hash.isNotBlank() && AvatarStore.getPeerAvatarHash(context, senderDeviceId) == hash) {
+                        incomingAvatarBuffers.remove(senderDeviceId)
                         return
                     }
-                    incomingAvatarBuffers[senderDeviceId] = IncomingAvatarBuffer(
-                        peerDeviceId = senderDeviceId,
-                        avatarHash = hash,
-                        totalChunks = total
-                    )
+                    // Fast atomic 1-packet path: apply inlineData immediately if present!
+                    val inlineData = payload.optString("inlineData", "")
+                    if (inlineData.isNotBlank()) {
+                        val decodedBytes = runCatching { Base64.decode(inlineData, Base64.NO_WRAP) }.getOrNull()
+                        if (decodedBytes != null && decodedBytes.isNotEmpty()) {
+                            incomingAvatarBuffers.remove(senderDeviceId)
+                            AvatarStore.savePeerAvatarBytes(
+                                context = context,
+                                peerDeviceId = senderDeviceId,
+                                expectedHash = hash,
+                                bytes = decodedBytes
+                            )
+                            return
+                        }
+                    }
+                    val total = rawTotal.coerceIn(1, 256)
+                    val existing = incomingAvatarBuffers[senderDeviceId]
+                    if (existing == null || existing.avatarHash != hash || existing.totalChunks != total) {
+                        incomingAvatarBuffers[senderDeviceId] = IncomingAvatarBuffer(
+                            peerDeviceId = senderDeviceId,
+                            avatarHash = hash,
+                            totalChunks = total
+                        )
+                    }
                 }
 
                 SignalType.AVATAR_SYNC_CHUNK -> {
-                    val buf = incomingAvatarBuffers[senderDeviceId] ?: return
                     val hash = payload.optString("avatarHash", "")
+                    if (hash.isNotBlank() && AvatarStore.getPeerAvatarHash(context, senderDeviceId) == hash) {
+                        incomingAvatarBuffers.remove(senderDeviceId)
+                        return
+                    }
+                    val buf = incomingAvatarBuffers[senderDeviceId] ?: return
                     if (buf.avatarHash.isNotBlank() && hash != buf.avatarHash) return
                     val idx = payload.optInt("index", -1)
                     if (idx !in 0 until buf.totalChunks) return
                     val data = Base64.decode(payload.optString("data", ""), Base64.NO_WRAP)
                     buf.chunks[idx] = data
+                    if (buf.chunks.size >= buf.totalChunks) {
+                        finalizeIncomingAvatarBuffer(senderDeviceId, buf)
+                    }
                 }
 
                 SignalType.AVATAR_SYNC_END -> {
-                    val buf = incomingAvatarBuffers.remove(senderDeviceId) ?: return
-                    if (buf.chunks.size < buf.totalChunks) return
-                    val out = ByteArrayOutputStream()
-                    for (i in 0 until buf.totalChunks) {
-                        buf.chunks[i]?.let { out.write(it) }
+                    val buf = incomingAvatarBuffers[senderDeviceId] ?: return
+                    buf.endReceived = true
+                    if (buf.chunks.size >= buf.totalChunks) {
+                        finalizeIncomingAvatarBuffer(senderDeviceId, buf)
                     }
-                    AvatarStore.savePeerAvatarBytes(
-                        context = context,
-                        peerDeviceId = senderDeviceId,
-                        expectedHash = buf.avatarHash,
-                        bytes = out.toByteArray()
-                    )
                 }
             }
         } catch (e: Exception) {
             Log.d(TAG, "Failed to process incoming packet: ${e.message}")
         }
+    }
+
+    private fun finalizeIncomingAvatarBuffer(senderDeviceId: String, buf: IncomingAvatarBuffer) {
+        if (buf.chunks.size < buf.totalChunks) return
+        if (!incomingAvatarBuffers.remove(senderDeviceId, buf)) return
+        val out = ByteArrayOutputStream()
+        for (i in 0 until buf.totalChunks) {
+            val part = buf.chunks[i] ?: return
+            out.write(part)
+        }
+        AvatarStore.savePeerAvatarBytes(
+            context = context,
+            peerDeviceId = senderDeviceId,
+            expectedHash = buf.avatarHash,
+            bytes = out.toByteArray()
+        )
     }
 
     private fun recordDiscoveredPeer(

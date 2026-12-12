@@ -369,7 +369,13 @@ private fun RoomParticipantRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        OurCallAvatar(username = participant.username, isOnline = true, size = 48.dp)
+        OurCallAvatar(
+            username = participant.username,
+            deviceId = participant.deviceId,
+            isSelf = isMe,
+            isOnline = true,
+            size = 48.dp
+        )
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = if (isMe) "${participant.username} (You)" else participant.username,

@@ -20,7 +20,7 @@ android {
     val appVersionMajor = 1
     val appVersionMinor = 4
     val appVersionPatch = 0
-    val ciBuildNumber = (findProperty("OURCALL_BUILD_NUMBER") as? String)?.toIntOrNull() ?: 8
+    val ciBuildNumber = (findProperty("OURCALL_BUILD_NUMBER") as? String)?.toIntOrNull() ?: 11
     val ciGithubRepo = (findProperty("OURCALL_GITHUB_REPO") as? String)?.trim().orEmpty()
     val ciBuildSha = (findProperty("OURCALL_BUILD_SHA") as? String)?.trim().orEmpty().ifBlank { "local" }
 

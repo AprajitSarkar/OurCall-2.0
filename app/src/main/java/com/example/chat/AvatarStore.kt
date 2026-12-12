@@ -23,8 +23,9 @@ object AvatarStore {
     private const val AVATAR_DIR = "avatars"
     private const val MY_AVATAR_FILE = "my_avatar.jpg"
     private const val MY_AVATAR_HASH_FILE = "my_avatar.hash"
-    private const val TARGET_SIZE_PX = 640
-    private const val JPEG_QUALITY = 84
+    private const val TARGET_SIZE_PX = 512
+    private const val JPEG_QUALITY = 82
+    private const val MAX_SINGLE_PACKET_BYTES = 52 * 1024
 
     @Volatile
     private var appContext: Context? = null
@@ -146,7 +147,13 @@ object AvatarStore {
             }
 
             val baos = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+            var quality = JPEG_QUALITY
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            while (baos.size() > MAX_SINGLE_PACKET_BYTES && quality > 54) {
+                baos.reset()
+                quality -= 10
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            }
             val bytes = baos.toByteArray()
 
             if (scaled !== cropped) scaled.recycle()
