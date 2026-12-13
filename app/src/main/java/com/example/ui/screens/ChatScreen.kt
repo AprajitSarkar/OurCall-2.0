@@ -85,6 +85,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.LooksOne
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MusicNote
@@ -94,6 +95,8 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.ShareLocation
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -199,6 +202,14 @@ fun ChatScreen(
     onConsumeOneClickFile: (String, Long) -> Unit = { id, _ -> onConsumeViewOnce(id) },
     onDeleteMessages: (List<String>) -> Unit = {},
     onOpenThemeSettings: () -> Unit = {},
+    currentLocationFix: com.example.location.DeviceLocationFix? = null,
+    isLocationProviderEnabled: Boolean = true,
+    onAcquireLocationPreview: () -> Unit = {},
+    onReleaseLocationPreview: () -> Unit = {},
+    onRefreshLocationFix: () -> Unit = {},
+    onSendCurrentLocation: (lat: Double, lng: Double, accuracy: Float, caption: String) -> Unit = { _, _, _, _ -> },
+    onStartLiveLocation: (durationMinutes: Int, lat: Double, lng: Double, accuracy: Float, caption: String) -> Unit = { _, _, _, _, _ -> },
+    onStopLiveLocation: (messageId: String) -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -208,6 +219,8 @@ fun ChatScreen(
     var draftText by remember { mutableStateOf("") }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showInAppCamera by remember { mutableStateOf(false) }
+    var showLocationPicker by remember { mutableStateOf(false) }
+    var viewingLocationMessageId by remember { mutableStateOf<String?>(null) }
     var pendingDraft by remember { mutableStateOf<PendingMediaDraft?>(null) }
     var draftCaption by remember { mutableStateOf("") }
     var draftViewOnce by remember { mutableStateOf(false) }
@@ -440,6 +453,40 @@ fun ChatScreen(
                     sizeBytes = copied.third
                 )
             }
+        }
+    }
+
+    // Runtime foreground location permission launcher (requested ONLY when user taps Location)
+    val locationPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            showLocationPicker = true
+        } else {
+            onShowMessage("Location permission is needed to share your location")
+        }
+    }
+
+    fun openLocationPickerWithPermission() {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasFine || hasCoarse) {
+            showLocationPicker = true
+        } else {
+            locationPermLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
         }
     }
 
@@ -796,36 +843,92 @@ fun ChatScreen(
             onDismissRequest = { showAttachSheet = false },
             containerColor = MaterialTheme.colorScheme.surfaceContainer
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 20.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                AttachOption(Icons.Filled.PhotoCamera, "Camera") {
-                    showAttachSheet = false
-                    showInAppCamera = true
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachOption(Icons.Filled.PhotoCamera, "Camera") {
+                        showAttachSheet = false
+                        showInAppCamera = true
+                    }
+                    AttachOption(Icons.Filled.Image, "Photo/GIF") {
+                        showAttachSheet = false
+                        visualPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }
+                    AttachOption(Icons.Filled.Videocam, "Video") {
+                        showAttachSheet = false
+                        visualPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                    }
                 }
-                AttachOption(Icons.Filled.Image, "Photo/GIF") {
-                    showAttachSheet = false
-                    visualPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                }
-                AttachOption(Icons.Filled.Videocam, "Video") {
-                    showAttachSheet = false
-                    visualPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                }
-                AttachOption(Icons.Filled.AudioFile, "Audio") {
-                    showAttachSheet = false
-                    audioDocLauncher.launch(arrayOf("audio/*"))
-                }
-                AttachOption(Icons.Filled.InsertDriveFile, "File") {
-                    showAttachSheet = false
-                    fileDocLauncher.launch(arrayOf("*/*"))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachOption(Icons.Filled.AudioFile, "Audio") {
+                        showAttachSheet = false
+                        audioDocLauncher.launch(arrayOf("audio/*"))
+                    }
+                    AttachOption(Icons.Filled.InsertDriveFile, "File") {
+                        showAttachSheet = false
+                        fileDocLauncher.launch(arrayOf("*/*"))
+                    }
+                    AttachOption(
+                        icon = Icons.Filled.LocationOn,
+                        label = "Location",
+                        testTag = "attach_location_option"
+                    ) {
+                        showAttachSheet = false
+                        openLocationPickerWithPermission()
+                    }
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
         }
+    }
+
+    if (showLocationPicker) {
+        LocationPickerDialog(
+            peerUsername = friend.username,
+            currentFix = currentLocationFix,
+            isProviderEnabled = isLocationProviderEnabled,
+            onAcquireTracking = onAcquireLocationPreview,
+            onReleaseTracking = onReleaseLocationPreview,
+            onRefreshFix = onRefreshLocationFix,
+            onSendCurrentLocation = onSendCurrentLocation,
+            onStartLiveLocation = onStartLiveLocation,
+            onDismiss = { showLocationPicker = false }
+        )
+    }
+
+    val viewingLocationMsg = viewingLocationMessageId?.let { id ->
+        messages.firstOrNull { it.messageId == id }
+    }
+    if (viewingLocationMsg != null) {
+        val hasLocPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        LiveLocationFullScreenDialog(
+            message = viewingLocationMsg,
+            peerUsername = friend.username,
+            myCurrentFix = currentLocationFix,
+            hasLocationPermission = hasLocPerm,
+            onAcquireTracking = onAcquireLocationPreview,
+            onReleaseTracking = onReleaseLocationPreview,
+            onStopSharing = onStopLiveLocation,
+            onShareMyLiveLocation = { openLocationPickerWithPermission() },
+            onDismiss = { viewingLocationMessageId = null }
+        )
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -1046,7 +1149,15 @@ fun ChatScreen(
                                             }
                                         },
                                         onSeekAudio = { frac -> seekAudioPlayback(msg.messageId, frac) },
-                                        onCancelTransfer = { onCancelTransfer(msg.messageId) }
+                                        onCancelTransfer = { onCancelTransfer(msg.messageId) },
+                                        onOpenLocation = {
+                                            if (inSelectionMode) {
+                                                selectedMessageIds = if (isSelected) selectedMessageIds - msg.messageId else selectedMessageIds + msg.messageId
+                                            } else {
+                                                viewingLocationMessageId = msg.messageId
+                                            }
+                                        },
+                                        onStopLiveLocation = { onStopLiveLocation(msg.messageId) }
                                     )
                                 }
                             }
@@ -1381,12 +1492,15 @@ private fun AnimatedGifView(
 private fun AttachOption(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
+    testTag: String? = null,
     onClick: () -> Unit
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.clickable(onClick = onClick)
+        modifier = Modifier
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+            .clickable(onClick = onClick)
     ) {
         Box(
             modifier = Modifier
@@ -1473,7 +1587,9 @@ private fun ChatBubbleItem(
     onOpenExternalFile: () -> Unit,
     onToggleAudio: () -> Unit,
     onSeekAudio: (Float) -> Unit,
-    onCancelTransfer: () -> Unit
+    onCancelTransfer: () -> Unit,
+    onOpenLocation: () -> Unit = {},
+    onStopLiveLocation: () -> Unit = {}
 ) {
     val bubbleColor = if (msg.isOutgoing) {
         MaterialTheme.colorScheme.primaryContainer
@@ -1810,13 +1926,192 @@ private fun ChatBubbleItem(
                         }
                     }
 
+                    // WhatsApp-style Location & Live Location Bubble Card (Free Satellite preview)
+                    msg.messageType == ChatMessageType.LOCATION.name || msg.messageType == ChatMessageType.LIVE_LOCATION.name -> {
+                        val loc = remember(msg.textContent) {
+                            com.example.location.LocationMessagePayload.fromJson(msg.textContent)
+                        }
+                        if (loc != null) {
+                            var nowTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+                            LaunchedEffect(loc.isLive, loc.isStopped, loc.expiresAt) {
+                                if (loc.isLive && !loc.isStopped) {
+                                    while (true) {
+                                        nowTick = System.currentTimeMillis()
+                                        kotlinx.coroutines.delay(5_000L)
+                                    }
+                                }
+                            }
+                            val isLiveNow = loc.isLiveActive(nowTick)
+                            val pinLabel = if (msg.isOutgoing) "You" else peerUsername
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = onOpenLocation)
+                                    .testTag("chat_location_card_${msg.messageId}"),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(148.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (isLiveNow) OnlinePulseGreen.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                ) {
+                                    com.example.ui.components.FreeSlippyMap(
+                                        centerLatitude = loc.latitude,
+                                        centerLongitude = loc.longitude,
+                                        zoom = 15.6f,
+                                        layer = com.example.ui.components.FreeMapLayer.SATELLITE,
+                                        markers = listOf(
+                                            com.example.ui.components.MapPinMarker(
+                                                id = msg.messageId,
+                                                latitude = loc.latitude,
+                                                longitude = loc.longitude,
+                                                label = pinLabel,
+                                                accentColor = if (isLiveNow) OnlinePulseGreen else Color(0xFFF59E0B),
+                                                isLivePulsing = isLiveNow
+                                            )
+                                        ),
+                                        interactive = false,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    // Top badge (LIVE countdown or Pinned Location)
+                                    Surface(
+                                        color = if (isLiveNow) Color(0xD80A2B1F) else Color.Black.copy(alpha = 0.72f),
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isLiveNow) OnlinePulseGreen else Color(0xFFF59E0B))
+                                            )
+                                            Text(
+                                                text = when {
+                                                    isLiveNow -> "LIVE • ${com.example.location.LocationGeoUtils.formatRemainingTime(loc.remainingMillis(nowTick))}"
+                                                    loc.isLive -> "Live location ended"
+                                                    else -> "Location"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        color = Color.Black.copy(alpha = 0.65f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "Tap map",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (loc.isLive) Icons.Filled.ShareLocation else Icons.Filled.LocationOn,
+                                        contentDescription = null,
+                                        tint = if (isLiveNow) OnlinePulseGreen else textColor.copy(alpha = 0.8f),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = when {
+                                                isLiveNow -> if (msg.isOutgoing) "Sharing live location" else "$peerUsername's live location"
+                                                loc.isLive -> "Live location ended"
+                                                else -> "Shared location"
+                                            },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = textColor
+                                        )
+                                        Text(
+                                            text = if (loc.isLive) {
+                                                com.example.location.LocationGeoUtils.formatRelativeUpdated(loc.updatedAt, nowTick)
+                                            } else {
+                                                com.example.location.LocationGeoUtils.formatCoordinates(loc.latitude, loc.longitude)
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = textColor.copy(alpha = 0.72f)
+                                        )
+                                    }
+                                }
+
+                                if (loc.caption.isNotBlank()) {
+                                    Text(loc.caption, style = MaterialTheme.typography.bodyMedium, color = textColor)
+                                }
+
+                                if (msg.isOutgoing && isLiveNow) {
+                                    Surface(
+                                        color = CallCrimsonDark.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(1.dp, CallCrimsonDark.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                            .clickable(onClick = onStopLiveLocation)
+                                            .testTag("chat_stop_live_location_${msg.messageId}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.StopCircle,
+                                                contentDescription = null,
+                                                tint = CallCrimsonDark,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = "Stop sharing",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = CallCrimsonDark
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Text("Location", style = MaterialTheme.typography.bodyMedium, color = textColor)
+                        }
+                    }
+
                     else -> {
                         Text(msg.textContent, style = MaterialTheme.typography.bodyMedium, color = textColor)
                     }
                 }
 
                 // Live Uploading Progress Bar when actively sending queued/live media/files
-                if (msg.isOutgoing && (progress != null || (msg.deliveryStatus == ChatDeliveryStatus.SENDING.name && msg.messageType != ChatMessageType.TEXT.name))) {
+                if (msg.isOutgoing && (progress != null || (msg.deliveryStatus == ChatDeliveryStatus.SENDING.name && msg.messageType != ChatMessageType.TEXT.name && msg.messageType != ChatMessageType.LOCATION.name && msg.messageType != ChatMessageType.LIVE_LOCATION.name))) {
                     val pct = ((progress ?: 0.05f) * 100f).toInt().coerceIn(1, 99)
                     Column(
                         modifier = Modifier

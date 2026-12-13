@@ -196,9 +196,11 @@ class CallForegroundService : Service() {
             if (includeProjection) {
                 fullTypes = fullTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             }
-            if (fullTypes != 0) candidates.add(fullTypes)
-
             if (includeProjection) {
+                // Prioritize MEDIA_PROJECTION-inclusive masks; try full combination first,
+                // then MICROPHONE+MEDIA_PROJECTION, then pure MEDIA_PROJECTION in case CAMERA/MIC
+                // is transiently blocked while returning from the system consent dialog.
+                if (fullTypes != 0) candidates.add(fullTypes)
                 if (hasMic) {
                     candidates.add(
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
@@ -206,8 +208,9 @@ class CallForegroundService : Service() {
                     )
                 }
                 candidates.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-            } else if (hasMic) {
-                candidates.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                if (fullTypes != 0) candidates.add(fullTypes)
+                if (hasMic) candidates.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             }
 
             for (typeMask in candidates.distinct()) {

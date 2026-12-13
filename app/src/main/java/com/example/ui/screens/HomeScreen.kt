@@ -952,6 +952,12 @@ private fun PeerRow(
                             "Audio • ${latestMessage.fileName ?: "track"}"
                         latestMessage.messageType == ChatMessageType.FILE.name ->
                             "File • ${latestMessage.fileName ?: "attachment"}"
+                        latestMessage.messageType == ChatMessageType.LIVE_LOCATION.name -> {
+                            val loc = com.example.location.LocationMessagePayload.fromJson(latestMessage.textContent)
+                            if (loc?.isLiveActive() == true) "Live location" else "Live location ended"
+                        }
+                        latestMessage.messageType == ChatMessageType.LOCATION.name ->
+                            "Location"
                         latestMessage.messageType == ChatMessageType.CALL_LOG.name ->
                             "${latestMessage.textContent}${if (latestMessage.durationSeconds > 0) " • ${formatDuration(latestMessage.durationSeconds)}" else ""}"
                         else -> latestMessage.textContent

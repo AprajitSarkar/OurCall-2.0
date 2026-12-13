@@ -27,7 +27,9 @@ enum class ChatMessageType {
     AUDIO,
     VOICE_NOTE,
     FILE,
-    CALL_LOG
+    CALL_LOG,
+    LOCATION,
+    LIVE_LOCATION
 }
 
 enum class ChatDeliveryStatus {

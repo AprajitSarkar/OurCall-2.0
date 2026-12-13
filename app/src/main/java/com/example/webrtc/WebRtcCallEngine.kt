@@ -1,5 +1,6 @@
 package com.example.webrtc
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -134,8 +135,11 @@ class WebRtcCallEngine(private val context: Context) {
 
     private var screenVideoSource: VideoSource? = null
     private var screenVideoTrack: VideoTrack? = null
-    private var screenCapturer: ScreenCapturerAndroid? = null
+    private var screenCapturer: SafeScreenCapturer? = null
     private var screenTextureHelper: SurfaceTextureHelper? = null
+    @Volatile
+    var lastScreenShareError: String? = null
+        private set
 
     private var cameraSender: RtpSender? = null
     private var screenSender: RtpSender? = null
@@ -624,10 +628,18 @@ class WebRtcCallEngine(private val context: Context) {
         projectionIntent: Intent,
         resolution: ResolutionOption,
         fpsOption: FpsOption,
-        onProjectionStopped: () -> Unit
+        onProjectionStopped: () -> Unit,
+        resultCode: Int = Activity.RESULT_OK
     ): Boolean {
-        val pc = peerConnection ?: return false
-        val f = factory ?: return false
+        lastScreenShareError = null
+        val pc = peerConnection ?: run {
+            lastScreenShareError = "Call connection is not active yet"
+            return false
+        }
+        val f = factory ?: run {
+            lastScreenShareError = "Video engine not initialized"
+            return false
+        }
         stopScreenShareInternal()
 
         currentScreenResolution = resolution
@@ -641,7 +653,11 @@ class WebRtcCallEngine(private val context: Context) {
                     onProjectionStopped()
                 }
             }
-            val capturer = ScreenCapturerAndroid(projectionIntent, callback)
+            val capturer = SafeScreenCapturer(
+                resultCode = resultCode,
+                projectionPermissionData = projectionIntent,
+                externalCallback = callback
+            )
             screenCapturer = capturer
 
             val sSource = f.createVideoSource(true)
@@ -652,18 +668,11 @@ class WebRtcCallEngine(private val context: Context) {
             val helper = SurfaceTextureHelper.create("OurCallScreen_${sessionSeq.get()}", eglBase.eglBaseContext)
             screenTextureHelper = helper
             capturer.initialize(helper, context.applicationContext, sSource.capturerObserver)
-            try {
-                capturer.startCapture(profile.width, profile.height, profile.fps)
-            } catch (firstErr: Exception) {
-                Log.w(TAG, "Screen capture ${profile.width}x${profile.height}@${profile.fps} failed, falling back to 720p@30: ${firstErr.message}")
-                val fallbackW = if (profile.width >= profile.height) 1280 else 720
-                val fallbackH = if (profile.width >= profile.height) 720 else 1280
-                capturer.startCapture(fallbackW, fallbackH, 30)
-            }
+            capturer.startCapture(profile.width, profile.height, profile.fps)
 
             // Capture Android 10+ system playback audio and stream encoded 20ms IMA-ADPCM packets over DataChannel
             try {
-                val projection = capturer.mediaProjection
+                val projection = capturer.activeMediaProjection
                 if (projection != null) {
                     systemAudioMixer.start(projection) { encodedPacket ->
                         sendScreenAudioPacket(encodedPacket)
@@ -702,8 +711,9 @@ class WebRtcCallEngine(private val context: Context) {
                 isScreenSharing = true
             )
             true
-        } catch (e: Exception) {
-            Log.e(TAG, "Screen share failed: ${e.message}", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Screen share failed: ${t.message}", t)
+            lastScreenShareError = t.message
             stopScreenShareInternal()
             false
         }
@@ -1237,22 +1247,53 @@ class WebRtcCallEngine(private val context: Context) {
         val track = cameraVideoTrack ?: return@withLock null
         if (!track.enabled()) return@withLock null
 
-        val resolvedCameraId = activeCameraId ?: run {
+        val isFrontNow = currentIsFrontCamera
+        val restoreBackTorch = _isBackTorchEnabled.value && !isFrontNow
+        val effectiveRearFlash = (useFlash || restoreBackTorch) && !isFrontNow
+
+        // Always pick a camera matching the active facing — and when rear flash is requested,
+        // guarantee a rear lens that actually has FLASH_INFO_AVAILABLE = true (critical on multi-lens phones!)
+        val resolvedCameraId = run {
             try {
-                val enumerator = Camera2Enumerator(context.applicationContext)
-                enumerator.deviceNames.firstOrNull {
-                    if (currentIsFrontCamera) enumerator.isFrontFacing(it) else enumerator.isBackFacing(it)
-                } ?: enumerator.deviceNames.firstOrNull()
+                val cm = context.applicationContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                val targetFacing = if (isFrontNow) {
+                    CameraCharacteristics.LENS_FACING_FRONT
+                } else {
+                    CameraCharacteristics.LENS_FACING_BACK
+                }
+                val currentId = activeCameraId
+                val currentMatches = if (cm != null && currentId != null) {
+                    try {
+                        val c = cm.getCameraCharacteristics(currentId)
+                        val facingOk = c.get(CameraCharacteristics.LENS_FACING) == targetFacing
+                        val flashOk = !effectiveRearFlash || c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        facingOk && flashOk
+                    } catch (_: Exception) {
+                        false
+                    }
+                } else false
+
+                if (currentMatches && currentId != null) {
+                    currentId
+                } else if (cm != null) {
+                    cm.cameraIdList.firstOrNull { id ->
+                        val c = cm.getCameraCharacteristics(id)
+                        c.get(CameraCharacteristics.LENS_FACING) == targetFacing &&
+                            (!effectiveRearFlash || c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+                    } ?: cm.cameraIdList.firstOrNull { id ->
+                        cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
+                    } ?: activeCameraId
+                } else {
+                    activeCameraId
+                }
             } catch (_: Exception) {
-                null
+                activeCameraId
             }
         }
 
         val capturer = cameraCapturer
         val profile = lastCameraProfile
         val tokenBefore = sessionSeq.get()
-        val restoreBackTorch = _isBackTorchEnabled.value && !currentIsFrontCamera
-        val effectiveRearFlash = (useFlash || restoreBackTorch) && !currentIsFrontCamera
 
         if (resolvedCameraId != null && capturer != null) {
             var hardwareBytes: ByteArray? = null
@@ -1265,14 +1306,14 @@ class WebRtcCallEngine(private val context: Context) {
                     }
                 }
                 // Let Camera2 HAL release the active camera device cleanly
-                delay(180L)
+                delay(200L)
                 if (sessionSeq.get() == tokenBefore && peerConnection != null) {
                     hardwareBytes = withContext(Dispatchers.IO) {
                         FullResCameraStillCapturer.captureJpegBytes(
                             context = context.applicationContext,
                             cameraId = resolvedCameraId,
                             useFlash = effectiveRearFlash,
-                            timeoutMs = 6_500L
+                            timeoutMs = if (effectiveRearFlash) 8_000L else 6_500L
                         )
                     }
                 }
@@ -1305,13 +1346,26 @@ class WebRtcCallEngine(private val context: Context) {
             }
 
             if (hardwareBytes != null && hardwareBytes.isNotEmpty()) {
-                Log.d(TAG, "Captured full-sensor hardware JPEG: ${hardwareBytes.size} bytes")
+                Log.d(TAG, "Captured full-sensor hardware JPEG: ${hardwareBytes.size} bytes (flash=$effectiveRearFlash)")
                 return@withLock hardwareBytes
             }
         }
 
-        // Graceful fallback if Camera2 still capture was unavailable on this device
-        val fallbackBitmap = captureLocalCameraFrame() ?: return@withLock null
+        // Graceful fallback if Camera2 still capture was unavailable on this device —
+        // still fire the real back LED torch during capture if flash was enabled!
+        val needFallbackTorch = effectiveRearFlash && !restoreBackTorch
+        if (needFallbackTorch) {
+            delay(220L)
+            setBackCameraTorch(true)
+            delay(550L)
+        }
+        val fallbackBitmap = try {
+            captureLocalCameraFrame()
+        } finally {
+            if (needFallbackTorch) {
+                setBackCameraTorch(false)
+            }
+        } ?: return@withLock null
         return@withLock try {
             val out = ByteArrayOutputStream()
             fallbackBitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)

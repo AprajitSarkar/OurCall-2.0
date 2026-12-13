@@ -15,6 +15,7 @@ import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -194,9 +195,17 @@ object FullResCameraStillCapturer {
             fun triggerStillCapture() {
                 if (!stillTriggered.compareAndSet(false, true)) return
                 try {
-                    try { activeSession.stopRepeating() } catch (_: Exception) {}
+                    // CRITICAL: Do NOT call stopRepeating() when rear hardware flash is active —
+                    // stopping the repeating request immediately turns off FLASH_MODE_TORCH on
+                    // Samsung/Xiaomi/Qualcomm HALs right before the still frame exposes!
+                    if (!activeFlashTorch) {
+                        try { activeSession.stopRepeating() } catch (_: Exception) {}
+                    }
                     val stillReq = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(imageReader.surface)
+                        if (activeFlashTorch) {
+                            addTarget(previewSurface)
+                        }
                         set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
@@ -229,7 +238,7 @@ object FullResCameraStillCapturer {
                 }
             }
 
-            // Brief AE/AWB/AF warmup so auto-exposure & white balance settle cleanly (prevents dark frames)
+            // AE/AWB/AF warmup so auto-exposure, white balance, and rear LED torch reach full brightness
             val previewReq = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(previewSurface)
                 set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
@@ -243,6 +252,7 @@ object FullResCameraStillCapturer {
                 }
             }.build()
 
+            val warmupStartMs = SystemClock.elapsedRealtime()
             val warmupFrames = AtomicInteger(0)
             activeSession.setRepeatingRequest(
                 previewReq,
@@ -254,13 +264,21 @@ object FullResCameraStillCapturer {
                     ) {
                         if (stillTriggered.get()) return
                         val count = warmupFrames.incrementAndGet()
+                        val elapsedMs = SystemClock.elapsedRealtime() - warmupStartMs
                         val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
                         val aeReady = aeState == null ||
                             aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
                             aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
                             aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
-                        if ((count >= 5 && aeReady) || count >= 14) {
-                            triggerStillCapture()
+                        if (activeFlashTorch) {
+                            // Keep real back LED brightly lit for at least 650ms so subject is fully lit and AE settles
+                            if ((elapsedMs >= 650L && count >= 10 && aeReady) || elapsedMs >= 1_150L) {
+                                triggerStillCapture()
+                            }
+                        } else {
+                            if ((count >= 5 && aeReady) || count >= 14) {
+                                triggerStillCapture()
+                            }
                         }
                     }
                 },
@@ -268,7 +286,7 @@ object FullResCameraStillCapturer {
             )
 
             // Fallback warmup trigger in case camera delivers slow preview frames
-            handler.postDelayed({ triggerStillCapture() }, 550L)
+            handler.postDelayed({ triggerStillCapture() }, if (activeFlashTorch) 1_250L else 550L)
 
             return withTimeoutOrNull(timeoutMs) { resultDeferred.await() }
         } catch (t: Throwable) {

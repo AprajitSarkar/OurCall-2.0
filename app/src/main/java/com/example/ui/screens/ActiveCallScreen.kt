@@ -201,6 +201,12 @@ fun ActiveCallScreen(
     onDismissInCallPopup: () -> Unit,
     onSaveInCallPopup: () -> Unit,
     onOpenOneClickInCallPopupFile: () -> Unit,
+    chatMessages: List<com.example.data.local.ChatMessageEntity> = emptyList(),
+    isPeerTyping: Boolean = false,
+    onToggleSilentMode: () -> Unit = {},
+    onSendSilentChatText: (String) -> Unit = {},
+    onSilentTypingChanged: (Boolean) -> Unit = {},
+    onMarkSilentChatRead: () -> Unit = {},
     onMinimize: () -> Unit,
     onEndCall: () -> Unit
 ) {
@@ -219,24 +225,6 @@ fun ActiveCallScreen(
         hostView.keepScreenOn = shouldKeepScreenOn
         onDispose {
             hostView.keepScreenOn = false
-        }
-    }
-
-    // Front-camera screen flash glow: temporarily boost window screen brightness to 100% and restore cleanly
-    DisposableEffect(callState.isScreenFlashGlowing) {
-        val window = (context as? Activity)?.window
-        val previousBrightness = window?.attributes?.screenBrightness ?: -1f
-        if (callState.isScreenFlashGlowing && window != null) {
-            val lp = window.attributes
-            lp.screenBrightness = 1.0f
-            window.attributes = lp
-        }
-        onDispose {
-            if (callState.isScreenFlashGlowing && window != null) {
-                val lp = window.attributes
-                lp.screenBrightness = previousBrightness
-                window.attributes = lp
-            }
         }
     }
 
@@ -289,7 +277,7 @@ fun ActiveCallScreen(
     var zoomHudVisible by remember(callState.callId) { mutableStateOf(false) }
     var zoomChangeTick by remember(callState.callId) { mutableIntStateOf(0) }
     var isCapturingScreenshot by remember { mutableStateOf(false) }
-    var showShutterFlash by remember { mutableStateOf(false) }
+    var silentDraftText by remember(callState.callId) { mutableStateOf("") }
 
     // Continuous 1:1 finger-tracked Controls Sheet state
     var controlsSheetHeightPx by remember { mutableFloatStateOf(1600f) }
@@ -315,13 +303,6 @@ fun ActiveCallScreen(
                 targetValue = controlsSheetHeightPx,
                 animationSpec = spring(dampingRatio = 0.90f, stiffness = 420f)
             )
-        }
-    }
-
-    LaunchedEffect(showShutterFlash) {
-        if (showShutterFlash) {
-            delay(140L)
-            showShutterFlash = false
         }
     }
 
@@ -371,12 +352,19 @@ fun ActiveCallScreen(
     val isVideoActive = callState.callType == CallType.VIDEO &&
         callState.phase != CallPhase.INCOMING_RINGING &&
         callState.phase != CallPhase.ENDED
-    val canAutoHideHud = isVideoActive &&
-        callState.hasRemoteVideo &&
+    val canAutoHideHud = (isVideoActive && callState.hasRemoteVideo || callState.isSilentModeEnabled) &&
         !callState.isLocalScreenSharing &&
         callState.phase == CallPhase.CONNECTED &&
         !showAudioSheet && !isControlsSheetOpen && !showShareSheet && !showTextShareDialog &&
         !showSafetyDialog && dockMorphMode == DockMorphMode.NONE
+
+    // The moment Silent Mode is toggled ON, hide the bottom call buttons right away so
+    // the transparent chat history + text/send input bar take their place seamlessly.
+    LaunchedEffect(callState.isSilentModeEnabled) {
+        if (callState.isSilentModeEnabled && callState.phase == CallPhase.CONNECTED) {
+            hudVisible = false
+        }
+    }
 
     LaunchedEffect(canAutoHideHud, hudVisible, hudInteractionTick) {
         if (!canAutoHideHud) {
@@ -1379,9 +1367,8 @@ fun ActiveCallScreen(
                             onCaptureScreenshot = { modeOverride ->
                                 if (!isCapturingScreenshot) {
                                     isCapturingScreenshot = true
-                                    onTakeRemoteScreenshot(modeOverride) { saved ->
+                                    onTakeRemoteScreenshot(modeOverride) { _ ->
                                         isCapturingScreenshot = false
-                                        if (saved) showShutterFlash = true
                                     }
                                 }
                             },
@@ -1409,6 +1396,39 @@ fun ActiveCallScreen(
                         )
                     }
                 }
+            }
+
+            // 5b. Transparent In-Call Silent Mode Chat (appears the moment bottom buttons hide!)
+            val showSilentChat = callState.isSilentModeEnabled &&
+                !hudVisible &&
+                canAutoHideHud &&
+                callState.phase == CallPhase.CONNECTED &&
+                callState.inCallPopupMedia == null
+            AnimatedVisibility(
+                visible = showSilentChat,
+                enter = fadeIn(tween(220)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                InCallSilentChatOverlay(
+                    messages = chatMessages,
+                    isPeerTyping = isPeerTyping,
+                    draftText = silentDraftText,
+                    onDraftTextChange = { next ->
+                        silentDraftText = next
+                        onSilentTypingChanged(next.isNotBlank())
+                    },
+                    onSendText = { textToSend ->
+                        silentDraftText = ""
+                        onSilentTypingChanged(false)
+                        onSendSilentChatText(textToSend)
+                    },
+                    onTapBackgroundToShowHud = {
+                        hudVisible = true
+                        hudInteractionTick++
+                    },
+                    onMarkRead = onMarkSilentChatRead
+                )
             }
         }
 
@@ -1444,6 +1464,7 @@ fun ActiveCallScreen(
                     onTogglePrivacyShield = onTogglePrivacyShield,
                     onSelectScreenshotCaptureMode = onSelectScreenshotCaptureMode,
                     onToggleScreenshotFlash = onToggleScreenshotFlash,
+                    onToggleSilentMode = onToggleSilentMode,
                     onEnterPipMode = onEnterPipMode
                 )
             }
@@ -1457,35 +1478,6 @@ fun ActiveCallScreen(
                 onSave = onSaveInCallPopup,
                 onOpenOneClickFile = onOpenOneClickInCallPopupFile,
                 onDismiss = onDismissInCallPopup
-            )
-        }
-
-        // Brief camera shutter flash pulse when a clean remote-camera screenshot succeeds
-        AnimatedVisibility(
-            visible = showShutterFlash,
-            enter = fadeIn(tween(45)),
-            exit = fadeOut(tween(130)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.White.copy(alpha = 0.38f))
-            )
-        }
-
-        // Front-camera Selfie Screen-Flash full-brightness white glow during remote HD photo capture
-        AnimatedVisibility(
-            visible = callState.isScreenFlashGlowing,
-            enter = fadeIn(tween(60)),
-            exit = fadeOut(tween(160)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.White)
-                    .testTag("front_camera_screen_flash_overlay")
             )
         }
     }

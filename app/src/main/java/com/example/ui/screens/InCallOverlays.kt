@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
@@ -331,6 +332,7 @@ fun InCallMoreOptionsContent(
     onTogglePrivacyShield: () -> Unit,
     onSelectScreenshotCaptureMode: (ScreenshotCaptureMode) -> Unit,
     onToggleScreenshotFlash: () -> Unit,
+    onToggleSilentMode: () -> Unit = {},
     onEnterPipMode: () -> Unit
 ) {
     // Every setting collapsed by default; ONLY Device Details at the bottom expanded by default
@@ -410,6 +412,79 @@ fun InCallMoreOptionsContent(
                     if (callState.isLocalScreenSharing) onStopScreenShare() else onRequestScreenShare()
                 }
             )
+        }
+
+        // Silent Mode (Transparent In-Call Chat) toggle card
+        Surface(
+            color = if (callState.isSilentModeEnabled) {
+                OnlinePulseGreen.copy(alpha = 0.14f)
+            } else {
+                MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+            },
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(
+                    width = 1.dp,
+                    color = if (callState.isSilentModeEnabled) {
+                        OnlinePulseGreen.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    },
+                    shape = RoundedCornerShape(16.dp)
+                )
+                .clickable {
+                    val turningOn = !callState.isSilentModeEnabled
+                    onToggleSilentMode()
+                    if (turningOn) onDismiss()
+                }
+                .testTag("in_call_silent_mode_card")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ChatBubbleOutline,
+                        contentDescription = null,
+                        tint = if (callState.isSilentModeEnabled) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Column {
+                        Text(
+                            text = "Silent Mode",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (callState.isSilentModeEnabled) {
+                                "ON • Transparent live chat shows when controls hide"
+                            } else {
+                                "Type messages over live video without speaking"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Switch(
+                    checked = callState.isSilentModeEnabled,
+                    onCheckedChange = {
+                        val turningOn = !callState.isSilentModeEnabled
+                        onToggleSilentMode()
+                        if (turningOn) onDismiss()
+                    },
+                    modifier = Modifier.testTag("in_call_silent_mode_switch")
+                )
+            }
         }
 
         // Always-visible Admin Privacy Shield (Block Screenshots & Screen Recording) row

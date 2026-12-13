@@ -10,6 +10,7 @@ import com.example.data.PulseCallRepository
 import com.example.data.local.PulseCallDatabase
 import com.example.data.local.SettingsDataStore
 import com.example.diagnostics.AppDiagnosticsLogger
+import com.example.location.LiveLocationManager
 import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.NetworkConnectivityMonitor
 import com.example.ui.components.OurCallBitmapCache
@@ -34,6 +35,9 @@ class PulseCallApp : Application() {
         private set
 
     lateinit var callCoordinator: CallSessionCoordinator
+        private set
+
+    lateinit var liveLocationManager: LiveLocationManager
         private set
 
     lateinit var updateManager: GitHubUpdateManager
@@ -63,6 +67,7 @@ class PulseCallApp : Application() {
             localSignaling.onNetworkRestored()
         }
         callCoordinator = CallSessionCoordinator(this, repository, localSignaling)
+        liveLocationManager = LiveLocationManager(this, repository, localSignaling)
         updateManager = GitHubUpdateManager(this, repository)
         backupManager = EncryptedBackupManager(this, repository)
 

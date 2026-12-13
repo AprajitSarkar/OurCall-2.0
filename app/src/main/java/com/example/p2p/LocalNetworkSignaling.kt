@@ -1671,6 +1671,48 @@ class LocalNetworkSignaling(
         }
     }
 
+    fun sendChatLocation(
+        peerDeviceId: String,
+        messageId: String,
+        messageType: ChatMessageType,
+        locationJson: String,
+        createdAt: Long,
+        isLiveUpdate: Boolean
+    ) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val target = resolvePeerTarget(peerDeviceId)
+            if (target == null) {
+                if (!isLiveUpdate) {
+                    repository.updateChatDeliveryStatus(messageId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                }
+                return@launch
+            }
+
+            val sent = sendPrivateOrSigned(
+                host = target.first,
+                port = target.second,
+                targetDeviceId = peerDeviceId,
+                targetPublicKey = target.third,
+                type = if (isLiveUpdate) SignalType.LIVE_LOCATION_UPDATE else SignalType.CHAT_LOCATION,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("messageId", messageId)
+                    put("messageType", messageType.name)
+                    put("locationJson", locationJson)
+                    put("createdAt", createdAt)
+                    put("listenPort", localPort)
+                }
+            )
+            if (!isLiveUpdate) {
+                repository.updateChatDeliveryStatus(
+                    messageId,
+                    if (sent) ChatDeliveryStatus.SENT else ChatDeliveryStatus.WAITING_FOR_ONLINE
+                )
+            }
+        }
+    }
+
     fun sendChatMedia(
         peerDeviceId: String,
         file: File,
@@ -1898,6 +1940,30 @@ class LocalNetworkSignaling(
                                 extra = JSONObject().apply {
                                     put("messageId", msg.messageId)
                                     put("text", msg.textContent)
+                                    put("createdAt", msg.createdAt)
+                                    put("listenPort", localPort)
+                                }
+                            )
+                            if (ok) {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.SENT)
+                            } else {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                                break
+                            }
+                        }
+                        ChatMessageType.LOCATION.name, ChatMessageType.LIVE_LOCATION.name -> {
+                            repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.SENDING)
+                            val ok = sendPrivateOrSigned(
+                                host = target.first,
+                                port = target.second,
+                                targetDeviceId = peerDeviceId,
+                                targetPublicKey = target.third,
+                                type = SignalType.CHAT_LOCATION,
+                                profile = profile,
+                                extra = JSONObject().apply {
+                                    put("messageId", msg.messageId)
+                                    put("messageType", msg.messageType)
+                                    put("locationJson", msg.textContent)
                                     put("createdAt", msg.createdAt)
                                     put("listenPort", localPort)
                                 }
@@ -3102,6 +3168,64 @@ class LocalNetworkSignaling(
                     val msgId = payload.optString("messageId", "")
                     if (msgId.isNotBlank()) {
                         repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.DELIVERED)
+                    }
+                }
+
+                SignalType.CHAT_LOCATION, SignalType.LIVE_LOCATION_UPDATE -> {
+                    val msgId = payload.optString("messageId", "")
+                    val locationJson = payload.optString("locationJson", "")
+                    if (msgId.isBlank() || locationJson.isBlank()) return
+                    val createdAt = payload.optLong("createdAt", System.currentTimeMillis())
+                    val isLiveUpdate = type == SignalType.LIVE_LOCATION_UPDATE
+                    val msgType = if (payload.optString("messageType") == ChatMessageType.LIVE_LOCATION.name || isLiveUpdate) {
+                        ChatMessageType.LIVE_LOCATION.name
+                    } else {
+                        ChatMessageType.LOCATION.name
+                    }
+                    val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                    val existing = repository.getChatMessageById(msgId)
+                    if (existing == null) {
+                        val entity = ChatMessageEntity(
+                            messageId = msgId,
+                            peerDeviceId = senderDeviceId,
+                            senderDeviceId = senderDeviceId,
+                            isOutgoing = false,
+                            messageType = msgType,
+                            textContent = locationJson,
+                            deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                            isUnread = !isChatCurrentlyOpen,
+                            createdAt = createdAt
+                        )
+                        repository.saveChatMessage(entity)
+                    } else {
+                        // In-place live coordinate / stop-sharing update on the exact same chat bubble
+                        repository.saveChatMessage(
+                            existing.copy(
+                                messageType = msgType,
+                                textContent = locationJson,
+                                deliveryStatus = ChatDeliveryStatus.DELIVERED.name
+                            )
+                        )
+                    }
+
+                    if (!isLiveUpdate && (senderPort > 0 || remoteHost == RELAY_HOST)) {
+                        sendPrivateOrSigned(
+                            host = remoteHost,
+                            port = effectivePort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
+                            type = SignalType.CHAT_DELIVERED,
+                            profile = myProfile,
+                            extra = JSONObject().apply { put("messageId", msgId) }
+                        )
+                    }
+                    if (existing == null && !isChatCurrentlyOpen) {
+                        CallNotificationManager.showChatMessageNotification(
+                            context = context,
+                            peerDeviceId = senderDeviceId,
+                            peerUsername = existingFriend?.username ?: senderUsername,
+                            previewText = if (msgType == ChatMessageType.LIVE_LOCATION.name) "Shared live location" else "Shared a location"
+                        )
                     }
                 }
 

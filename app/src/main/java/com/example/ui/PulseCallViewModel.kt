@@ -44,6 +44,9 @@ import com.example.update.UpdateUiState
 import android.content.Context
 import android.net.Uri
 import com.example.chat.AvatarStore
+import com.example.location.ActiveLiveLocationShare
+import com.example.location.DeviceLocationFix
+import com.example.location.LiveLocationManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -84,6 +87,7 @@ class PulseCallViewModel(
     private val localSignaling: LocalNetworkSignaling,
     private val connectivityMonitor: NetworkConnectivityMonitor,
     val callCoordinator: CallSessionCoordinator,
+    private val liveLocationManager: LiveLocationManager,
     private val updateManager: GitHubUpdateManager,
     private val backupManager: EncryptedBackupManager
 ) : ViewModel() {
@@ -118,6 +122,9 @@ class PulseCallViewModel(
     val activeRoom: StateFlow<ActiveRoomLobby?> = localSignaling.activeRoom
     val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
     val isAdmin: StateFlow<Boolean> = localSignaling.isAdmin
+    val currentLocationFix: StateFlow<DeviceLocationFix?> = liveLocationManager.currentLocation
+    val isLocationProviderEnabled: StateFlow<Boolean> = liveLocationManager.isLocationProviderEnabled
+    val activeLiveLocations: StateFlow<Map<String, ActiveLiveLocationShare>> = liveLocationManager.activeShares
     val updateState: StateFlow<UpdateUiState> = updateManager.state
     val backupState: StateFlow<BackupUiState> = backupManager.state
     val connectivityBannerState: StateFlow<ConnectivityBannerState> = connectivityMonitor.bannerState
@@ -374,6 +381,12 @@ class PulseCallViewModel(
         }
     }
 
+    fun markPeerMessagesRead(peerDeviceId: String) {
+        viewModelScope.launch {
+            repository.markPeerMessagesRead(peerDeviceId)
+        }
+    }
+
     fun updateMyProfileAvatar(context: Context, uri: Uri) {
         viewModelScope.launch {
             val savedHash = withContext(Dispatchers.IO) {
@@ -409,6 +422,58 @@ class PulseCallViewModel(
 
     fun sendChatText(peerDeviceId: String, text: String) {
         localSignaling.sendChatText(peerDeviceId, text)
+    }
+
+    fun hasLocationPermission(): Boolean = liveLocationManager.hasLocationPermission()
+
+    fun acquireLocationPreview() = liveLocationManager.acquirePreviewTracking()
+
+    fun releaseLocationPreview() = liveLocationManager.releasePreviewTracking()
+
+    fun refreshLocationFix() {
+        liveLocationManager.seedBestLastKnownLocation()
+        liveLocationManager.requestFreshSingleFix()
+    }
+
+    fun sendCurrentLocation(
+        peerDeviceId: String,
+        latitude: Double,
+        longitude: Double,
+        accuracyMeters: Float,
+        caption: String = ""
+    ) {
+        liveLocationManager.sendCurrentLocation(peerDeviceId, latitude, longitude, accuracyMeters, caption)
+        _snackbarMessages.tryEmit("Location sent")
+    }
+
+    fun startLiveLocationShare(
+        peerDeviceId: String,
+        durationMinutes: Int,
+        latitude: Double,
+        longitude: Double,
+        accuracyMeters: Float,
+        caption: String = ""
+    ) {
+        liveLocationManager.startLiveLocationShare(
+            peerDeviceId = peerDeviceId,
+            durationMinutes = durationMinutes,
+            initialLatitude = latitude,
+            initialLongitude = longitude,
+            initialAccuracyMeters = accuracyMeters,
+            caption = caption
+        )
+        val label = when (durationMinutes) {
+            15 -> "15 min"
+            60 -> "1 hour"
+            480 -> "8 hours"
+            else -> "$durationMinutes min"
+        }
+        _snackbarMessages.tryEmit("Live location sharing started ($label)")
+    }
+
+    fun stopLiveLocationShare(messageId: String) {
+        liveLocationManager.stopLiveLocationShare(messageId)
+        _snackbarMessages.tryEmit("Stopped sharing live location")
     }
 
     fun sendChatMedia(
@@ -842,6 +907,7 @@ class PulseCallViewModel(
                     localSignaling = app.localSignaling,
                     connectivityMonitor = app.connectivityMonitor,
                     callCoordinator = app.callCoordinator,
+                    liveLocationManager = app.liveLocationManager,
                     updateManager = app.updateManager,
                     backupManager = app.backupManager
                 ) as T

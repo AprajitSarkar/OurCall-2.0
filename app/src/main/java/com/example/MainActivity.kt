@@ -4,9 +4,11 @@ import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +29,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
@@ -47,6 +50,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -335,6 +339,8 @@ private fun OurCallRoot(
     val peerVersionPrompt by viewModel.peerNewerVersionPrompt.collectAsStateWithLifecycle()
     val inviteState by viewModel.inviteUiState.collectAsStateWithLifecycle()
     val connectivityBannerState by viewModel.connectivityBannerState.collectAsStateWithLifecycle()
+    val currentLocationFix by viewModel.currentLocationFix.collectAsStateWithLifecycle()
+    val isLocationProviderEnabled by viewModel.isLocationProviderEnabled.collectAsStateWithLifecycle()
 
     // Navigate automatically to RoomLobbyScreen when creating or joining a Room
     LaunchedEffect(activeRoom?.roomCode) {
@@ -359,7 +365,7 @@ private fun OurCallRoot(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            viewModel.callCoordinator.startScreenShare(result.data!!)
+            viewModel.callCoordinator.startScreenShare(result.data!!, result.resultCode)
         } else {
             showModernToast("Screen sharing permission denied")
         }
@@ -368,7 +374,37 @@ private fun OurCallRoot(
     fun requestScreenShareConsent() {
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mgr != null) {
-            screenShareLauncher.launch(mgr.createScreenCaptureIntent())
+            val consentIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                try {
+                    mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                } catch (_: Exception) {
+                    mgr.createScreenCaptureIntent()
+                }
+            } else {
+                mgr.createScreenCaptureIntent()
+            }
+            screenShareLauncher.launch(consentIntent)
+        }
+    }
+
+    // Global front-camera bright white screen flash on THIS phone when peer captures our front camera photo
+    DisposableEffect(activeCall.isScreenFlashGlowing) {
+        val activity = context.findActivity()
+        val window = activity?.window
+        val previousBrightness = window?.attributes?.screenBrightness
+            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (activeCall.isScreenFlashGlowing && window != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val lp = window.attributes
+            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+            window.attributes = lp
+        }
+        onDispose {
+            if (activeCall.isScreenFlashGlowing && window != null) {
+                val lp = window.attributes
+                lp.screenBrightness = previousBrightness
+                window.attributes = lp
+            }
         }
     }
 
@@ -708,6 +744,18 @@ private fun OurCallRoot(
                         onConsumeOneClickFile = viewModel::consumeOneClickFile,
                         onDeleteMessages = viewModel::deleteChatMessages,
                         onOpenThemeSettings = { navController.navigate(ROUTE_SETTINGS) },
+                        currentLocationFix = currentLocationFix,
+                        isLocationProviderEnabled = isLocationProviderEnabled,
+                        onAcquireLocationPreview = viewModel::acquireLocationPreview,
+                        onReleaseLocationPreview = viewModel::releaseLocationPreview,
+                        onRefreshLocationFix = viewModel::refreshLocationFix,
+                        onSendCurrentLocation = { lat, lng, acc, caption ->
+                            viewModel.sendCurrentLocation(peerId, lat, lng, acc, caption)
+                        },
+                        onStartLiveLocation = { durationMins, lat, lng, acc, caption ->
+                            viewModel.startLiveLocationShare(peerId, durationMins, lat, lng, acc, caption)
+                        },
+                        onStopLiveLocation = viewModel::stopLiveLocationShare,
                         onShowMessage = { msg -> showModernToast(msg) }
                     )
                 } else {
@@ -801,6 +849,12 @@ private fun OurCallRoot(
                 scaleOut(targetScale = 0.94f, animationSpec = tween(220, easing = FastOutSlowInEasing))
         ) {
             val renderedCall = if (isCallPresentable) activeCall else (lastVisibleCallState ?: activeCall)
+            val callPeerId = renderedCall.peerDeviceId
+            val callChatMessages by remember(callPeerId) {
+                if (callPeerId.isNotBlank()) viewModel.observeChatMessages(callPeerId)
+                else kotlinx.coroutines.flow.flowOf(emptyList())
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
+
             ActiveCallScreen(
                 callState = renderedCall,
                 eglBase = viewModel.callCoordinator.eglBase,
@@ -851,6 +905,26 @@ private fun OurCallRoot(
                 onSaveInCallPopup = { viewModel.callCoordinator.saveInCallPopupToGallery() },
                 onOpenOneClickInCallPopupFile = {
                     viewModel.callCoordinator.openAndExpireInCallOneClickFile(context)
+                },
+                chatMessages = callChatMessages,
+                isPeerTyping = callPeerId.isNotBlank() && typingPeers.contains(callPeerId),
+                onToggleSilentMode = viewModel.callCoordinator::toggleSilentMode,
+                onSendSilentChatText = { text ->
+                    if (callPeerId.isNotBlank()) {
+                        viewModel.sendChatText(callPeerId, text)
+                        viewModel.callCoordinator.notifySilentChatMessageSent()
+                    }
+                },
+                onSilentTypingChanged = { isTyping ->
+                    if (callPeerId.isNotBlank()) {
+                        viewModel.sendTypingStatus(callPeerId, isTyping)
+                    }
+                },
+                onMarkSilentChatRead = {
+                    if (callPeerId.isNotBlank()) {
+                        viewModel.markPeerMessagesRead(callPeerId)
+                        CallNotificationManager.cancelChatNotification(context, callPeerId)
+                    }
                 },
                 onMinimize = {
                     isCallInDynamicIsland = true
@@ -992,5 +1066,27 @@ private fun OurCallRoot(
                 )
             )
         }
+
+        // Topmost solid pure-white full-screen flash glow (100% brightness) on THIS phone while
+        // the remote peer captures our front-camera photo — stays brightly lit until photo is taken!
+        AnimatedVisibility(
+            visible = activeCall.isScreenFlashGlowing,
+            enter = fadeIn(tween(25)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White)
+                    .testTag("front_camera_screen_flash_overlay")
+            )
+        }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

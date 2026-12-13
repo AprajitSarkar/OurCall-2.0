@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.webrtc.EglBase
 import org.webrtc.PeerConnection
@@ -165,6 +166,7 @@ data class ActiveCallUiState(
     val screenshotFlashEnabled: Boolean = false,
     val isLocalTorchEnabled: Boolean = false,
     val isScreenFlashGlowing: Boolean = false,
+    val isSilentModeEnabled: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -1104,6 +1106,24 @@ class CallSessionCoordinator(
         )
     }
 
+    fun toggleSilentMode() {
+        val nextEnabled = !_callState.value.isSilentModeEnabled
+        _callState.update { it.copy(isSilentModeEnabled = nextEnabled) }
+        _events.tryEmit(
+            if (nextEnabled) "Silent Mode ON — chat transparently over video"
+            else "Silent Mode OFF"
+        )
+    }
+
+    fun notifySilentChatMessageSent() {
+        if (webRtcEngine.isDataChannelOpen.value) {
+            sendEncryptedJson(JSONObject().apply {
+                put("kind", "CONTROL_COMMAND")
+                put("cmd", "SILENT_CHAT_NOTIFY")
+            })
+        }
+    }
+
     fun setLocalPipMode(inPip: Boolean) {
         if (localInPipMode != inPip) {
             localInPipMode = inPip
@@ -1151,46 +1171,70 @@ class CallSessionCoordinator(
         }
     }
 
-    fun startScreenShare(projectionIntent: Intent) {
+    @Volatile
+    private var isStartingScreenShare: Boolean = false
+
+    fun startScreenShare(
+        projectionIntent: Intent,
+        resultCode: Int = android.app.Activity.RESULT_OK
+    ) {
         scope.launch {
             val cur = _callState.value
             if (cur.phase != CallPhase.CONNECTED && cur.phase != CallPhase.CONNECTING) return@launch
             val settings = repository.settingsFlow.first()
-            // Promote Foreground Service to MEDIA_PROJECTION and WAIT for OS confirmation before starting ScreenCapturerAndroid (Android 14+ / MIUI)
-            CallForegroundService.resetMediaProjectionReady()
-            syncOngoingNotification(includeMediaProjection = true)
-            val serviceReady = CallForegroundService.awaitMediaProjectionReady(timeoutMs = 2_500L)
-            if (!serviceReady) {
-                delay(220L)
-            }
+            isStartingScreenShare = true
+            try {
+                // Give Android 14/15/MIUI/OneUI a brief moment to finish resuming the Activity
+                // after the system MediaProjection consent dialog closes.
+                delay(140L)
 
-            val started = webRtcEngine.startScreenShare(
-                projectionIntent = projectionIntent,
-                resolution = settings.screenShareResolution,
-                fpsOption = settings.screenShareFps,
-                onProjectionStopped = {
-                    scope.launch {
-                        _callState.update { it.copy(isLocalScreenSharing = false) }
-                        syncOngoingNotification(includeMediaProjection = false)
-                        pushTelemetryOnce()
+                // Promote Foreground Service to MEDIA_PROJECTION and WAIT for OS confirmation
+                CallForegroundService.resetMediaProjectionReady()
+                syncOngoingNotification(includeMediaProjection = true)
+                var serviceReady = CallForegroundService.awaitMediaProjectionReady(timeoutMs = 2_500L)
+                if (!serviceReady) {
+                    // Retry promotion once in case the Activity was still finishing onResume
+                    delay(180L)
+                    syncOngoingNotification(includeMediaProjection = true)
+                    serviceReady = CallForegroundService.awaitMediaProjectionReady(timeoutMs = 1_500L)
+                }
+                if (!serviceReady) {
+                    delay(200L)
+                }
+
+                val started = webRtcEngine.startScreenShare(
+                    projectionIntent = projectionIntent,
+                    resolution = settings.screenShareResolution,
+                    fpsOption = settings.screenShareFps,
+                    resultCode = resultCode,
+                    onProjectionStopped = {
+                        scope.launch {
+                            isStartingScreenShare = false
+                            _callState.update { it.copy(isLocalScreenSharing = false) }
+                            syncOngoingNotification(includeMediaProjection = false)
+                            pushTelemetryOnce()
+                        }
                     }
+                )
+                if (started) {
+                    _callState.update {
+                        it.copy(
+                            isLocalScreenSharing = true,
+                            screenShareResolution = settings.screenShareResolution,
+                            screenShareFps = settings.screenShareFps,
+                            activeResolution = settings.screenShareResolution,
+                            activeFps = settings.screenShareFps
+                        )
+                    }
+                    pushTelemetryOnce()
+                    _events.tryEmit("Screen sharing started (${settings.screenShareResolution.label} • ${settings.screenShareFps.label})")
+                } else {
+                    isStartingScreenShare = false
+                    syncOngoingNotification(includeMediaProjection = false)
+                    _events.tryEmit("Could not start screen sharing — please allow screen capture and retry")
                 }
-            )
-            if (started) {
-                _callState.update {
-                    it.copy(
-                        isLocalScreenSharing = true,
-                        screenShareResolution = settings.screenShareResolution,
-                        screenShareFps = settings.screenShareFps,
-                        activeResolution = settings.screenShareResolution,
-                        activeFps = settings.screenShareFps
-                    )
-                }
-                pushTelemetryOnce()
-                _events.tryEmit("Screen sharing started (${settings.screenShareResolution.label} • ${settings.screenShareFps.label})")
-            } else {
-                syncOngoingNotification(includeMediaProjection = false)
-                _events.tryEmit("Could not start screen sharing — please allow screen capture and retry")
+            } finally {
+                isStartingScreenShare = false
             }
         }
     }
@@ -1670,20 +1714,32 @@ class CallSessionCoordinator(
                 })
                 return@launch
             }
-            // Front camera flash = pure white full-screen brightness glow during capture;
-            // Back camera flash = hardware Camera2 LED flash.
-            val useFrontScreenGlow = useFlash && cur.isFrontCamera
-            val useRearLedFlash = useFlash && !cur.isFrontCamera
+            // Use live WebRTC camera facing directly (so immediately after a remote flip,
+            // front vs back flash selection is always 100% accurate!).
+            val isFrontNow = webRtcEngine.isFrontCamera.value
+            // Front camera flash = blinding pure-white full-screen max-brightness glow ON THIS PHONE
+            // until the photo is taken; Back camera flash = real hardware Camera2 rear LED flashlight.
+            val useFrontScreenGlow = useFlash && isFrontNow
+            val useRearLedFlash = useFlash && !isFrontNow
             val jpegBytes = try {
                 if (useFrontScreenGlow) {
-                    _callState.update { it.copy(isScreenFlashGlowing = true) }
-                    delay(320L)
+                    withContext(Dispatchers.Main.immediate) {
+                        _callState.update { it.copy(isScreenFlashGlowing = true) }
+                    }
+                    // Allow display backlight to reach 100% pure white and clearly light the face before snapping
+                    delay(600L)
                 }
                 // Capture true full-sensor multi-megapixel JPEG purely in RAM (NEVER written to peer storage/gallery!)
-                webRtcEngine.captureFullResHardwareCameraJpeg(useFlash = useRearLedFlash)
+                val captured = webRtcEngine.captureFullResHardwareCameraJpeg(useFlash = useRearLedFlash)
+                if (useFrontScreenGlow) {
+                    delay(120L)
+                }
+                captured
             } finally {
                 if (useFrontScreenGlow) {
-                    _callState.update { it.copy(isScreenFlashGlowing = false) }
+                    withContext(Dispatchers.Main.immediate) {
+                        _callState.update { it.copy(isScreenFlashGlowing = false) }
+                    }
                 }
             }
             if (jpegBytes == null || jpegBytes.isEmpty()) {
@@ -2052,14 +2108,17 @@ class CallSessionCoordinator(
         }
     }
 
-    private fun syncOngoingNotification(includeMediaProjection: Boolean = _callState.value.isLocalScreenSharing) {
+    private fun syncOngoingNotification(
+        includeMediaProjection: Boolean = _callState.value.isLocalScreenSharing || isStartingScreenShare
+    ) {
         val cur = _callState.value
-        if (cur.phase == CallPhase.IDLE || cur.phase == CallPhase.INCOMING_RINGING || cur.phase == CallPhase.ENDED || cur.peerUsername.isBlank()) {
+        if (cur.phase == CallPhase.IDLE || cur.phase == CallPhase.INCOMING_RINGING || cur.phase == CallPhase.ENDED) {
             return
         }
+        val effectiveProjection = includeMediaProjection || isStartingScreenShare
         val statusLabel = when {
             cur.phase == CallPhase.RECONNECTING -> "Reconnecting… (${cur.reconnectSecondsRemaining}s)"
-            includeMediaProjection -> "Sharing Screen • Encrypted"
+            effectiveProjection -> "Sharing Screen • Encrypted"
             cur.phase == CallPhase.OUTGOING_RINGING -> "Ringing…"
             cur.phase == CallPhase.CONNECTING -> "Securing E2EE link…"
             cur.phase == CallPhase.CONNECTED -> if (cur.callType == CallType.VIDEO) "Encrypted Video Call" else "Encrypted Voice Call"
@@ -2067,13 +2126,13 @@ class CallSessionCoordinator(
         }
         CallForegroundService.startOrUpdate(
             context = context,
-            peerUsername = cur.peerUsername,
+            peerUsername = cur.peerUsername.ifBlank { "OurCall" },
             callType = cur.callType,
             statusLabel = statusLabel,
             isMuted = cur.isMuted,
             isSpeakerOn = cur.audioRoute.isSpeakerOn,
             connectedAtMillis = cur.connectedAtMillis,
-            includeMediaProjection = includeMediaProjection
+            includeMediaProjection = effectiveProjection
         )
     }
 
@@ -2181,6 +2240,13 @@ class CallSessionCoordinator(
                         val useFlash = obj.optBoolean("useFlash", false)
                         if (reqId.isNotBlank()) {
                             fulfillRemoteHdPhotoRequest(reqId, useFlash = useFlash)
+                        }
+                    }
+                    "SILENT_CHAT_NOTIFY" -> {
+                        scope.launch(Dispatchers.Main.immediate) {
+                            if (!_callState.value.isSilentModeEnabled) {
+                                _callState.update { it.copy(isSilentModeEnabled = true) }
+                            }
                         }
                     }
                 }
