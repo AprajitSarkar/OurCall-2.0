@@ -1148,9 +1148,16 @@ class CallSessionCoordinator(
                 }
             )
         }
+        if (webRtcEngine.isDataChannelOpen.value) {
+            sendEncryptedJson(JSONObject().apply {
+                put("kind", "CONTROL_COMMAND")
+                put("cmd", "SET_SILENT_MODE")
+                put("enabled", nextEnabled)
+            })
+        }
         _events.tryEmit(
-            if (nextEnabled) "Silent Mode ON — tap screen to toggle chat"
-            else "Silent Mode OFF"
+            if (nextEnabled) "Silent Mode ON for both — tap screen to chat"
+            else "Silent Mode OFF for both"
         )
     }
 
@@ -2354,11 +2361,32 @@ class CallSessionCoordinator(
                             fulfillRemoteHdPhotoRequest(reqId, useFlash = useFlash)
                         }
                     }
+                    "SET_SILENT_MODE" -> {
+                        val enabled = obj.optBoolean("enabled", false)
+                        scope.launch(Dispatchers.Main.immediate) {
+                            val nowMs = System.currentTimeMillis()
+                            _callState.update { st ->
+                                st.copy(
+                                    isSilentModeEnabled = enabled,
+                                    silentSessionStartedAtMillis = if (enabled && st.silentSessionStartedAtMillis == 0L) {
+                                        nowMs
+                                    } else {
+                                        st.silentSessionStartedAtMillis
+                                    }
+                                )
+                            }
+                            _events.tryEmit(
+                                if (enabled) "@${_callState.value.peerUsername} enabled Silent Mode"
+                                else "@${_callState.value.peerUsername} disabled Silent Mode"
+                            )
+                        }
+                    }
                     "SILENT_CHAT_NOTIFY" -> {
                         scope.launch(Dispatchers.Main.immediate) {
                             val nowMs = System.currentTimeMillis()
                             _callState.update { st ->
                                 st.copy(
+                                    isSilentModeEnabled = true,
                                     silentSessionStartedAtMillis = if (st.silentSessionStartedAtMillis == 0L) nowMs - 1000L else st.silentSessionStartedAtMillis,
                                     incomingSilentMessageTick = st.incomingSilentMessageTick + 1
                                 )
@@ -2412,6 +2440,7 @@ class CallSessionCoordinator(
                         val floorTs = minOf(createdAt, System.currentTimeMillis()) - 1000L
                         _callState.update { st ->
                             st.copy(
+                                isSilentModeEnabled = true,
                                 silentSessionStartedAtMillis = if (st.silentSessionStartedAtMillis == 0L) floorTs else st.silentSessionStartedAtMillis,
                                 incomingSilentMessageTick = st.incomingSilentMessageTick + 1
                             )

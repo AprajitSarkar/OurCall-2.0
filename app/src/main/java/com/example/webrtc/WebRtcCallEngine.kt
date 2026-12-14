@@ -392,6 +392,7 @@ class WebRtcCallEngine(private val context: Context) {
                         remoteAudioTrack?.setEnabled(true)
                         remoteAudioTrack?.setVolume(remoteCallAudioVolume.coerceIn(0f, 1.25f).toDouble())
                     } catch (_: Exception) {}
+                    reapplyActiveVideoEncoding()
                     startStatsPolling(token)
                 }
             }
@@ -634,7 +635,14 @@ class WebRtcCallEngine(private val context: Context) {
             screenCapturer?.changeCaptureFormat(profile.width, profile.height, profile.fps)
         } catch (_: Exception) {}
         val activeScreenSender = if (usingLegacySingleSenderForScreen) cameraSender else screenSender
-        configureHighQualityEncoding(activeScreenSender, profile, resolution, adaptiveBitrate, fpsOption)
+        configureHighQualityEncoding(
+            sender = activeScreenSender,
+            profile = profile,
+            resolutionOption = resolution,
+            adaptiveBitrate = adaptiveBitrate,
+            fpsOption = fpsOption,
+            isScreenShare = true
+        )
         _videoTelemetry.value = _videoTelemetry.value.copy(
             captureLabel = profile.label,
             actualResolution = "${profile.width}x${profile.height}",
@@ -713,17 +721,38 @@ class WebRtcCallEngine(private val context: Context) {
             if (dedicatedScreenSender != null) {
                 usingLegacySingleSenderForScreen = false
                 dedicatedScreenSender.setTrack(sTrack, false)
-                configureHighQualityEncoding(dedicatedScreenSender, profile, resolution, currentAdaptiveBitrate)
+                configureHighQualityEncoding(
+                    sender = dedicatedScreenSender,
+                    profile = profile,
+                    resolutionOption = resolution,
+                    adaptiveBitrate = currentAdaptiveBitrate,
+                    fpsOption = fpsOption,
+                    isScreenShare = true
+                )
             } else if (cameraSender != null) {
                 // Backward compatibility fallback for older peers with only 1 video transceiver
                 usingLegacySingleSenderForScreen = true
                 cameraSender?.setTrack(sTrack, false)
-                configureHighQualityEncoding(cameraSender, profile, resolution, currentAdaptiveBitrate)
+                configureHighQualityEncoding(
+                    sender = cameraSender,
+                    profile = profile,
+                    resolutionOption = resolution,
+                    adaptiveBitrate = currentAdaptiveBitrate,
+                    fpsOption = fpsOption,
+                    isScreenShare = true
+                )
             } else {
                 usingLegacySingleSenderForScreen = false
                 val newSender = pc.addTrack(sTrack, listOf("ourcall_screen"))
                 screenSender = newSender
-                configureHighQualityEncoding(newSender, profile, resolution, currentAdaptiveBitrate)
+                configureHighQualityEncoding(
+                    sender = newSender,
+                    profile = profile,
+                    resolutionOption = resolution,
+                    adaptiveBitrate = currentAdaptiveBitrate,
+                    fpsOption = fpsOption,
+                    isScreenShare = true
+                )
             }
 
             _isScreenSharing.value = true
@@ -796,50 +825,122 @@ class WebRtcCallEngine(private val context: Context) {
         }
     }
 
+    private fun reapplyActiveVideoEncoding() {
+        try {
+            if (_isScreenSharing.value) {
+                val activeScreenSender = if (usingLegacySingleSenderForScreen) cameraSender else screenSender
+                val screenProf = CameraCapabilityHelper.screenProfileForOptions(
+                    context,
+                    currentScreenResolution,
+                    currentScreenFps
+                )
+                configureHighQualityEncoding(
+                    sender = activeScreenSender,
+                    profile = screenProf,
+                    resolutionOption = currentScreenResolution,
+                    adaptiveBitrate = currentAdaptiveBitrate,
+                    fpsOption = currentScreenFps,
+                    isScreenShare = true
+                )
+            }
+            if (!usingLegacySingleSenderForScreen) {
+                lastCameraProfile?.let { prof ->
+                    configureHighQualityEncoding(
+                        sender = cameraSender,
+                        profile = prof,
+                        resolutionOption = currentCameraResolution,
+                        adaptiveBitrate = currentAdaptiveBitrate,
+                        fpsOption = currentCameraFps,
+                        isScreenShare = false
+                    )
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
     /**
-     * Configures smooth, high-framerate WebRTC encoding that NEVER stalls to 1 FPS on low bandwidth:
-     * - Strictly sets MAINTAIN_FRAMERATE and leaves scaleResolutionDownBy = null (unless forced with
-     *   adaptiveBitrate=false) so congestion control scales resolution gracefully instead of dropping FPS.
-     * - Uses a safe 90 kbps minimum floor so weak mobile networks keep smooth 30/60 FPS motion.
+     * Configures crisp, high-resolution & high-framerate WebRTC encoding:
+     * - For explicitly selected resolutions (e.g. 720p, 1080p, 1440p, 4K, Device Max) AND for all
+     *   Screen Shares: locks MAINTAIN_RESOLUTION + scaleResolutionDownBy = 1.0 + high bitrate floor
+     *   so WebRTC's QualityScaler never downscales 1080p to 144p/220p or screen share to 500p/600p.
+     * - For Camera AUTO: uses BALANCED degradation with a healthy 600 kbps floor so both crispness
+     *   and smooth 30/60 FPS stay consistent without collapsing to 144p.
+     * - Updates PeerConnection.setBitrate() immediately so BWE ramps above the default 300 kbps start.
      */
     private fun configureHighQualityEncoding(
         sender: RtpSender?,
         profile: CameraCaptureProfile,
         resolutionOption: ResolutionOption,
         adaptiveBitrate: Boolean,
-        fpsOption: FpsOption = currentCameraFps
+        fpsOption: FpsOption = currentCameraFps,
+        isScreenShare: Boolean = false
     ) {
         if (sender == null) return
         try {
             val params = sender.parameters
-            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
-            val targetMaxBitrate = profile.maxBitrateBps.coerceIn(1_200_000, 14_000_000)
-            val safeMinBitrate = 90_000
+            val shortEdge = minOf(profile.width, profile.height)
+            val lockResolution = isScreenShare || resolutionOption != ResolutionOption.AUTO
+
+            params.degradationPreference = if (lockResolution) {
+                RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            } else {
+                RtpParameters.DegradationPreference.BALANCED
+            }
+
+            val baseMinBitrate = when {
+                shortEdge >= 2160 -> 3_000_000
+                shortEdge >= 1440 -> 2_200_000
+                shortEdge >= 1080 -> 1_600_000
+                shortEdge >= 720 -> 900_000
+                else -> 450_000
+            }
+            val safeMinBitrate = if (!lockResolution) {
+                minOf(baseMinBitrate, 600_000)
+            } else {
+                baseMinBitrate
+            }
+            val targetMaxBitrate = maxOf(profile.maxBitrateBps, safeMinBitrate * 3)
+                .coerceIn(2_000_000, 18_000_000)
+            val targetStartBitrate = (safeMinBitrate * 2)
+                .coerceIn(1_800_000, minOf(targetMaxBitrate, 6_500_000))
+
             params.encodings.forEach { encoding ->
-                // Null allows WebRTC's hardware scaler to adapt resolution smoothly under congestion
-                // instead of collapsing to 1 FPS when bandwidth drops on cellular/Wi-Fi.
-                encoding.scaleResolutionDownBy = null
+                encoding.scaleResolutionDownBy = 1.0
                 encoding.maxBitrateBps = targetMaxBitrate
                 encoding.minBitrateBps = safeMinBitrate
                 encoding.maxFramerate = profile.fps.coerceIn(15, 120)
-                encoding.bitratePriority = 1.0
+                encoding.bitratePriority = if (isScreenShare) 3.0 else 2.0
+                encoding.networkPriority = if (isScreenShare) 3 else 2
             }
             sender.parameters = params
+
+            val pcMaxBitrate = if (_isScreenSharing.value || isScreenShare) {
+                maxOf(targetMaxBitrate, 14_000_000)
+            } else {
+                targetMaxBitrate
+            }
+            try {
+                peerConnection?.setBitrate(safeMinBitrate, targetStartBitrate, pcMaxBitrate)
+            } catch (_: Exception) {}
         } catch (e: Exception) {
             Log.w(TAG, "Could not apply encoding parameters: ${e.message}")
         }
     }
 
     /**
-     * Tunes SDP for crystal-clear low-bandwidth Opus voice (in-band FEC, 20ms frames, no choppy DTX)
-     * and balanced video bandwidth ceilings so video bursts never starve voice packets.
+     * Tunes SDP for:
+     * 1. Crystal-clear low-bandwidth Opus voice (in-band FEC, 20ms frames, no choppy DTX).
+     * 2. High initial video start/min/max bitrates (x-google-start-bitrate / x-google-min-bitrate)
+     *    so WebRTC does NOT begin at 300 kbps and crush 1080p / Screen Share to 144p–500p.
      */
     private fun patchHighBitrateSdp(sdp: String): String {
         val maxKbps = maxOf(
             currentCameraResolution.maxBitrateBps / 1000,
             currentScreenResolution.maxBitrateBps / 1000,
-            6000
-        ).coerceIn(2500, 16000)
+            10_000
+        ).coerceIn(4_000, 18_000)
+        val startKbps = 3_200.coerceAtMost(maxKbps)
+        val minKbps = 800.coerceAtMost(startKbps)
 
         val lines = sdp.split("\r\n").toMutableList()
 
@@ -880,7 +981,43 @@ class WebRtcCallEngine(private val context: Context) {
             }
         }
 
-        // 2. Apply video b=AS ceiling so video never starves voice on weak connections
+        // 2. Inject x-google-start-bitrate / min / max onto primary video codecs (VP8, VP9, H264, H265, AV1)
+        val videoRtpmapRegex = Regex("^a=rtpmap:(\\d+) (VP8|VP9|H264|H265|AV1)/90000", RegexOption.IGNORE_CASE)
+        val videoPts = lines.mapNotNull { line ->
+            videoRtpmapRegex.find(line)?.groupValues?.getOrNull(1)
+        }.distinct()
+        val videoBitrateParams = listOf(
+            "x-google-start-bitrate" to startKbps.toString(),
+            "x-google-min-bitrate" to minKbps.toString(),
+            "x-google-max-bitrate" to maxKbps.toString()
+        )
+        videoPts.forEach { pt ->
+            val fmtpPrefix = "a=fmtp:$pt "
+            val fmtpIndices = lines.indices.filter { lines[it].startsWith(fmtpPrefix) }
+            if (fmtpIndices.isNotEmpty()) {
+                fmtpIndices.forEach { idx ->
+                    val existing = lines[idx].removePrefix(fmtpPrefix)
+                        .split(";")
+                        .mapNotNull { kv ->
+                            val parts = kv.trim().split("=", limit = 2)
+                            if (parts.size == 2 && parts[0].isNotBlank()) parts[0].trim() to parts[1].trim() else null
+                        }
+                        .toMap(LinkedHashMap())
+                    videoBitrateParams.forEach { (k, v) -> existing[k] = v }
+                    lines[idx] = fmtpPrefix + existing.entries.joinToString(";") { "${it.key}=${it.value}" }
+                }
+            } else {
+                val rtpmapIdx = lines.indexOfFirst { it.startsWith("a=rtpmap:$pt ") }
+                if (rtpmapIdx >= 0) {
+                    lines.add(
+                        rtpmapIdx + 1,
+                        fmtpPrefix + videoBitrateParams.joinToString(";") { "${it.first}=${it.second}" }
+                    )
+                }
+            }
+        }
+
+        // 3. Apply video b=AS ceiling so video ramps cleanly without starving voice
         var i = 0
         while (i < lines.size) {
             if (lines[i].startsWith("m=video ")) {

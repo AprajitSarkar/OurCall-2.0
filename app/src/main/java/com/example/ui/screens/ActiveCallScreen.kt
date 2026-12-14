@@ -364,7 +364,9 @@ fun ActiveCallScreen(
     val isVideoActive = callState.callType == CallType.VIDEO &&
         callState.phase != CallPhase.INCOMING_RINGING &&
         callState.phase != CallPhase.ENDED
-    val hasSilentChatFeature = callState.isSilentModeEnabled || callState.silentSessionStartedAtMillis > 0L
+    var silentDisableGraceActive by remember(callState.callId) { mutableStateOf(false) }
+    var prevSilentModeEnabled by remember(callState.callId) { mutableStateOf(callState.isSilentModeEnabled) }
+    val hasSilentChatFeature = callState.isSilentModeEnabled || silentDisableGraceActive
     val canAutoHideHud = (isVideoActive && callState.hasRemoteVideo || hasSilentChatFeature) &&
         !callState.isLocalScreenSharing &&
         callState.phase == CallPhase.CONNECTED &&
@@ -373,21 +375,38 @@ fun ActiveCallScreen(
 
     val hudVisible = uiLayer == CallUiLayer.HUD || !canAutoHideHud
 
-    // Layer 3: When Silent Mode is enabled, open Silent Chat immediately (closing controls sheet cleanly)
+    // Layer 3: Sync Silent Mode enable/disable for both users with 5s auto-hide / tap-to-hide delay on disable
     LaunchedEffect(callState.isSilentModeEnabled) {
-        if (callState.isSilentModeEnabled && callState.phase == CallPhase.CONNECTED) {
+        val wasEnabled = prevSilentModeEnabled
+        val nowEnabled = callState.isSilentModeEnabled
+        prevSilentModeEnabled = nowEnabled
+        if (nowEnabled && callState.phase == CallPhase.CONNECTED) {
+            silentDisableGraceActive = false
             closeControlsSheet()
             uiLayer = CallUiLayer.SILENT_CHAT
             silentChatInteractionTick++
-        } else if (!callState.isSilentModeEnabled && uiLayer == CallUiLayer.SILENT_CHAT && callState.silentSessionStartedAtMillis == 0L) {
-            uiLayer = CallUiLayer.HUD
+        } else if (wasEnabled && !nowEnabled && callState.phase == CallPhase.CONNECTED) {
+            // Silent Mode disabled by either peer: keep active UI visible for 5s (auto-hides after 5s or immediately on tap)
+            closeControlsSheet()
+            if (uiLayer == CallUiLayer.SILENT_CHAT) {
+                silentDisableGraceActive = true
+                silentChatInteractionTick++
+            } else if (uiLayer == CallUiLayer.HUD) {
+                silentDisableGraceActive = false
+                hudInteractionTick++
+            } else {
+                silentDisableGraceActive = false
+            }
+        } else if (!nowEnabled && !silentDisableGraceActive && uiLayer == CallUiLayer.SILENT_CHAT) {
+            uiLayer = CallUiLayer.CLEAN
         }
     }
 
-    // Incoming silent message pops up Layer 3 for 5 seconds even if receiver never enabled Silent Mode!
+    // Incoming silent message pops up Layer 3 for 5 seconds
     LaunchedEffect(callState.incomingSilentMessageTick) {
         if (callState.incomingSilentMessageTick > 0 && callState.phase == CallPhase.CONNECTED) {
             if (!showAudioSheet && !isControlsSheetOpen && !showShareSheet && !showTextShareDialog && !showSafetyDialog) {
+                silentDisableGraceActive = false
                 uiLayer = CallUiLayer.SILENT_CHAT
                 silentChatInteractionTick++
             }
@@ -404,11 +423,17 @@ fun ActiveCallScreen(
         }
     }
 
-    // Layer 3 (SILENT_CHAT) auto-hide to Layer 2 (CLEAN) every 5s (paused while keyboard open or typing)
-    LaunchedEffect(canAutoHideHud, uiLayer, silentChatInteractionTick, isImeOpen, silentDraftText) {
-        if (canAutoHideHud && uiLayer == CallUiLayer.SILENT_CHAT && !isImeOpen && silentDraftText.isEmpty()) {
-            delay(5_000L)
-            uiLayer = CallUiLayer.CLEAN
+    // Layer 3 (SILENT_CHAT) auto-hide to Layer 2 (CLEAN) after 5s (during disable grace, always auto-hides after 5s)
+    LaunchedEffect(canAutoHideHud, uiLayer, silentChatInteractionTick, isImeOpen, silentDraftText, silentDisableGraceActive) {
+        if (canAutoHideHud && uiLayer == CallUiLayer.SILENT_CHAT) {
+            if (silentDisableGraceActive) {
+                delay(5_000L)
+                silentDisableGraceActive = false
+                uiLayer = CallUiLayer.CLEAN
+            } else if (!isImeOpen && silentDraftText.isEmpty()) {
+                delay(5_000L)
+                uiLayer = CallUiLayer.CLEAN
+            }
         }
     }
 
@@ -805,7 +830,7 @@ fun ActiveCallScreen(
                         }
                     }
                 }
-                .pointerInput(canAutoHideHud, canZoomVideo, dockMorphMode, hasSilentChatFeature) {
+                .pointerInput(canAutoHideHud, canZoomVideo, dockMorphMode, hasSilentChatFeature, silentDisableGraceActive, callState.isSilentModeEnabled) {
                     detectTapGestures(
                         onTap = {
                             if (dockMorphMode != DockMorphMode.NONE) {
@@ -814,8 +839,8 @@ fun ActiveCallScreen(
                             } else if (canAutoHideHud) {
                                 // 3-Layer tap cycle:
                                 // Layer 1 (HUD) -> Tap -> Layer 2 (CLEAN, nothing on screen)
-                                // Layer 2 (CLEAN) -> Tap -> Layer 3 (SILENT_CHAT if enabled/active, else HUD)
-                                // Layer 3 (SILENT_CHAT) -> Tap -> Layer 1 (HUD)
+                                // Layer 2 (CLEAN) -> Tap -> Layer 3 (SILENT_CHAT if enabled, else HUD)
+                                // Layer 3 (SILENT_CHAT) -> Tap -> Layer 2 (CLEAN if disabling) or Layer 1 (HUD)
                                 when (uiLayer) {
                                     CallUiLayer.HUD -> uiLayer = CallUiLayer.CLEAN
                                     CallUiLayer.CLEAN -> {
@@ -828,8 +853,13 @@ fun ActiveCallScreen(
                                         }
                                     }
                                     CallUiLayer.SILENT_CHAT -> {
-                                        uiLayer = CallUiLayer.HUD
-                                        hudInteractionTick++
+                                        if (silentDisableGraceActive || !callState.isSilentModeEnabled) {
+                                            silentDisableGraceActive = false
+                                            uiLayer = CallUiLayer.CLEAN
+                                        } else {
+                                            uiLayer = CallUiLayer.HUD
+                                            hudInteractionTick++
+                                        }
                                     }
                                 }
                             }
@@ -1488,8 +1518,13 @@ fun ActiveCallScreen(
                         onSendSilentChatText(textToSend)
                     },
                     onTapBackground = {
-                        uiLayer = CallUiLayer.HUD
-                        hudInteractionTick++
+                        if (silentDisableGraceActive || !callState.isSilentModeEnabled) {
+                            silentDisableGraceActive = false
+                            uiLayer = CallUiLayer.CLEAN
+                        } else {
+                            uiLayer = CallUiLayer.HUD
+                            hudInteractionTick++
+                        }
                     },
                     onMarkRead = onMarkSilentChatRead
                 )
