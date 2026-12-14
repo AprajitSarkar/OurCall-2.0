@@ -38,13 +38,15 @@ interface VideoTrackSourceController {
  */
 object CameraCapabilityHelper {
 
+    private fun normalizeFps(raw: Int): Int = if (raw >= 1000) (raw / 1000) else raw
+
     fun queryDeviceCapabilities(context: Context): DeviceVideoCapabilities {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
             ?: return DeviceVideoCapabilities()
         return try {
             var bestW = 1920
             var bestH = 1080
-            var bestFps = 60
+            var bestFps = 30
             manager.cameraIdList.forEach { camId ->
                 val chars = manager.getCameraCharacteristics(camId)
                 val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -56,9 +58,7 @@ object CameraCapabilityHelper {
                     }
                 }
                 val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
-                val highRanges = try { map?.highSpeedVideoFpsRanges ?: emptyArray() } catch (_: Exception) { emptyArray() }
-                val camMaxFps = (ranges.map { it.upper } + highRanges.map { it.upper })
-                    .maxOrNull()?.coerceIn(30, 120) ?: 60
+                val camMaxFps = ranges.maxOfOrNull { normalizeFps(it.upper) }?.coerceIn(24, 120) ?: 30
                 if (camMaxFps > bestFps) bestFps = camMaxFps
             }
             val resLabel = when {
@@ -78,6 +78,82 @@ object CameraCapabilityHelper {
         }
     }
 
+    /**
+     * Returns the true maximum normal-session video FPS supported by [cameraId]
+     * (strictly using CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES + per-size output min frame duration,
+     * handling both standard [15..120] and milli-FPS [15000..120000] HAL reports).
+     */
+    fun getMaxSupportedCameraFps(
+        context: Context,
+        cameraId: String?,
+        width: Int = 0,
+        height: Int = 0
+    ): Int {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return 30
+        if (cameraId.isNullOrBlank()) return 30
+        return try {
+            val chars = manager.getCameraCharacteristics(cameraId)
+            val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+            val aeMax = fpsRanges.maxOfOrNull { normalizeFps(it.upper) }?.coerceIn(15, 120) ?: 30
+            if (width > 0 && height > 0) {
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val minDurationNs = try {
+                    map?.getOutputMinFrameDuration(SurfaceTexture::class.java, Size(width, height)) ?: 0L
+                } catch (_: Exception) {
+                    0L
+                }
+                if (minDurationNs > 0L) {
+                    val sizeMaxFps = (1_000_000_000.0 / minDurationNs.toDouble() + 0.5).toInt().coerceIn(15, 120)
+                    return minOf(aeMax, sizeMaxFps).coerceIn(15, 120)
+                }
+            }
+            aeMax
+        } catch (_: Exception) {
+            30
+        }
+    }
+
+    /**
+     * Selects the exact hardware-reported Camera2 AE target FPS range matching [targetFps]
+     * (preserving HAL native units, whether standard FPS or milli-FPS) so Auto-Exposure stays smooth.
+     */
+    fun selectBestAeFpsRange(
+        context: Context,
+        cameraId: String?,
+        targetFps: Int,
+        width: Int = 0,
+        height: Int = 0
+    ): Range<Int>? {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
+        if (cameraId.isNullOrBlank()) return null
+        return try {
+            val chars = manager.getCameraCharacteristics(cameraId)
+            val rawRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.filter {
+                    val low = normalizeFps(it.lower)
+                    val up = normalizeFps(it.upper)
+                    up in 15..120 && low in 1..up
+                }
+                ?.takeIf { it.isNotEmpty() }
+                ?: return null
+
+            val maxAllowed = getMaxSupportedCameraFps(context, cameraId, width, height)
+            val desired = targetFps.coerceIn(15, maxAllowed)
+
+            // 1. Exact fixed range [desired, desired] (e.g. [60, 60] or [30, 30])
+            rawRanges.firstOrNull { normalizeFps(it.lower) == desired && normalizeFps(it.upper) == desired }
+                // 2. Highest lower-bound range whose upper matches desired (e.g. [30, 60] or [24, 30])
+                ?: rawRanges.filter { normalizeFps(it.upper) == desired }.maxByOrNull { normalizeFps(it.lower) }
+                // 3. Highest upper <= desired, preferring highest lower bound
+                ?: rawRanges.filter { normalizeFps(it.upper) <= desired }
+                    .maxWithOrNull(compareBy<Range<Int>> { normalizeFps(it.upper) }.thenBy { normalizeFps(it.lower) })
+                // 4. Closest upper overall
+                ?: rawRanges.minByOrNull { kotlin.math.abs(normalizeFps(it.upper) - desired) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun selectProfileForOptions(
         context: Context,
         cameraId: String?,
@@ -85,17 +161,18 @@ object CameraCapabilityHelper {
         fpsOption: FpsOption
     ): CameraCaptureProfile {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-        val targetW = resolution.width
-        val targetH = resolution.height
-        val requestedFps = fpsOption.fps.coerceIn(30, 120)
+        val targetW = if (resolution == ResolutionOption.AUTO) 1280 else resolution.width
+        val targetH = if (resolution == ResolutionOption.AUTO) 720 else resolution.height
+        val requestedFps = fpsOption.fps.coerceIn(24, 120)
 
         if (manager == null || cameraId == null) {
+            val clampedFps = requestedFps.coerceAtMost(60)
             return CameraCaptureProfile(
                 width = targetW,
                 height = targetH,
-                fps = requestedFps,
-                maxBitrateBps = bitrateFor(targetW, requestedFps),
-                label = "${labelFor(targetW, targetH)} • ${requestedFps}fps"
+                fps = clampedFps,
+                maxBitrateBps = bitrateFor(targetW, clampedFps),
+                label = "${labelFor(targetW, targetH)} • ${clampedFps}fps"
             )
         }
 
@@ -104,16 +181,6 @@ object CameraCapabilityHelper {
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val supportedSizes: Array<Size> =
                 map?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
-            val fpsRanges: Array<Range<Int>> =
-                chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
-            val highSpeedRanges = try {
-                map?.highSpeedVideoFpsRanges ?: emptyArray()
-            } catch (_: Exception) {
-                emptyArray()
-            }
-
-            val maxHardwareFps = (fpsRanges.map { it.upper } + highSpeedRanges.map { it.upper })
-                .maxOrNull()?.coerceIn(30, 120) ?: 60
 
             val chosenSize = when (resolution) {
                 ResolutionOption.DEVICE_MAX -> {
@@ -123,10 +190,11 @@ object CameraCapabilityHelper {
                         ?: Size(1920, 1080)
                 }
                 ResolutionOption.AUTO -> {
+                    // Start AUTO at crisp 1280x720 so 30/60 FPS stays fluid even on weak mobile connections
                     supportedSizes
-                        .filter { it.width <= 1920 && it.width >= 640 && it.height >= 480 }
-                        .maxByOrNull { it.width.toLong() * it.height.toLong() }
-                        ?: Size(1920, 1080)
+                        .filter { it.width <= 1280 && it.width >= 640 && it.height >= 360 }
+                        .minByOrNull { kotlin.math.abs(it.width - 1280) + kotlin.math.abs(it.height - 720) }
+                        ?: Size(1280, 720)
                 }
                 else -> {
                     supportedSizes
@@ -136,7 +204,9 @@ object CameraCapabilityHelper {
                 }
             }
 
-            val finalFps = requestedFps.coerceAtMost(maxHardwareFps).coerceIn(30, 120)
+            // Clamp FPS strictly to what this camera lens + size truly supports in normal video mode
+            val maxHardwareFps = getMaxSupportedCameraFps(context, cameraId, chosenSize.width, chosenSize.height)
+            val finalFps = requestedFps.coerceAtMost(maxHardwareFps).coerceIn(15, 120)
             CameraCaptureProfile(
                 width = chosenSize.width,
                 height = chosenSize.height,
@@ -145,12 +215,13 @@ object CameraCapabilityHelper {
                 label = "${labelFor(chosenSize.width, chosenSize.height)} • ${finalFps}fps"
             )
         } catch (_: Exception) {
+            val fallbackFps = requestedFps.coerceAtMost(30)
             CameraCaptureProfile(
                 width = targetW,
                 height = targetH,
-                fps = requestedFps,
-                maxBitrateBps = bitrateFor(targetW, requestedFps),
-                label = "${labelFor(targetW, targetH)} • ${requestedFps}fps"
+                fps = fallbackFps,
+                maxBitrateBps = bitrateFor(targetW, fallbackFps),
+                label = "${labelFor(targetW, targetH)} • ${fallbackFps}fps"
             )
         }
     }

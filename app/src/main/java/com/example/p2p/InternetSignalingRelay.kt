@@ -32,6 +32,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -456,12 +457,13 @@ class InternetSignalingRelay(
                         }
                         val rawPayload = snapshot.child("payload").getValue(String::class.java).orEmpty()
                         val ts = snapshot.child("ts").getValue(Long::class.java) ?: 0L
-                        // INSTANT AUTO-DELETE: remove the handshake envelope immediately upon delivery
+                        val isPersistent = snapshot.child("persistent").getValue(Boolean::class.java) == true
+                        // INSTANT AUTO-DELETE: remove the envelope immediately from Firebase upon arrival
                         snapshot.ref.removeValue().addOnFailureListener { err ->
                             Log.w(TAG, "Failed to auto-delete inbox envelope $key: ${err.message}")
                         }
                         val now = System.currentTimeMillis()
-                        val isTooOld = ts > 0L && (now - ts) > INBOX_STALE_DROP_MS
+                        val isTooOld = !isPersistent && ts > 0L && (now - ts) > INBOX_STALE_DROP_MS
                         if (rawPayload.isNotBlank() && !isTooOld) {
                             val decoded = decodeWirePayload(rawPayload)
                             scope.launch(Dispatchers.IO) {
@@ -503,6 +505,49 @@ class InternetSignalingRelay(
             inboxRef = null
             inboxListener = null
             false
+        }
+    }
+
+    /**
+     * One-shot inbox pull used by background JobService after boot/network restore to deliver
+     * any queued offline messages immediately and auto-delete them from Firebase.
+     */
+    suspend fun fetchPendingInboxOnce(myDeviceId: String): Int {
+        if (myDeviceId.isBlank()) return 0
+        return withContext(Dispatchers.IO) {
+            val uid = ensureAnonymousUid() ?: return@withContext 0
+            if (uid.isBlank()) return@withContext 0
+            val db = getDatabaseOrNull() ?: return@withContext 0
+            val topic = topicForDevice(myDeviceId)
+            try {
+                val snap = Tasks.await(
+                    db.reference.child(NODE_INBOX).child(topic).get(),
+                    OP_TIMEOUT_SEC,
+                    TimeUnit.SECONDS
+                )
+                var deliveredCount = 0
+                val now = System.currentTimeMillis()
+                snap.children.forEach { child ->
+                    val key = child.key ?: return@forEach
+                    pruneProcessedKeys()
+                    val dedupKey = "inbox:$topic:$key"
+                    if (processedKeys.putIfAbsent(dedupKey, now) != null) return@forEach
+                    val rawPayload = child.child("payload").getValue(String::class.java).orEmpty()
+                    val ts = child.child("ts").getValue(Long::class.java) ?: 0L
+                    val isPersistent = child.child("persistent").getValue(Boolean::class.java) == true
+                    runCatching { child.ref.removeValue() }
+                    val isTooOld = !isPersistent && ts > 0L && (now - ts) > INBOX_STALE_DROP_MS
+                    if (rawPayload.isNotBlank() && !isTooOld) {
+                        val decoded = decodeWirePayload(rawPayload)
+                        runCatching { onEnvelopeReceived(decoded) }
+                        deliveredCount++
+                    }
+                }
+                deliveredCount
+            } catch (t: Throwable) {
+                Log.w(TAG, "Background inbox fetch failed: ${t.message}")
+                0
+            }
         }
     }
 
@@ -1398,7 +1443,11 @@ class InternetSignalingRelay(
         roomListener = null
     }
 
-    fun publishToDevice(targetDeviceId: String, rawEnvelopeJson: String): Boolean {
+    fun publishToDevice(
+        targetDeviceId: String,
+        rawEnvelopeJson: String,
+        persistForOffline: Boolean = false
+    ): Boolean {
         if (targetDeviceId.isBlank()) return false
         val body = encodeWirePayload(rawEnvelopeJson)
         if (body.isEmpty() || body.length > MAX_PAYLOAD_CHARS) return false
@@ -1410,19 +1459,26 @@ class InternetSignalingRelay(
             val uid = ensureAnonymousUidBlocking()
             val db = getDatabaseOrNull()
             if (uid != null && db != null) {
-                val payload = mapOf(
-                    "senderUid" to uid,
-                    "payload" to body,
-                    "ts" to ServerValue.TIMESTAMP
-                )
+                val payload = HashMap<String, Any>().apply {
+                    put("senderUid", uid)
+                    put("payload", body)
+                    put("ts", ServerValue.TIMESTAMP)
+                    if (persistForOffline) {
+                        put("persistent", true)
+                    }
+                }
                 try {
                     val envRef = db.reference.child(NODE_INBOX).child(topic).child(envId)
-                    envRef.onDisconnect().removeValue()
+                    if (!persistForOffline) {
+                        envRef.onDisconnect().removeValue()
+                    }
                     Tasks.await(envRef.setValue(payload), OP_TIMEOUT_SEC, TimeUnit.SECONDS)
-                    // Auto-delete ephemeral handshake after short TTL if recipient was offline
-                    scope.launch(Dispatchers.IO) {
-                        delay(HANDSHAKE_SIGNAL_TTL_MS)
-                        runCatching { envRef.removeValue() }
+                    if (!persistForOffline) {
+                        // Auto-delete ephemeral handshake after short TTL if recipient was offline
+                        scope.launch(Dispatchers.IO) {
+                            delay(HANDSHAKE_SIGNAL_TTL_MS)
+                            runCatching { envRef.removeValue() }
+                        }
                     }
                     return true
                 } catch (t: Throwable) {

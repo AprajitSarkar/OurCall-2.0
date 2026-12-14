@@ -13,6 +13,7 @@ import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.location.LiveLocationManager
 import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.NetworkConnectivityMonitor
+import com.example.p2p.OurCallInboxJobService
 import com.example.ui.components.OurCallBitmapCache
 import com.example.update.GitHubUpdateManager
 import com.google.firebase.FirebaseApp
@@ -75,7 +76,9 @@ class PulseCallApp : Application() {
             runCatching { repository.syncBuildGitHubRepoIfChanged() }
             runCatching { repository.migrateLegacyPlaintextStorageToEncryptedVault() }
             runCatching { localSignaling.prewarmFirebaseAuth() }
+            runCatching { localSignaling.startIfReady() }
         }
+        OurCallInboxJobService.schedulePeriodic(this)
         updateManager.startBackgroundMonitoring()
     }
 }

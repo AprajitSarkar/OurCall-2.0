@@ -555,10 +555,11 @@ fun InCallMoreOptionsContent(
 
             HairlineDivider()
 
-            // Section 1 (Collapsed by default): Camera Video Quality & Screen Share Quality
+            // Section 1 (Collapsed by default): Peer Camera Video Quality & Screen Share Quality
+            val peerMaxFps = callState.peerTelemetry.maxCameraFps.coerceIn(15, 120)
             CollapsibleCallSection(
                 title = "Camera & Screen Quality",
-                subtitle = "Cam ${callState.cameraResolution.label} ${callState.cameraFps.label} • Screen ${callState.screenShareResolution.label} ${callState.screenShareFps.label}",
+                subtitle = "@${callState.peerUsername} ${callState.cameraResolution.label} ${callState.cameraFps.label} • Screen ${callState.screenShareResolution.label} ${callState.screenShareFps.label}",
                 icon = Icons.Filled.Tune,
                 expanded = qualityExpanded,
                 testTag = "section_video_quality",
@@ -566,13 +567,13 @@ fun InCallMoreOptionsContent(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = "Auto adapts to network speed. Selecting a target locks that exact resolution & FPS.",
+                        text = "Controls @${callState.peerUsername}'s live camera stream (max ${peerMaxFps} FPS supported on their lens).",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     Text(
-                        text = "Camera Video Quality",
+                        text = "@${callState.peerUsername}'s Camera Quality",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = OnlinePulseGreen
@@ -598,10 +599,12 @@ fun InCallMoreOptionsContent(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FpsOption.entries.forEach { fps ->
+                            val isAbovePeerMax = fps.fps > peerMaxFps
+                            val fpsChipLabel = if (isAbovePeerMax) "${fps.label} (→${peerMaxFps})" else fps.label
                             FilterChip(
                                 selected = callState.cameraFps == fps,
                                 onClick = { onUpdateCameraQuality(callState.cameraResolution, fps) },
-                                label = { Text(fps.label, maxLines = 1, softWrap = false) },
+                                label = { Text(fpsChipLabel, maxLines = 1, softWrap = false) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
                                     selectedLabelColor = MaterialTheme.colorScheme.primary

@@ -362,6 +362,16 @@ class LocalNetworkSignaling(
         }
     }
 
+    /**
+     * Used by the persisted background JobService & BootReceiver so messages and calls arrive
+     * even if the user restarted their phone or never reopened the app.
+     */
+    suspend fun pollBackgroundInboxOnce(): Int {
+        val profile = repository.getProfileOnce() ?: return 0
+        startIfReady()
+        return internetRelay.fetchPendingInboxOnce(profile.deviceId)
+    }
+
     fun refreshAdvertising() {
         scope.launch {
             startMutex.withLock {
@@ -1629,7 +1639,6 @@ class LocalNetworkSignaling(
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
             val msgId = UUID.randomUUID().toString()
-            val isOnline = _discoveredPeers.value.containsKey(peerDeviceId)
             val createdAt = System.currentTimeMillis()
             val entity = ChatMessageEntity(
                 messageId = msgId,
@@ -1638,23 +1647,22 @@ class LocalNetworkSignaling(
                 isOutgoing = true,
                 messageType = ChatMessageType.TEXT.name,
                 textContent = trimmed,
-                deliveryStatus = if (isOnline) ChatDeliveryStatus.SENDING.name else ChatDeliveryStatus.WAITING_FOR_ONLINE.name,
+                deliveryStatus = ChatDeliveryStatus.SENDING.name,
                 isUnread = false,
                 createdAt = createdAt
             )
             repository.saveChatMessage(entity)
 
-            val target = resolvePeerTarget(peerDeviceId)
-            if (target == null) {
-                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
-                return@launch
-            }
+            val resolved = resolvePeerTarget(peerDeviceId)
+            val friendKey = resolved?.third ?: repository.getFriendByDeviceId(peerDeviceId)?.publicKeyBase64.orEmpty()
+            val targetHost = resolved?.first ?: RELAY_HOST
+            val targetPort = resolved?.second ?: 0
 
             val sent = sendPrivateOrSigned(
-                host = target.first,
-                port = target.second,
+                host = targetHost,
+                port = targetPort,
                 targetDeviceId = peerDeviceId,
-                targetPublicKey = target.third,
+                targetPublicKey = friendKey,
                 type = SignalType.CHAT_TEXT,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -1681,19 +1689,16 @@ class LocalNetworkSignaling(
     ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            val target = resolvePeerTarget(peerDeviceId)
-            if (target == null) {
-                if (!isLiveUpdate) {
-                    repository.updateChatDeliveryStatus(messageId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
-                }
-                return@launch
-            }
+            val resolved = resolvePeerTarget(peerDeviceId)
+            val friendKey = resolved?.third ?: repository.getFriendByDeviceId(peerDeviceId)?.publicKeyBase64.orEmpty()
+            val targetHost = resolved?.first ?: RELAY_HOST
+            val targetPort = resolved?.second ?: 0
 
             val sent = sendPrivateOrSigned(
-                host = target.first,
-                port = target.second,
+                host = targetHost,
+                port = targetPort,
                 targetDeviceId = peerDeviceId,
-                targetPublicKey = target.third,
+                targetPublicKey = friendKey,
                 type = if (isLiveUpdate) SignalType.LIVE_LOCATION_UPDATE else SignalType.CHAT_LOCATION,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -2566,11 +2571,18 @@ class LocalNetworkSignaling(
             return lanSent
         }
 
-        // 3. Cross-network routing:
-        //    - Ephemeral HANDSHAKES ONLY (pairing, P2P DataChannel setup, Call setup) may use Firebase /inbox
-        //      (instantly deleted upon arrival + 12s TTL auto-delete).
-        //    - ALL chat messages, typing, receipts, media, and avatars go 100% directly phone-to-phone over
-        //      encrypted WebRTC P2P DataChannel — NEVER saved in Firebase Database!
+        // 3. Hybrid P2P-first + Firebase offline delivery:
+        //    - If both users are online on a connected P2P handshake, send directly P2P (ZERO Firebase!).
+        //    - If the peer is offline or the direct P2P handshake isn't open, store the E2EE encrypted
+        //      message in Firebase /inbox (persistent for offline chat/location) — the recipient gets it
+        //      immediately in the background or the instant they come online, and it auto-deletes from Firebase!
+        val isOfflineCapableChat = logicalType == SignalType.CHAT_TEXT ||
+            logicalType == SignalType.CHAT_DELIVERED ||
+            logicalType == SignalType.CHAT_LOCATION ||
+            logicalType == SignalType.LIVE_LOCATION_UPDATE
+        val isPeerOnlineNow = _discoveredPeers.value.containsKey(targetDeviceId) ||
+            rtdbOnlinePeers[targetDeviceId] == true
+
         val crossNetworkSent = if (logicalType in HANDSHAKE_RELAY_TYPES) {
             internetRelay.publishToDevice(targetDeviceId, envelopeJson)
         } else if (logicalType == SignalType.TYPING_STATUS) {
@@ -2578,10 +2590,19 @@ class LocalNetworkSignaling(
         } else if (logicalType == SignalType.HELLO || logicalType == SignalType.HELLO_ACK) {
             false
         } else if (logicalType in AVATAR_RELAY_FALLBACK_TYPES) {
-            // Prefer direct P2P DataChannel; if NAT/emulator blocks STUN-only DataChannel,
-            // fall back to ephemeral auto-deleted E2EE inbox delivery so profile photos always sync.
             p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson, waitForConnectMs = 4_500L) ||
                 internetRelay.publishToDevice(targetDeviceId, envelopeJson)
+        } else if (isOfflineCapableChat) {
+            val sentDirect = if (isPeerOnlineNow) {
+                p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson, waitForConnectMs = 2_500L)
+            } else {
+                false
+            }
+            sentDirect || internetRelay.publishToDevice(
+                targetDeviceId = targetDeviceId,
+                rawEnvelopeJson = envelopeJson,
+                persistForOffline = (logicalType != SignalType.LIVE_LOCATION_UPDATE)
+            )
         } else {
             p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson)
         }

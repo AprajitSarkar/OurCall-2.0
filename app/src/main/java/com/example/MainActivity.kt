@@ -910,10 +910,7 @@ private fun OurCallRoot(
                 isPeerTyping = callPeerId.isNotBlank() && typingPeers.contains(callPeerId),
                 onToggleSilentMode = viewModel.callCoordinator::toggleSilentMode,
                 onSendSilentChatText = { text ->
-                    if (callPeerId.isNotBlank()) {
-                        viewModel.sendChatText(callPeerId, text)
-                        viewModel.callCoordinator.notifySilentChatMessageSent()
-                    }
+                    viewModel.callCoordinator.sendSilentChatMessage(text)
                 },
                 onSilentTypingChanged = { isTyping ->
                     if (callPeerId.isNotBlank()) {

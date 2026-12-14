@@ -18,6 +18,9 @@ import com.example.data.local.ActiveCallRecoverySnapshot
 import com.example.data.local.CallDirection
 import com.example.data.local.CallStatus
 import com.example.data.local.CallType
+import com.example.data.local.ChatDeliveryStatus
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatMessageType
 import com.example.data.local.FpsOption
 import com.example.data.local.FriendEntity
 import com.example.data.local.ResolutionOption
@@ -84,6 +87,7 @@ data class PeerTelemetry(
     val isTorchEnabled: Boolean = false,
     val isMicMuted: Boolean = false,
     val isScreenSharing: Boolean = false,
+    val maxCameraFps: Int = 30,
     val appVersion: String = "",
     val appVersionCode: Int = 0,
     val githubRepoSlug: String = ""
@@ -167,6 +171,8 @@ data class ActiveCallUiState(
     val isLocalTorchEnabled: Boolean = false,
     val isScreenFlashGlowing: Boolean = false,
     val isSilentModeEnabled: Boolean = false,
+    val silentSessionStartedAtMillis: Long = 0L,
+    val incomingSilentMessageTick: Int = 0,
     val errorMessage: String? = null
 )
 
@@ -618,7 +624,10 @@ class CallSessionCoordinator(
             callStartedAtMillis = System.currentTimeMillis()
             hasSyncedRecoveryOverDc = false
 
-            audioRouteManager.startForCall(defaultToSpeaker = callType == CallType.VIDEO)
+            audioRouteManager.startForCall(
+                defaultToSpeaker = callType == CallType.VIDEO,
+                preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
+            )
             val baseSafety = CryptoManager.computeSafetyCode(myProfile.publicKeyBase64, friend.publicKeyBase64)
             _callState.value = ActiveCallUiState(
                 phase = CallPhase.OUTGOING_RINGING,
@@ -701,7 +710,10 @@ class CallSessionCoordinator(
             callStartedAtMillis = System.currentTimeMillis()
             hasSyncedRecoveryOverDc = false
 
-            audioRouteManager.startForCall(defaultToSpeaker = snapshot.callType == CallType.VIDEO)
+            audioRouteManager.startForCall(
+                defaultToSpeaker = snapshot.callType == CallType.VIDEO,
+                preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
+            )
             val baseSafety = if (peerPub.isNotBlank()) {
                 CryptoManager.computeSafetyCode(myProfile.publicKeyBase64, peerPub)
             } else ""
@@ -793,7 +805,10 @@ class CallSessionCoordinator(
             val settings = repository.settingsFlow.first()
             hasSyncedRecoveryOverDc = false
             remoteDescriptionReadyCallId = null
-            audioRouteManager.startForCall(defaultToSpeaker = offer.callType == CallType.VIDEO)
+            audioRouteManager.startForCall(
+                defaultToSpeaker = offer.callType == CallType.VIDEO,
+                preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
+            )
 
             _callState.update { it.copy(phase = CallPhase.CONNECTING) }
             webRtcEngine.startSession(
@@ -861,7 +876,10 @@ class CallSessionCoordinator(
         activeRemoteHost = null
         activeRemotePort = 0
 
-        audioRouteManager.startForCall(defaultToSpeaker = callType == CallType.VIDEO)
+        audioRouteManager.startForCall(
+            defaultToSpeaker = callType == CallType.VIDEO,
+            preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
+        )
         webRtcEngine.startSession(
             isVideoCall = callType == CallType.VIDEO,
             cameraResolution = settings.cameraResolution,
@@ -922,7 +940,10 @@ class CallSessionCoordinator(
             peerPublicKeyBase64 = offer.publicKeyBase64
         )
 
-        audioRouteManager.startForCall(defaultToSpeaker = offer.callType == CallType.VIDEO)
+        audioRouteManager.startForCall(
+            defaultToSpeaker = offer.callType == CallType.VIDEO,
+            preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
+        )
         webRtcEngine.startSession(
             isVideoCall = offer.callType == CallType.VIDEO,
             cameraResolution = settings.cameraResolution,
@@ -1033,13 +1054,21 @@ class CallSessionCoordinator(
 
     fun toggleSpeaker() {
         audioRouteManager.toggleSpeaker()
-        _callState.update { it.copy(audioRoute = audioRouteManager.state.value) }
+        val routeState = audioRouteManager.state.value
+        _callState.update { it.copy(audioRoute = routeState) }
+        routeState.activeEndpoint?.type?.name?.let { savedType ->
+            scope.launch(Dispatchers.IO) { repository.setPreferredAudioOutputType(savedType) }
+        }
         syncOngoingNotification()
     }
 
     fun selectAudioEndpoint(endpointId: Int) {
         audioRouteManager.selectEndpoint(endpointId)
-        _callState.update { it.copy(audioRoute = audioRouteManager.state.value) }
+        val routeState = audioRouteManager.state.value
+        _callState.update { it.copy(audioRoute = routeState) }
+        routeState.activeEndpoint?.type?.name?.let { savedType ->
+            scope.launch(Dispatchers.IO) { repository.setPreferredAudioOutputType(savedType) }
+        }
         syncOngoingNotification()
     }
 
@@ -1107,12 +1136,74 @@ class CallSessionCoordinator(
     }
 
     fun toggleSilentMode() {
+        val nowMs = System.currentTimeMillis()
         val nextEnabled = !_callState.value.isSilentModeEnabled
-        _callState.update { it.copy(isSilentModeEnabled = nextEnabled) }
+        _callState.update { st ->
+            st.copy(
+                isSilentModeEnabled = nextEnabled,
+                silentSessionStartedAtMillis = if (nextEnabled && st.silentSessionStartedAtMillis == 0L) {
+                    nowMs
+                } else {
+                    st.silentSessionStartedAtMillis
+                }
+            )
+        }
         _events.tryEmit(
-            if (nextEnabled) "Silent Mode ON — chat transparently over video"
+            if (nextEnabled) "Silent Mode ON — tap screen to toggle chat"
             else "Silent Mode OFF"
         )
+    }
+
+    /**
+     * Sends an in-call Silent Mode message DIRECTLY over the active encrypted WebRTC Call DataChannel
+     * for instant (<50ms) delivery with green double-ticks, persisting to Room on both devices.
+     * Falls back to LocalNetworkSignaling if the Call DataChannel is not open yet.
+     */
+    fun sendSilentChatMessage(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val cur = _callState.value
+        val peerId = cur.peerDeviceId
+        if (peerId.isBlank()) return
+
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val nowMs = System.currentTimeMillis()
+            val msgId = UUID.randomUUID().toString()
+            if (cur.silentSessionStartedAtMillis == 0L) {
+                _callState.update { st ->
+                    if (st.silentSessionStartedAtMillis == 0L) {
+                        st.copy(silentSessionStartedAtMillis = nowMs - 500L)
+                    } else st
+                }
+            }
+
+            if (webRtcEngine.isDataChannelOpen.value) {
+                val entity = ChatMessageEntity(
+                    messageId = msgId,
+                    peerDeviceId = peerId,
+                    senderDeviceId = profile.deviceId,
+                    isOutgoing = true,
+                    messageType = ChatMessageType.TEXT.name,
+                    textContent = trimmed,
+                    deliveryStatus = ChatDeliveryStatus.SENT.name,
+                    isUnread = false,
+                    createdAt = nowMs
+                )
+                repository.saveChatMessage(entity)
+                val sent = sendEncryptedJson(JSONObject().apply {
+                    put("kind", "SILENT_CHAT_MSG")
+                    put("messageId", msgId)
+                    put("text", trimmed)
+                    put("createdAt", nowMs)
+                })
+                if (!sent) {
+                    localSignaling.sendChatText(peerId, trimmed)
+                }
+            } else {
+                localSignaling.sendChatText(peerId, trimmed)
+            }
+        }
     }
 
     fun notifySilentChatMessageSent() {
@@ -1133,12 +1224,16 @@ class CallSessionCoordinator(
         }
     }
 
+    /**
+     * Controls the OTHER peer's outgoing camera stream quality & FPS over the encrypted DataChannel.
+     * The remote device automatically caps FPS to its true Camera2 lens max (e.g. 30 or 60 FPS).
+     */
     fun updateCameraQuality(resolution: ResolutionOption, fps: FpsOption) {
         scope.launch {
-            val settings = repository.settingsFlow.first()
             repository.setCameraResolution(resolution)
             repository.setCameraFps(fps)
-            webRtcEngine.updateCameraQuality(resolution, fps, settings.adaptiveBitrateEnabled)
+            val peerMax = _callState.value.peerTelemetry.maxCameraFps.coerceIn(15, 120)
+            val effectiveTargetFps = fps.fps.coerceAtMost(peerMax)
             _callState.update {
                 it.copy(
                     cameraResolution = resolution,
@@ -1147,8 +1242,24 @@ class CallSessionCoordinator(
                     activeFps = if (!it.isLocalScreenSharing) fps else it.activeFps
                 )
             }
-            val mode = if (resolution == ResolutionOption.AUTO) "Auto" else "Locked ${resolution.label}"
-            _events.tryEmit("Camera quality: $mode • ${fps.label}")
+            if (webRtcEngine.isDataChannelOpen.value) {
+                sendEncryptedJson(JSONObject().apply {
+                    put("kind", "CONTROL_COMMAND")
+                    put("cmd", "SET_REMOTE_CAMERA_QUALITY")
+                    put("resolution", resolution.name)
+                    put("fps", fps.fps)
+                })
+                val mode = if (resolution == ResolutionOption.AUTO) "Auto" else resolution.label
+                val peerName = _callState.value.peerUsername
+                val fpsNote = if (fps.fps > peerMax) "${effectiveTargetFps} FPS (device max)" else "${fps.fps} FPS"
+                _events.tryEmit("Set @$peerName's camera to $mode • $fpsNote")
+            } else {
+                // Before DataChannel opens, also update local fallback settings
+                val settings = repository.settingsFlow.first()
+                webRtcEngine.updateCameraQuality(resolution, fps, settings.adaptiveBitrateEnabled)
+                val mode = if (resolution == ResolutionOption.AUTO) "Auto" else resolution.label
+                _events.tryEmit("Camera quality: $mode • ${fps.label}")
+            }
         }
     }
 
@@ -2056,6 +2167,7 @@ class CallSessionCoordinator(
             put("torch", cur.isLocalTorchEnabled)
             put("muted", cur.isMuted)
             put("screen", cur.isLocalScreenSharing)
+            put("maxCamFps", webRtcEngine.getActiveCameraMaxFps())
             put("appVersion", BuildConfig.VERSION_NAME)
             put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
             put("githubRepo", cachedGithubRepoSlug)
@@ -2244,11 +2356,73 @@ class CallSessionCoordinator(
                     }
                     "SILENT_CHAT_NOTIFY" -> {
                         scope.launch(Dispatchers.Main.immediate) {
-                            if (!_callState.value.isSilentModeEnabled) {
-                                _callState.update { it.copy(isSilentModeEnabled = true) }
+                            val nowMs = System.currentTimeMillis()
+                            _callState.update { st ->
+                                st.copy(
+                                    silentSessionStartedAtMillis = if (st.silentSessionStartedAtMillis == 0L) nowMs - 1000L else st.silentSessionStartedAtMillis,
+                                    incomingSilentMessageTick = st.incomingSilentMessageTick + 1
+                                )
                             }
                         }
                     }
+                    "SET_REMOTE_CAMERA_QUALITY" -> {
+                        val resName = obj.optString("resolution", ResolutionOption.AUTO.name)
+                        val reqFpsInt = obj.optInt("fps", 60)
+                        val reqRes = ResolutionOption.entries.firstOrNull { it.name == resName } ?: ResolutionOption.AUTO
+                        val reqFps = FpsOption.entries.minByOrNull { kotlin.math.abs(it.fps - reqFpsInt) } ?: FpsOption.FPS_60
+                        scope.launch(Dispatchers.Main.immediate) {
+                            val settings = repository.settingsFlow.first()
+                            val appliedProfile = webRtcEngine.updateCameraQuality(
+                                resolution = reqRes,
+                                fpsOption = reqFps,
+                                adaptiveBitrate = settings.adaptiveBitrateEnabled
+                            )
+                            _events.tryEmit(
+                                "@${_callState.value.peerUsername} set your camera to ${appliedProfile.label}"
+                            )
+                            scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
+                        }
+                    }
+                }
+            }
+            "SILENT_CHAT_MSG" -> {
+                val msgId = obj.optString("messageId", UUID.randomUUID().toString())
+                val msgText = obj.optString("text", "").trim()
+                val createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                val peerId = _callState.value.peerDeviceId
+                if (msgText.isNotEmpty() && peerId.isNotBlank()) {
+                    val entity = ChatMessageEntity(
+                        messageId = msgId,
+                        peerDeviceId = peerId,
+                        senderDeviceId = peerId,
+                        isOutgoing = false,
+                        messageType = ChatMessageType.TEXT.name,
+                        textContent = msgText,
+                        deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                        isUnread = false,
+                        createdAt = createdAt
+                    )
+                    repository.saveChatMessage(entity)
+                    // Immediately ACK back so sender gets instant green double ticks
+                    sendEncryptedJson(JSONObject().apply {
+                        put("kind", "SILENT_CHAT_ACK")
+                        put("messageId", msgId)
+                    })
+                    scope.launch(Dispatchers.Main.immediate) {
+                        val floorTs = minOf(createdAt, System.currentTimeMillis()) - 1000L
+                        _callState.update { st ->
+                            st.copy(
+                                silentSessionStartedAtMillis = if (st.silentSessionStartedAtMillis == 0L) floorTs else st.silentSessionStartedAtMillis,
+                                incomingSilentMessageTick = st.incomingSilentMessageTick + 1
+                            )
+                        }
+                    }
+                }
+            }
+            "SILENT_CHAT_ACK" -> {
+                val msgId = obj.optString("messageId", "")
+                if (msgId.isNotBlank()) {
+                    repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.DELIVERED)
                 }
             }
             "INCALL_CLIPBOARD_TEXT" -> {
@@ -2383,6 +2557,7 @@ class CallSessionCoordinator(
                     isTorchEnabled = obj.optBoolean("torch", false),
                     isMicMuted = obj.optBoolean("muted", false),
                     isScreenSharing = obj.optBoolean("screen", false),
+                    maxCameraFps = obj.optInt("maxCamFps", 30).coerceIn(15, 120),
                     appVersion = obj.optString("appVersion", ""),
                     appVersionCode = obj.optInt("appVersionCode", 0),
                     githubRepoSlug = obj.optString("githubRepo", "")

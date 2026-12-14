@@ -529,4 +529,6 @@ class PulseCallRepository(
         settingsStore.setScreenshotCaptureMode(mode)
     suspend fun setScreenshotFlashEnabled(enabled: Boolean) =
         settingsStore.setScreenshotFlashEnabled(enabled)
+    suspend fun setPreferredAudioOutputType(typeName: String) =
+        settingsStore.setPreferredAudioOutputType(typeName)
 }

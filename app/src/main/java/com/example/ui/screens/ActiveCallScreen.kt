@@ -35,10 +35,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -159,6 +161,12 @@ import kotlin.math.roundToInt
  * - Explicit CallPhase.ENDED remote reject / busy banner
  * - key(callState.callId) on renderers for crash-safe back-to-back calls
  */
+private enum class CallUiLayer {
+    HUD,
+    CLEAN,
+    SILENT_CHAT
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ActiveCallScreen(
@@ -268,8 +276,9 @@ fun ActiveCallScreen(
     var shareViewOnce by remember { mutableStateOf(false) }
     var shareTimerSeconds by remember { mutableLongStateOf(0L) }
     var showSafetyDialog by remember { mutableStateOf(false) }
-    var hudVisible by remember { mutableStateOf(true) }
+    var uiLayer by remember(callState.callId) { mutableStateOf(CallUiLayer.HUD) }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
+    var silentChatInteractionTick by remember { mutableIntStateOf(0) }
     var dockMorphMode by remember(callState.callId) { mutableStateOf(DockMorphMode.NONE) }
     var isPreviewSwapped by remember(callState.callId) { mutableStateOf(false) }
     var videoZoom by remember(callState.callId) { mutableFloatStateOf(1f) }
@@ -285,8 +294,11 @@ fun ActiveCallScreen(
     var controlsSheetInitialized by remember { mutableStateOf(false) }
     val isControlsSheetOpen = controlsSheetOffsetPx.value < controlsSheetHeightPx - 8f
 
+    val densityForIme = LocalDensity.current
+    val isImeOpen = WindowInsets.ime.getBottom(densityForIme) > 0
+
     fun openControlsSheet() {
-        hudVisible = true
+        uiLayer = CallUiLayer.HUD
         hudInteractionTick++
         dockMorphMode = DockMorphMode.NONE
         uiScope.launch {
@@ -315,9 +327,9 @@ fun ActiveCallScreen(
         }
     }
 
-    // Immediately hide zoom text and revert any open dock morph when the HUD hides
-    LaunchedEffect(hudVisible) {
-        if (!hudVisible) {
+    // Immediately hide zoom text and revert any open dock morph when leaving Layer 1 (HUD)
+    LaunchedEffect(uiLayer) {
+        if (uiLayer != CallUiLayer.HUD) {
             zoomHudVisible = false
             dockMorphMode = DockMorphMode.NONE
         }
@@ -352,26 +364,51 @@ fun ActiveCallScreen(
     val isVideoActive = callState.callType == CallType.VIDEO &&
         callState.phase != CallPhase.INCOMING_RINGING &&
         callState.phase != CallPhase.ENDED
-    val canAutoHideHud = (isVideoActive && callState.hasRemoteVideo || callState.isSilentModeEnabled) &&
+    val hasSilentChatFeature = callState.isSilentModeEnabled || callState.silentSessionStartedAtMillis > 0L
+    val canAutoHideHud = (isVideoActive && callState.hasRemoteVideo || hasSilentChatFeature) &&
         !callState.isLocalScreenSharing &&
         callState.phase == CallPhase.CONNECTED &&
         !showAudioSheet && !isControlsSheetOpen && !showShareSheet && !showTextShareDialog &&
         !showSafetyDialog && dockMorphMode == DockMorphMode.NONE
 
-    // The moment Silent Mode is toggled ON, hide the bottom call buttons right away so
-    // the transparent chat history + text/send input bar take their place seamlessly.
+    val hudVisible = uiLayer == CallUiLayer.HUD || !canAutoHideHud
+
+    // Layer 3: When Silent Mode is enabled, open Silent Chat immediately (closing controls sheet cleanly)
     LaunchedEffect(callState.isSilentModeEnabled) {
         if (callState.isSilentModeEnabled && callState.phase == CallPhase.CONNECTED) {
-            hudVisible = false
+            closeControlsSheet()
+            uiLayer = CallUiLayer.SILENT_CHAT
+            silentChatInteractionTick++
+        } else if (!callState.isSilentModeEnabled && uiLayer == CallUiLayer.SILENT_CHAT && callState.silentSessionStartedAtMillis == 0L) {
+            uiLayer = CallUiLayer.HUD
         }
     }
 
-    LaunchedEffect(canAutoHideHud, hudVisible, hudInteractionTick) {
+    // Incoming silent message pops up Layer 3 for 5 seconds even if receiver never enabled Silent Mode!
+    LaunchedEffect(callState.incomingSilentMessageTick) {
+        if (callState.incomingSilentMessageTick > 0 && callState.phase == CallPhase.CONNECTED) {
+            if (!showAudioSheet && !isControlsSheetOpen && !showShareSheet && !showTextShareDialog && !showSafetyDialog) {
+                uiLayer = CallUiLayer.SILENT_CHAT
+                silentChatInteractionTick++
+            }
+        }
+    }
+
+    // Layer 1 (HUD) auto-hide to Layer 2 (CLEAN) after 5s
+    LaunchedEffect(canAutoHideHud, uiLayer, hudInteractionTick) {
         if (!canAutoHideHud) {
-            hudVisible = true
-        } else if (hudVisible) {
-            delay(5500L)
-            hudVisible = false
+            uiLayer = CallUiLayer.HUD
+        } else if (uiLayer == CallUiLayer.HUD) {
+            delay(5_000L)
+            uiLayer = CallUiLayer.CLEAN
+        }
+    }
+
+    // Layer 3 (SILENT_CHAT) auto-hide to Layer 2 (CLEAN) every 5s (paused while keyboard open or typing)
+    LaunchedEffect(canAutoHideHud, uiLayer, silentChatInteractionTick, isImeOpen, silentDraftText) {
+        if (canAutoHideHud && uiLayer == CallUiLayer.SILENT_CHAT && !isImeOpen && silentDraftText.isEmpty()) {
+            delay(5_000L)
+            uiLayer = CallUiLayer.CLEAN
         }
     }
 
@@ -730,7 +767,7 @@ fun ActiveCallScreen(
                                     ) {
                                         isDraggingControlsSheet = true
                                         dockMorphMode = DockMorphMode.NONE
-                                        hudVisible = true
+                                        uiLayer = CallUiLayer.HUD
                                         hudInteractionTick++
                                     }
                                 }
@@ -745,7 +782,7 @@ fun ActiveCallScreen(
                                     ) {
                                         isDraggingControlsSheet = true
                                         dockMorphMode = DockMorphMode.NONE
-                                        hudVisible = true
+                                        uiLayer = CallUiLayer.HUD
                                         hudInteractionTick++
                                     }
                                 }
@@ -768,15 +805,33 @@ fun ActiveCallScreen(
                         }
                     }
                 }
-                .pointerInput(canAutoHideHud, canZoomVideo, dockMorphMode) {
+                .pointerInput(canAutoHideHud, canZoomVideo, dockMorphMode, hasSilentChatFeature) {
                     detectTapGestures(
                         onTap = {
                             if (dockMorphMode != DockMorphMode.NONE) {
                                 dockMorphMode = DockMorphMode.NONE
                                 hudInteractionTick++
                             } else if (canAutoHideHud) {
-                                hudVisible = !hudVisible
-                                if (hudVisible) hudInteractionTick++
+                                // 3-Layer tap cycle:
+                                // Layer 1 (HUD) -> Tap -> Layer 2 (CLEAN, nothing on screen)
+                                // Layer 2 (CLEAN) -> Tap -> Layer 3 (SILENT_CHAT if enabled/active, else HUD)
+                                // Layer 3 (SILENT_CHAT) -> Tap -> Layer 1 (HUD)
+                                when (uiLayer) {
+                                    CallUiLayer.HUD -> uiLayer = CallUiLayer.CLEAN
+                                    CallUiLayer.CLEAN -> {
+                                        if (hasSilentChatFeature) {
+                                            uiLayer = CallUiLayer.SILENT_CHAT
+                                            silentChatInteractionTick++
+                                        } else {
+                                            uiLayer = CallUiLayer.HUD
+                                            hudInteractionTick++
+                                        }
+                                    }
+                                    CallUiLayer.SILENT_CHAT -> {
+                                        uiLayer = CallUiLayer.HUD
+                                        hudInteractionTick++
+                                    }
+                                }
                             }
                         },
                         onDoubleTap = {
@@ -1059,31 +1114,51 @@ fun ActiveCallScreen(
             )
         }
 
-        // 4. Clean Top HUD: Top-left Minimize, Center Peer+Timer+E2EE, Top-right Camera Rotation (no 3-dot icon; swipe up opens controls)
+        // 4. Minimal Editorial Top HUD: Borderless translucent side buttons + refined unboxed typography stack
         AnimatedVisibility(
-            visible = (hudVisible || !canAutoHideHud) && callState.phase != CallPhase.ENDED,
-            enter = fadeIn(tween(220)) + slideInVertically(tween(260, easing = FastOutSlowInEasing)) { -it / 2 },
-            exit = fadeOut(tween(200)) + slideOutVertically(tween(220, easing = FastOutSlowInEasing)) { -it / 2 },
+            visible = hudVisible && callState.phase != CallPhase.ENDED,
+            enter = fadeIn(tween(200)) + slideInVertically(tween(240, easing = FastOutSlowInEasing)) { -it / 3 },
+            exit = fadeOut(tween(180)) + slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { -it / 3 },
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .displayCutoutPadding()
                 .padding(
-                    top = if (callState.activeInCallTransfer != null && !callState.activeInCallTransfer.isCompactBarOnly) 58.dp else 12.dp,
-                    start = 14.dp,
-                    end = 14.dp
+                    top = if (callState.activeInCallTransfer != null && !callState.activeInCallTransfer.isCompactBarOnly) 58.dp else 10.dp,
+                    start = 12.dp,
+                    end = 12.dp
                 )
         ) {
-            Box(modifier = Modifier.fillMaxWidth()) {
-                // Top-left Minimize to Dynamic Island
+            val hudShadow = remember {
+                Shadow(
+                    color = Color.Black.copy(alpha = 0.65f),
+                    offset = Offset(0f, 1.5f),
+                    blurRadius = 6f
+                )
+            }
+            val liveStreamQuality = remember(
+                callState.telemetry.remoteCaptureLabel,
+                callState.telemetry.captureLabel,
+                callState.isLocalScreenSharing
+            ) {
+                val raw = if (callState.isLocalScreenSharing) {
+                    callState.telemetry.captureLabel
+                } else {
+                    callState.telemetry.remoteCaptureLabel.ifBlank { callState.telemetry.captureLabel }
+                }
+                raw.replace(" • ", " ")
+            }
+
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                // Top-left Minimize to Dynamic Island (48dp touch target, sleek 42dp borderless circle)
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
+                        .align(Alignment.CenterStart)
                         .size(48.dp)
                         .springPressScale(pressedScale = 0.88f, onClick = onMinimize)
-                        .clip(CircleShape)
-                        .background(CallHudGlass)
-                        .border(1.dp, CallHudGlassBorder, CircleShape)
                         .semantics {
                             role = Role.Button
                             contentDescription = "Minimize to Dynamic Island"
@@ -1091,115 +1166,93 @@ fun ActiveCallScreen(
                         .testTag("minimize_call_button"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.30f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Filled.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
 
-                // Center pill: peer name, timer, E2EE safety chip, live capture quality
+                // Clean unboxed centered header: Name + tiny E2EE lock, and subtle single-line timer · quality
                 Column(
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(horizontal = 64.dp),
+                        .align(Alignment.Center)
+                        .padding(horizontal = 56.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            hudInteractionTick++
+                            showSafetyDialog = true
+                        }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .testTag("safety_code_chip"),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    if (isVideoActive && callState.hasRemoteVideo && !callState.isLocalScreenSharing) {
-                        Surface(
-                            color = CallHudGlass,
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier.border(1.dp, CallHudGlassBorder, RoundedCornerShape(50))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(callState.peerUsername, style = MaterialTheme.typography.titleSmall, color = Color.White)
-                                Text(
-                                    text = when (callState.phase) {
-                                        CallPhase.CONNECTED -> formatCallDuration(callState.elapsedSeconds)
-                                        CallPhase.RECONNECTING -> "Reconnecting ${callState.reconnectSecondsRemaining}s"
-                                        else -> "Connecting…"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontFamily = MonoFontFamily,
-                                    color = if (callState.phase == CallPhase.RECONNECTING) Color(0xFFF59E0B) else OnlinePulseGreen
-                                )
-                            }
-                        }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Lock,
+                            contentDescription = "End-to-end encrypted",
+                            tint = OnlinePulseGreen,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = callState.peerUsername,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                shadow = hudShadow
+                            ),
+                            color = Color.White,
+                            maxLines = 1
+                        )
                     }
 
-                    if (callState.phase == CallPhase.RECONNECTING) {
-                        Surface(
-                            color = Color(0xFF451A03).copy(alpha = 0.90f),
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier.border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f), RoundedCornerShape(50))
-                        ) {
-                            Text(
-                                text = "Reconnecting… ${callState.reconnectSecondsRemaining}s left",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = MonoFontFamily,
-                                color = Color(0xFFFDE68A),
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                            )
+                    val statusMetadata = when (callState.phase) {
+                        CallPhase.CONNECTED -> {
+                            val dur = formatCallDuration(callState.elapsedSeconds)
+                            if (isVideoActive && liveStreamQuality.isNotBlank()) "$dur  ·  $liveStreamQuality" else dur
                         }
+                        CallPhase.RECONNECTING -> "Reconnecting · ${callState.reconnectSecondsRemaining}s"
+                        CallPhase.INCOMING_RINGING -> if (callState.callType == CallType.VIDEO) "Incoming video" else "Incoming call"
+                        CallPhase.OUTGOING_RINGING -> "Ringing…"
+                        else -> "Connecting…"
                     }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            color = CallHudGlass,
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .border(1.dp, CallHudGlassBorder, RoundedCornerShape(50))
-                                .springPressScale(pressedScale = 0.95f) {
-                                    hudInteractionTick++
-                                    showSafetyDialog = true
-                                }
-                                .testTag("safety_code_chip")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(Icons.Filled.Lock, contentDescription = "E2EE", tint = OnlinePulseGreen, modifier = Modifier.size(12.dp))
-                                Text("E2EE", style = MaterialTheme.typography.labelSmall, color = Color.White)
-                            }
-                        }
-                        if (isVideoActive) {
-                            Surface(
-                                color = CallHudGlass,
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier.border(1.dp, CallHudGlassBorder, RoundedCornerShape(50))
-                            ) {
-                                Text(
-                                    text = callState.telemetry.captureLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = MonoFontFamily,
-                                    color = Color.White.copy(alpha = 0.92f),
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-                    }
+                    Text(
+                        text = statusMetadata,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            shadow = hudShadow
+                        ),
+                        color = if (callState.phase == CallPhase.RECONNECTING) Color(0xFFFBBF24) else Color.White.copy(alpha = 0.80f),
+                        maxLines = 1
+                    )
                 }
 
-                // Top-right: Camera rotation button only (swipe up opens controls sheet)
+                // Top-right: Switch Camera button (48dp touch target, matching 40dp borderless circle)
                 if (callState.phase != CallPhase.INCOMING_RINGING &&
                     callState.callType == CallType.VIDEO &&
                     !callState.isLocalScreenSharing
                 ) {
                     Box(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
+                            .align(Alignment.CenterEnd)
                             .size(48.dp)
                             .springPressScale(pressedScale = 0.88f) {
                                 hudInteractionTick++
                                 onSwitchCamera()
                             }
-                            .clip(CircleShape)
-                            .background(CallHudGlass)
-                            .border(1.dp, CallHudGlassBorder, CircleShape)
                             .semantics {
                                 role = Role.Button
                                 contentDescription = "Switch camera"
@@ -1207,12 +1260,20 @@ fun ActiveCallScreen(
                             .testTag("switch_camera_button"),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            Icons.Filled.Cameraswitch,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(22.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.30f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Filled.Cameraswitch,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1307,7 +1368,7 @@ fun ActiveCallScreen(
                                     prevY = change.position.y
                                     if (!isDraggingUp && dy < -touchSlop && abs(dy) > abs(dx) * 1.1f) {
                                         isDraggingUp = true
-                                        hudVisible = true
+                                        uiLayer = CallUiLayer.HUD
                                         hudInteractionTick++
                                     }
                                     if (isDraggingUp) {
@@ -1398,33 +1459,36 @@ fun ActiveCallScreen(
                 }
             }
 
-            // 5b. Transparent In-Call Silent Mode Chat (appears the moment bottom buttons hide!)
-            val showSilentChat = callState.isSilentModeEnabled &&
-                !hudVisible &&
+            // 5b. Layer 3: Transparent In-Call Silent Mode Chat (100% clear video, current session messages only, auto-hides every 5s)
+            val showSilentChat = uiLayer == CallUiLayer.SILENT_CHAT &&
+                hasSilentChatFeature &&
                 canAutoHideHud &&
                 callState.phase == CallPhase.CONNECTED &&
                 callState.inCallPopupMedia == null
             AnimatedVisibility(
                 visible = showSilentChat,
-                enter = fadeIn(tween(220)),
+                enter = fadeIn(tween(200)),
                 exit = fadeOut(tween(180)),
                 modifier = Modifier.fillMaxSize()
             ) {
                 InCallSilentChatOverlay(
                     messages = chatMessages,
+                    sessionStartedAtMillis = callState.silentSessionStartedAtMillis,
                     isPeerTyping = isPeerTyping,
                     draftText = silentDraftText,
                     onDraftTextChange = { next ->
                         silentDraftText = next
+                        silentChatInteractionTick++
                         onSilentTypingChanged(next.isNotBlank())
                     },
                     onSendText = { textToSend ->
                         silentDraftText = ""
+                        silentChatInteractionTick++
                         onSilentTypingChanged(false)
                         onSendSilentChatText(textToSend)
                     },
-                    onTapBackgroundToShowHud = {
-                        hudVisible = true
+                    onTapBackground = {
+                        uiLayer = CallUiLayer.HUD
                         hudInteractionTick++
                     },
                     onMarkRead = onMarkSilentChatRead

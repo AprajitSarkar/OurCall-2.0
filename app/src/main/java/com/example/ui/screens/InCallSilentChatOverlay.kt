@@ -68,28 +68,40 @@ import java.util.Locale
 
 /**
  * Transparent In-Call Silent Mode Chat Overlay:
- * - Background is 100% transparent so the live video call remains completely visible behind chat history.
- * - Chat history mirrors the exact same bubble geometry, colors, timestamps, and ticks as ChatScreen.
- * - Bottom input pill matches the exact size & placement of the hidden call control dock and contains
- *   ONLY the text field and Send button — nothing else.
+ * - Background is 100% clear live video (zero scrim / zero darkening).
+ * - Displays ONLY messages sent or received during the current call's silent session (never old history).
+ * - Incoming peer messages appear on the left side like live comments; outgoing on the right.
+ * - Bottom bar matches the call dock footprint and contains ONLY the text field and Send button.
  */
 @Composable
 fun InCallSilentChatOverlay(
     messages: List<ChatMessageEntity>,
+    sessionStartedAtMillis: Long,
     isPeerTyping: Boolean,
     draftText: String,
     onDraftTextChange: (String) -> Unit,
     onSendText: (String) -> Unit,
-    onTapBackgroundToShowHud: () -> Unit,
+    onTapBackground: () -> Unit,
     onMarkRead: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
 
-    LaunchedEffect(messages.size, isPeerTyping) {
+    val sessionMessages = remember(messages, sessionStartedAtMillis) {
+        if (sessionStartedAtMillis <= 0L) {
+            emptyList()
+        } else {
+            messages.filter { msg ->
+                msg.createdAt >= sessionStartedAtMillis &&
+                    msg.messageType != ChatMessageType.CALL_LOG.name
+            }
+        }
+    }
+
+    LaunchedEffect(sessionMessages.size, isPeerTyping) {
         onMarkRead()
-        val total = messages.size + if (isPeerTyping) 1 else 0
+        val total = sessionMessages.size + if (isPeerTyping) 1 else 0
         if (total > 0) {
             listState.animateScrollToItem((total - 1).coerceAtLeast(0))
         }
@@ -105,24 +117,21 @@ fun InCallSilentChatOverlay(
             .testTag("in_call_silent_chat_overlay"),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Transparent Chat History over the live video call
+        // 100% Clear Live Video + Current-Session Messages ONLY (left-side incoming, right-side outgoing)
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .background(Color.Transparent)
                 .pointerInput(Unit) {
-                    detectTapGestures(onTap = { onTapBackgroundToShowHud() })
+                    detectTapGestures(onTap = { onTapBackground() })
                 },
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 56.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom)
         ) {
-            items(messages, key = { it.messageId }) { msg ->
-                if (msg.messageType == ChatMessageType.CALL_LOG.name) {
-                    SilentInlineCallLogPill(msg = msg, timeFmt = timeFmt)
-                } else {
-                    SilentChatBubble(msg = msg, timeFmt = timeFmt)
-                }
+            items(sessionMessages, key = { it.messageId }) { msg ->
+                SilentChatBubble(msg = msg, timeFmt = timeFmt)
             }
 
             if (isPeerTyping) {

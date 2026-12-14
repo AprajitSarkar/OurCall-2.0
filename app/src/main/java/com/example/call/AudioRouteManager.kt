@@ -76,7 +76,10 @@ class AudioRouteManager(context: Context) {
     private var commDeviceListener: Any? = null
     private var audioFocusRequest: Any? = null
     private var preferSpeakerForCurrentCall = true
+    private var preferredOutputTypeForCall: AudioEndpointType? = null
     private var lastSelectedEndpointId: Int? = null
+    private var lastSelectedEndpointType: AudioEndpointType? = null
+    private var lastManualSelectionAtMs: Long = 0L
 
     private fun requestVoiceAudioFocus() {
         try {
@@ -291,10 +294,16 @@ class AudioRouteManager(context: Context) {
         }
     }
 
-    fun startForCall(defaultToSpeaker: Boolean) {
+    fun startForCall(
+        defaultToSpeaker: Boolean,
+        preferredOutputType: AudioEndpointType? = null
+    ) {
         stopIncomingRinging()
         preferSpeakerForCurrentCall = defaultToSpeaker
+        preferredOutputTypeForCall = preferredOutputType
         lastSelectedEndpointId = null
+        lastSelectedEndpointType = preferredOutputType
+        lastManualSelectionAtMs = 0L
         requestVoiceAudioFocus()
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -318,7 +327,7 @@ class AudioRouteManager(context: Context) {
                 }
             }
         }
-        applyPreferredRoute(defaultToSpeaker)
+        applyPreferredRoute(defaultToSpeaker, preferredOutputType)
     }
 
     /**
@@ -334,17 +343,23 @@ class AudioRouteManager(context: Context) {
         } catch (_: Exception) {
         }
         val targetId = lastSelectedEndpointId
-        if (targetId != null && targetId > 0) {
+        if (targetId != null) {
             selectEndpoint(targetId)
         } else {
-            applyPreferredRoute(preferSpeakerForCurrentCall)
+            applyPreferredRoute(preferSpeakerForCurrentCall, preferredOutputTypeForCall)
         }
     }
 
-    private fun applyPreferredRoute(defaultToSpeaker: Boolean) {
+    private fun applyPreferredRoute(
+        defaultToSpeaker: Boolean,
+        preferredOutputType: AudioEndpointType? = preferredOutputTypeForCall
+    ) {
         refreshEndpoints()
         val current = _state.value.availableEndpoints
-        val preferred = current.firstOrNull {
+        val savedMatch = preferredOutputType?.let { wanted ->
+            current.firstOrNull { it.type == wanted }
+        }
+        val preferred = savedMatch ?: current.firstOrNull {
             it.type == AudioEndpointType.BLUETOOTH ||
                 it.type == AudioEndpointType.WIRED_HEADSET ||
                 it.type == AudioEndpointType.USB_HEADSET
@@ -354,7 +369,7 @@ class AudioRouteManager(context: Context) {
             current.firstOrNull { it.type == AudioEndpointType.EARPIECE }
                 ?: current.firstOrNull { it.type == AudioEndpointType.SPEAKER }
         }
-        if (preferred != null && preferred.id > 0) {
+        if (preferred != null) {
             selectEndpoint(preferred.id)
         } else {
             setLegacySpeaker(defaultToSpeaker)
@@ -398,6 +413,9 @@ class AudioRouteManager(context: Context) {
         }
         abandonVoiceAudioFocus()
         lastSelectedEndpointId = null
+        lastSelectedEndpointType = null
+        preferredOutputTypeForCall = null
+        lastManualSelectionAtMs = 0L
         _state.value = AudioRouteState()
     }
 
@@ -430,28 +448,54 @@ class AudioRouteManager(context: Context) {
     }
 
     fun selectEndpoint(endpointId: Int) {
+        val knownEndpoint = _state.value.availableEndpoints.firstOrNull { it.id == endpointId }
         lastSelectedEndpointId = endpointId
+        if (knownEndpoint != null) {
+            lastSelectedEndpointType = knownEndpoint.type
+        }
+        lastManualSelectionAtMs = System.currentTimeMillis()
+
+        // Emit immediate optimistic active state so the UI checkmark moves instantly without snapping back
+        if (knownEndpoint != null) {
+            _state.value = _state.value.copy(
+                activeEndpoint = knownEndpoint,
+                isSpeakerOn = knownEndpoint.type == AudioEndpointType.SPEAKER
+            )
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val target = audioManager.availableCommunicationDevices.firstOrNull { it.id == endpointId }
+            val commDevices = try {
+                audioManager.availableCommunicationDevices
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val target = commDevices.firstOrNull { it.id == endpointId }
+                ?: knownEndpoint?.let { ep -> commDevices.firstOrNull { mapDeviceType(it.type) == ep.type } }
             if (target != null) {
+                lastSelectedEndpointId = target.id
+                mapDeviceType(target.type)?.let { lastSelectedEndpointType = it }
                 try {
                     val ok = audioManager.setCommunicationDevice(target)
-                    if (!ok && target.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                        setLegacySpeaker(true)
+                    if (!ok) {
+                        if (target.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                            setLegacySpeaker(true)
+                        } else if (target.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                            setLegacySpeaker(false)
+                        }
                     }
                 } catch (_: Exception) {
                     if (target.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
                         setLegacySpeaker(true)
+                    } else if (target.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                        setLegacySpeaker(false)
                     }
                 }
             } else {
-                val fallback = _state.value.availableEndpoints.firstOrNull { it.id == endpointId }
-                if (fallback?.type == AudioEndpointType.SPEAKER) setLegacySpeaker(true)
-                else if (fallback?.type == AudioEndpointType.EARPIECE) setLegacySpeaker(false)
+                if (knownEndpoint?.type == AudioEndpointType.SPEAKER) setLegacySpeaker(true)
+                else if (knownEndpoint?.type == AudioEndpointType.EARPIECE) setLegacySpeaker(false)
             }
         } else {
-            val endpoint = _state.value.availableEndpoints.firstOrNull { it.id == endpointId }
-            when (endpoint?.type) {
+            when (knownEndpoint?.type) {
                 AudioEndpointType.SPEAKER -> setLegacySpeaker(true)
                 AudioEndpointType.BLUETOOTH -> {
                     @Suppress("DEPRECATION")
@@ -466,6 +510,8 @@ class AudioRouteManager(context: Context) {
             }
         }
         refreshEndpoints()
+        // Re-verify once Android's asynchronous setCommunicationDevice settles
+        mainHandler.postDelayed({ refreshEndpoints() }, 320L)
     }
 
     @Suppress("DEPRECATION")
@@ -484,6 +530,7 @@ class AudioRouteManager(context: Context) {
         val list = mutableListOf<AudioEndpoint>()
         var activeId: Int? = null
 
+        var activeTypeFromSystem: AudioEndpointType? = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val commDevices = try {
                 audioManager.availableCommunicationDevices
@@ -496,6 +543,7 @@ class AudioRouteManager(context: Context) {
                 null
             }
             activeId = currentComm?.id
+            activeTypeFromSystem = currentComm?.let { mapDeviceType(it.type) }
 
             val inputs = try {
                 audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).map { it.type }.toSet()
@@ -543,6 +591,7 @@ class AudioRouteManager(context: Context) {
                 audioManager.isSpeakerphoneOn -> AudioEndpointType.SPEAKER
                 else -> AudioEndpointType.EARPIECE
             }
+            activeTypeFromSystem = activeType
             activeId = list.firstOrNull { it.type == activeType }?.id
         }
 
@@ -582,8 +631,20 @@ class AudioRouteManager(context: Context) {
                 }
             }
 
-        val active = distinctSorted.firstOrNull { it.id == activeId }
-            ?: distinctSorted.firstOrNull { it.type == AudioEndpointType.SPEAKER }
+        val manualMatch = lastSelectedEndpointId?.let { id -> distinctSorted.firstOrNull { it.id == id } }
+            ?: lastSelectedEndpointType?.let { type -> distinctSorted.firstOrNull { it.type == type } }
+        val systemMatch = activeId?.let { id -> distinctSorted.firstOrNull { it.id == id } }
+            ?: activeTypeFromSystem?.let { type -> distinctSorted.firstOrNull { it.type == type } }
+
+        val withinSettleWindow = (System.currentTimeMillis() - lastManualSelectionAtMs) < 1_800L
+        val active = when {
+            withinSettleWindow && manualMatch != null -> manualMatch
+            systemMatch != null -> systemMatch
+            manualMatch != null -> manualMatch
+            preferSpeakerForCurrentCall -> distinctSorted.firstOrNull { it.type == AudioEndpointType.SPEAKER }
+            else -> distinctSorted.firstOrNull { it.type == AudioEndpointType.EARPIECE }
+                ?: distinctSorted.firstOrNull { it.type == AudioEndpointType.SPEAKER }
+        }
         val isSpeaker = active?.type == AudioEndpointType.SPEAKER
 
         _state.value = AudioRouteState(

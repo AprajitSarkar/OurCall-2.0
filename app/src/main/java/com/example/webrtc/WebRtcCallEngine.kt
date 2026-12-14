@@ -79,9 +79,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class VideoTelemetry(
-    val captureLabel: String = "1080p • 60fps",
+    val captureLabel: String = "1080p • 30fps",
     val actualResolution: String = "",
     val actualFps: Int = 0,
+    val remoteCaptureLabel: String = "",
+    val remoteActualResolution: String = "",
+    val remoteActualFps: Int = 0,
+    val localMaxCameraFps: Int = 30,
     val pingRttMs: Int = -1,
     val isScreenSharing: Boolean = false,
     val connectionQuality: String = "E2EE DTLS-SRTP"
@@ -317,7 +321,7 @@ class WebRtcCallEngine(private val context: Context) {
                             try {
                                 audioDeviceModule?.setSpeakerMute(false)
                                 remoteAudioTrack?.setEnabled(true)
-                                remoteAudioTrack?.setVolume((remoteCallAudioVolume * 1.5).toDouble())
+                                remoteAudioTrack?.setVolume(remoteCallAudioVolume.coerceIn(0f, 1.25f).toDouble())
                             } catch (_: Exception) {}
                             startStatsPolling(token)
                         }
@@ -386,7 +390,7 @@ class WebRtcCallEngine(private val context: Context) {
                     try {
                         audioDeviceModule?.setSpeakerMute(false)
                         remoteAudioTrack?.setEnabled(true)
-                        remoteAudioTrack?.setVolume((remoteCallAudioVolume * 1.5).toDouble())
+                        remoteAudioTrack?.setVolume(remoteCallAudioVolume.coerceIn(0f, 1.25f).toDouble())
                     } catch (_: Exception) {}
                     startStatsPolling(token)
                 }
@@ -404,14 +408,15 @@ class WebRtcCallEngine(private val context: Context) {
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", noiseSuppression.toString()))
             mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", noiseSuppression.toString()))
-            mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "false"))
         }
         val aSource = factory!!.createAudioSource(audioConstraints)
         audioSource = aSource
         val aTrack = factory!!.createAudioTrack("ourcall_audio_$token", aSource)
         aTrack.setEnabled(true)
         localAudioTrack = aTrack
-        pc.addTrack(aTrack, listOf("ourcall_stream"))
+        val audioSender = pc.addTrack(aTrack, listOf("ourcall_stream"))
+        configureHighPriorityAudioEncoding(audioSender)
 
         if (isVideoCall) {
             prepareCameraVideoTrack(cameraResolution, cameraFps, token)
@@ -457,7 +462,7 @@ class WebRtcCallEngine(private val context: Context) {
     private fun bindRemoteAudioTrack(track: AudioTrack) {
         remoteAudioTrack = track
         track.setEnabled(true)
-        try { track.setVolume((remoteCallAudioVolume * 1.5).toDouble()) } catch (_: Exception) {}
+        try { track.setVolume(remoteCallAudioVolume.coerceIn(0f, 1.25f).toDouble()) } catch (_: Exception) {}
         try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
     }
 
@@ -527,11 +532,13 @@ class WebRtcCallEngine(private val context: Context) {
         _isFrontCamera.value = currentIsFrontCamera
 
         val profile = CameraCapabilityHelper.selectProfileForOptions(context, chosenCamera, resolution, fpsOption)
+        val camMaxFps = CameraCapabilityHelper.getMaxSupportedCameraFps(context, chosenCamera, profile.width, profile.height)
         lastCameraProfile = profile
         _videoTelemetry.value = _videoTelemetry.value.copy(
             captureLabel = profile.label,
             actualResolution = "${profile.width}x${profile.height}",
             actualFps = profile.fps,
+            localMaxCameraFps = camMaxFps,
             isScreenSharing = false
         )
 
@@ -555,6 +562,7 @@ class WebRtcCallEngine(private val context: Context) {
             } catch (_: Exception) {
             }
         }
+        scheduleLockActiveCameraFpsRange(profile.fps, profile.width, profile.height, token)
 
         val vTrack = factory!!.createVideoTrack("ourcall_cam_$token", vSource)
         vTrack.setEnabled(true)
@@ -564,33 +572,48 @@ class WebRtcCallEngine(private val context: Context) {
         }
     }
 
+    fun getActiveCameraMaxFps(): Int {
+        val prof = lastCameraProfile
+        return CameraCapabilityHelper.getMaxSupportedCameraFps(
+            context = context,
+            cameraId = activeCameraId,
+            width = prof?.width ?: 0,
+            height = prof?.height ?: 0
+        )
+    }
+
     /**
      * Dynamically adjusts live Camera video quality independently of Screen Share,
-     * locking both resolution and frame rate cleanly for the remainder of the call.
+     * clamping FPS strictly to what this device's active camera lens truly supports (e.g. 30 or 60 FPS)
+     * and locking Camera2's AE target FPS range so it holds steady FPS without dropping to 1 FPS.
      */
     fun updateCameraQuality(
         resolution: ResolutionOption,
         fpsOption: FpsOption,
         adaptiveBitrate: Boolean
-    ) {
+    ): CameraCaptureProfile {
         currentAdaptiveBitrate = adaptiveBitrate
         currentCameraResolution = resolution
         currentCameraFps = fpsOption
         val profile = CameraCapabilityHelper.selectProfileForOptions(context, activeCameraId, resolution, fpsOption)
+        val camMaxFps = CameraCapabilityHelper.getMaxSupportedCameraFps(context, activeCameraId, profile.width, profile.height)
         lastCameraProfile = profile
         try {
             cameraVideoSource?.adaptOutputFormat(profile.width, profile.height, profile.fps)
             cameraCapturer?.changeCaptureFormat(profile.width, profile.height, profile.fps)
         } catch (_: Exception) {}
         configureHighQualityEncoding(cameraSender, profile, resolution, adaptiveBitrate, fpsOption)
+        scheduleLockActiveCameraFpsRange(profile.fps, profile.width, profile.height, sessionSeq.get())
         if (!_isScreenSharing.value) {
             _videoTelemetry.value = _videoTelemetry.value.copy(
                 captureLabel = profile.label,
                 actualResolution = "${profile.width}x${profile.height}",
                 actualFps = profile.fps,
+                localMaxCameraFps = camMaxFps,
                 isScreenSharing = false
             )
         }
+        return profile
     }
 
     /**
@@ -758,11 +781,26 @@ class WebRtcCallEngine(private val context: Context) {
         }
     }
 
+    private fun configureHighPriorityAudioEncoding(sender: RtpSender?) {
+        if (sender == null) return
+        try {
+            val params = sender.parameters
+            params.encodings.forEach { enc ->
+                enc.bitratePriority = 4.0
+                enc.networkPriority = 3
+                enc.maxBitrateBps = 48_000
+            }
+            sender.parameters = params
+        } catch (e: Exception) {
+            Log.d(TAG, "Could not tune audio sender priority: ${e.message}")
+        }
+    }
+
     /**
-     * Enforces forced exact target resolution + FPS when the user locks a specific resolution or high FPS:
-     * - Locked resolution -> DegradationPreference.DISABLED + scaleResolutionDownBy = 1.0 + high minBitrate floor
-     * - Auto resolution with high FPS (60/90/120fps) -> DegradationPreference.MAINTAIN_FRAMERATE so FPS stays locked
-     * - Auto resolution + 30fps -> DegradationPreference.BALANCED
+     * Configures smooth, high-framerate WebRTC encoding that NEVER stalls to 1 FPS on low bandwidth:
+     * - Strictly sets MAINTAIN_FRAMERATE and leaves scaleResolutionDownBy = null (unless forced with
+     *   adaptiveBitrate=false) so congestion control scales resolution gracefully instead of dropping FPS.
+     * - Uses a safe 90 kbps minimum floor so weak mobile networks keep smooth 30/60 FPS motion.
      */
     private fun configureHighQualityEncoding(
         sender: RtpSender?,
@@ -773,26 +811,18 @@ class WebRtcCallEngine(private val context: Context) {
     ) {
         if (sender == null) return
         try {
-            val isForcedResolution = resolutionOption != ResolutionOption.AUTO
-            val isHighFpsLocked = fpsOption.fps >= 60
             val params = sender.parameters
-            params.degradationPreference = when {
-                isForcedResolution -> RtpParameters.DegradationPreference.DISABLED
-                isHighFpsLocked -> RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
-                else -> RtpParameters.DegradationPreference.BALANCED
-            }
-            val fpsScale = (profile.fps / 30.0).coerceIn(1.0, 2.5)
-            val targetMaxBitrate = (profile.maxBitrateBps * fpsScale).toInt().coerceAtMost(24_000_000)
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            val targetMaxBitrate = profile.maxBitrateBps.coerceIn(1_200_000, 14_000_000)
+            val safeMinBitrate = 90_000
             params.encodings.forEach { encoding ->
-                encoding.scaleResolutionDownBy = 1.0
+                // Null allows WebRTC's hardware scaler to adapt resolution smoothly under congestion
+                // instead of collapsing to 1 FPS when bandwidth drops on cellular/Wi-Fi.
+                encoding.scaleResolutionDownBy = null
                 encoding.maxBitrateBps = targetMaxBitrate
-                encoding.minBitrateBps = when {
-                    isForcedResolution -> (targetMaxBitrate * 3) / 5
-                    isHighFpsLocked -> (targetMaxBitrate * 2) / 5
-                    adaptiveBitrate -> 450_000
-                    else -> targetMaxBitrate / 2
-                }
-                encoding.maxFramerate = profile.fps
+                encoding.minBitrateBps = safeMinBitrate
+                encoding.maxFramerate = profile.fps.coerceIn(15, 120)
+                encoding.bitratePriority = 1.0
             }
             sender.parameters = params
         } catch (e: Exception) {
@@ -800,14 +830,57 @@ class WebRtcCallEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Tunes SDP for crystal-clear low-bandwidth Opus voice (in-band FEC, 20ms frames, no choppy DTX)
+     * and balanced video bandwidth ceilings so video bursts never starve voice packets.
+     */
     private fun patchHighBitrateSdp(sdp: String): String {
         val maxKbps = maxOf(
             currentCameraResolution.maxBitrateBps / 1000,
             currentScreenResolution.maxBitrateBps / 1000,
-            18000
-        ).coerceIn(4000, 24000)
+            6000
+        ).coerceIn(2500, 16000)
 
         val lines = sdp.split("\r\n").toMutableList()
+
+        // 1. Find Opus payload type and ensure in-band FEC + smooth speech tuning
+        val opusRtpmapRegex = Regex("^a=rtpmap:(\\d+) opus/48000/2", RegexOption.IGNORE_CASE)
+        val opusPt = lines.firstNotNullOfOrNull { line ->
+            opusRtpmapRegex.find(line)?.groupValues?.getOrNull(1)
+        }
+        if (opusPt != null) {
+            val fmtpPrefix = "a=fmtp:$opusPt "
+            val fmtpIdx = lines.indexOfFirst { it.startsWith(fmtpPrefix) }
+            val desiredParams = listOf(
+                "minptime" to "10",
+                "useinbandfec" to "1",
+                "usedtx" to "0",
+                "maxaveragebitrate" to "36000",
+                "ptime" to "20",
+                "cbr" to "0"
+            )
+            if (fmtpIdx >= 0) {
+                val existing = lines[fmtpIdx].removePrefix(fmtpPrefix)
+                    .split(";")
+                    .mapNotNull { kv ->
+                        val parts = kv.trim().split("=", limit = 2)
+                        if (parts.size == 2 && parts[0].isNotBlank()) parts[0].trim() to parts[1].trim() else null
+                    }
+                    .toMap(LinkedHashMap())
+                desiredParams.forEach { (k, v) -> existing[k] = v }
+                lines[fmtpIdx] = fmtpPrefix + existing.entries.joinToString(";") { "${it.key}=${it.value}" }
+            } else {
+                val rtpmapIdx = lines.indexOfFirst { it.startsWith("a=rtpmap:$opusPt ") }
+                if (rtpmapIdx >= 0) {
+                    lines.add(
+                        rtpmapIdx + 1,
+                        fmtpPrefix + desiredParams.joinToString(";") { "${it.first}=${it.second}" }
+                    )
+                }
+            }
+        }
+
+        // 2. Apply video b=AS ceiling so video never starves voice on weak connections
         var i = 0
         while (i < lines.size) {
             if (lines[i].startsWith("m=video ")) {
@@ -996,10 +1069,10 @@ class WebRtcCallEngine(private val context: Context) {
     }
 
     fun setRemoteCallAudioVolume(volume: Float) {
-        val clamped = volume.coerceIn(0f, 1.5f)
+        val clamped = volume.coerceIn(0f, 1.25f)
         remoteCallAudioVolume = clamped
         try {
-            remoteAudioTrack?.setVolume((clamped * 1.5).toDouble())
+            remoteAudioTrack?.setVolume(clamped.toDouble())
         } catch (_: Exception) {}
     }
 
@@ -1036,6 +1109,9 @@ class WebRtcCallEngine(private val context: Context) {
                         currentCameraResolution,
                         currentCameraFps
                     )
+                    val camMaxFps = CameraCapabilityHelper.getMaxSupportedCameraFps(
+                        context, activeCameraId, lockedProfile.width, lockedProfile.height
+                    )
                     lastCameraProfile = lockedProfile
                     cameraVideoSource?.adaptOutputFormat(lockedProfile.width, lockedProfile.height, lockedProfile.fps)
                     cameraCapturer?.changeCaptureFormat(lockedProfile.width, lockedProfile.height, lockedProfile.fps)
@@ -1046,6 +1122,11 @@ class WebRtcCallEngine(private val context: Context) {
                         currentAdaptiveBitrate,
                         currentCameraFps
                     )
+                    _videoTelemetry.value = _videoTelemetry.value.copy(
+                        localMaxCameraFps = camMaxFps,
+                        captureLabel = if (!_isScreenSharing.value) lockedProfile.label else _videoTelemetry.value.captureLabel
+                    )
+                    scheduleLockActiveCameraFpsRange(lockedProfile.fps, lockedProfile.width, lockedProfile.height, sessionSeq.get())
                 } catch (_: Exception) {}
             }
             override fun onCameraSwitchError(errorDescription: String?) {
@@ -1173,6 +1254,71 @@ class WebRtcCallEngine(private val context: Context) {
             true
         } catch (e: Exception) {
             Log.w(TAG, "Unable to access Camera2Session for torch: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Schedules a non-blocking Camera2 repeating request update so the hardware sensor locks
+     * onto the tightest supported AE target FPS range (e.g., [60, 60] or [30, 30]) instead of
+     * letting Auto-Exposure drift down to 10–15 FPS.
+     */
+    private fun scheduleLockActiveCameraFpsRange(targetFps: Int, width: Int, height: Int, token: Int) {
+        scope.launch {
+            // Wait briefly for WebRTC Camera2Session to finish opening / restarting after changeCaptureFormat
+            for (delayMs in listOf(450L, 900L)) {
+                delay(delayMs)
+                if (sessionSeq.get() != token || peerConnection == null) return@launch
+                if (applyFpsRangeToActiveCamera2Session(targetFps, width, height)) {
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private fun applyFpsRangeToActiveCamera2Session(targetFps: Int, width: Int, height: Int): Boolean {
+        val capturer = cameraCapturer ?: return false
+        val bestRange = CameraCapabilityHelper.selectBestAeFpsRange(context, activeCameraId, targetFps, width, height)
+            ?: return false
+        return try {
+            val sessionField = findDeclaredField(capturer.javaClass, "currentSession") ?: return false
+            val session = sessionField.get(capturer) ?: return false
+            val sessionClass = session.javaClass
+
+            val cameraDevice = findDeclaredField(sessionClass, "cameraDevice")?.get(session) as? CameraDevice
+                ?: return false
+            val captureSession = findDeclaredField(sessionClass, "captureSession")?.get(session) as? CameraCaptureSession
+                ?: return false
+            val surface = findDeclaredField(sessionClass, "surface")?.get(session) as? Surface
+                ?: return false
+            val handler = findDeclaredField(sessionClass, "cameraThreadHandler")?.get(session) as? Handler
+            val keepTorch = _isBackTorchEnabled.value && !currentIsFrontCamera
+
+            val applyBlock = Runnable {
+                try {
+                    val builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        addTarget(surface)
+                        set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestRange)
+                        if (keepTorch) {
+                            set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                        }
+                    }
+                    captureSession.setRepeatingRequest(builder.build(), null, handler)
+                    Log.d(TAG, "Locked Camera2 AE target FPS range to $bestRange (target=${targetFps}fps)")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Camera2Session FPS range lock failed: ${e.message}")
+                }
+            }
+            if (handler != null) {
+                handler.post(applyBlock)
+            } else {
+                applyBlock.run()
+            }
+            true
+        } catch (_: Exception) {
             false
         }
     }
@@ -1471,15 +1617,29 @@ class WebRtcCallEngine(private val context: Context) {
         if (statsPollingActive) return
         statsPollingActive = true
         scope.launch {
+            var prevOutFrames = -1L
+            var prevOutTsMs = 0L
+            var prevInFrames = -1L
+            var prevInTsMs = 0L
+            var lastValidOutFps = 0
+            var lastValidInFps = 0
+            var lowFpsStreak = 0
+            var lastFpsRecoveryMs = 0L
+
             while (statsPollingActive && sessionSeq.get() == token && peerConnection != null) {
                 try {
                     peerConnection?.getStats { report ->
                         if (sessionSeq.get() != token) return@getStats
+                        val nowMs = System.currentTimeMillis()
                         var rttMs = _videoTelemetry.value.pingRttMs
-                        var bestW = 0
-                        var bestH = 0
-                        var bestFps = 0
-                        val targetTrackId = if (_isScreenSharing.value) screenVideoTrack?.id() else cameraVideoTrack?.id()
+                        var outW = 0
+                        var outH = 0
+                        var outFps = 0
+                        var outFramesEncoded = -1L
+                        var inW = 0
+                        var inH = 0
+                        var inFps = 0
+                        var inFramesDecoded = -1L
 
                         report.statsMap.values.forEach { stat ->
                             if (stat.type == "candidate-pair" && stat.members["state"] == "succeeded") {
@@ -1492,33 +1652,115 @@ class WebRtcCallEngine(private val context: Context) {
                                 val w = (stat.members["frameWidth"] as? Number)?.toInt() ?: 0
                                 val h = (stat.members["frameHeight"] as? Number)?.toInt() ?: 0
                                 val fps = (stat.members["framesPerSecond"] as? Number)?.toInt() ?: 0
-                                val mid = stat.members["mid"]?.toString()
-                                val matchesTarget = when {
-                                    _isScreenSharing.value && !usingLegacySingleSenderForScreen ->
-                                        mid == "2" || (targetTrackId != null && stat.id.contains(targetTrackId))
-                                    else -> mid == "1" || bestW == 0
+                                val frames = (stat.members["framesEncoded"] as? Number)?.toLong() ?: -1L
+                                val active = (stat.members["active"] as? Boolean) != false
+                                if (active && w > 0 && h > 0) {
+                                    val isBetter = (outW == 0) ||
+                                        (fps > outFps) ||
+                                        (fps == outFps && w.toLong() * h.toLong() > outW.toLong() * outH.toLong())
+                                    if (isBetter) {
+                                        outW = w
+                                        outH = h
+                                        outFps = fps
+                                        outFramesEncoded = frames
+                                    }
                                 }
-                                if (w > 0 && h > 0 && (matchesTarget || (w.toLong() * h.toLong() > bestW.toLong() * bestH.toLong() && _isScreenSharing.value))) {
-                                    bestW = w
-                                    bestH = h
-                                    bestFps = fps
+                            }
+                            if (stat.type == "inbound-rtp" && stat.members["kind"] == "video") {
+                                val w = (stat.members["frameWidth"] as? Number)?.toInt() ?: 0
+                                val h = (stat.members["frameHeight"] as? Number)?.toInt() ?: 0
+                                val fps = (stat.members["framesPerSecond"] as? Number)?.toInt() ?: 0
+                                val frames = (stat.members["framesDecoded"] as? Number)?.toLong() ?: -1L
+                                if (w > 0 && h > 0) {
+                                    val isBetter = (inW == 0) ||
+                                        (fps > inFps) ||
+                                        (fps == inFps && w.toLong() * h.toLong() > inW.toLong() * inH.toLong())
+                                    if (isBetter) {
+                                        inW = w
+                                        inH = h
+                                        inFps = fps
+                                        inFramesDecoded = frames
+                                    }
                                 }
                             }
                         }
-                        if (bestW > 0 && bestH > 0) {
-                            val prefix = if (_isScreenSharing.value) "Screen " else ""
-                            val quality = "$prefix${minOf(bestW, bestH)}p • ${bestFps.coerceAtLeast(1)}fps"
-                            _videoTelemetry.value = _videoTelemetry.value.copy(
-                                captureLabel = quality,
-                                actualResolution = "${bestW}x${bestH}",
-                                actualFps = bestFps,
-                                pingRttMs = rttMs,
-                                isScreenSharing = _isScreenSharing.value,
-                                connectionQuality = "E2EE DTLS-SRTP"
-                            )
-                        } else if (rttMs != _videoTelemetry.value.pingRttMs) {
-                            _videoTelemetry.value = _videoTelemetry.value.copy(pingRttMs = rttMs)
+
+                        // Compute outbound FPS from framesEncoded delta if WebRTC stat reported 0 transiently
+                        if (outFramesEncoded >= 0L) {
+                            if (outFps <= 0 && prevOutFrames >= 0L && prevOutTsMs > 0L) {
+                                val dtSec = (nowMs - prevOutTsMs) / 1000.0
+                                val dFrames = outFramesEncoded - prevOutFrames
+                                if (dtSec >= 0.5 && dFrames > 0L) {
+                                    outFps = (dFrames / dtSec + 0.5).toInt().coerceIn(1, 120)
+                                }
+                            }
+                            prevOutFrames = outFramesEncoded
+                            prevOutTsMs = nowMs
                         }
+                        if (outFps > 0) lastValidOutFps = outFps else if (lastValidOutFps > 0) outFps = lastValidOutFps
+
+                        // Auto-recover immediately if outbound camera encoder ever stalls near 1-6 FPS
+                        val camActive = (cameraVideoTrack?.enabled() == true) && !_isScreenSharing.value
+                        val activeProf = lastCameraProfile
+                        if (camActive && activeProf != null && outFps in 1..6) {
+                            lowFpsStreak++
+                            if (lowFpsStreak >= 2 && (nowMs - lastFpsRecoveryMs) > 6_000L) {
+                                lowFpsStreak = 0
+                                lastFpsRecoveryMs = nowMs
+                                Log.w(TAG, "Detected low camera FPS ($outFps fps) — triggering automatic FPS recovery")
+                                configureHighQualityEncoding(
+                                    cameraSender,
+                                    activeProf,
+                                    currentCameraResolution,
+                                    true,
+                                    currentCameraFps
+                                )
+                                try {
+                                    cameraVideoSource?.adaptOutputFormat(activeProf.width, activeProf.height, activeProf.fps)
+                                } catch (_: Exception) {}
+                                applyFpsRangeToActiveCamera2Session(activeProf.fps, activeProf.width, activeProf.height)
+                            }
+                        } else if (outFps > 10) {
+                            lowFpsStreak = 0
+                        }
+
+                        // Compute inbound (peer video) FPS from framesDecoded delta if WebRTC stat reported 0 transiently
+                        if (inFramesDecoded >= 0L) {
+                            if (inFps <= 0 && prevInFrames >= 0L && prevInTsMs > 0L) {
+                                val dtSec = (nowMs - prevInTsMs) / 1000.0
+                                val dFrames = inFramesDecoded - prevInFrames
+                                if (dtSec >= 0.5 && dFrames > 0L) {
+                                    inFps = (dFrames / dtSec + 0.5).toInt().coerceIn(1, 120)
+                                }
+                            }
+                            prevInFrames = inFramesDecoded
+                            prevInTsMs = nowMs
+                        }
+                        if (inFps > 0) lastValidInFps = inFps else if (lastValidInFps > 0) inFps = lastValidInFps
+
+                        val cur = _videoTelemetry.value
+                        val nextOutLabel = if (outW > 0 && outH > 0) {
+                            val prefix = if (_isScreenSharing.value) "Screen " else ""
+                            val fpsLabel = if (outFps > 0) "${outFps}fps" else "${lastCameraProfile?.fps ?: 30}fps"
+                            "$prefix${minOf(outW, outH)}p • $fpsLabel"
+                        } else cur.captureLabel
+
+                        val nextInLabel = if (inW > 0 && inH > 0) {
+                            val fpsLabel = if (inFps > 0) "${inFps}fps" else ""
+                            if (fpsLabel.isNotBlank()) "${minOf(inW, inH)}p • $fpsLabel" else "${minOf(inW, inH)}p"
+                        } else cur.remoteCaptureLabel
+
+                        _videoTelemetry.value = cur.copy(
+                            captureLabel = nextOutLabel,
+                            actualResolution = if (outW > 0 && outH > 0) "${outW}x${outH}" else cur.actualResolution,
+                            actualFps = if (outFps > 0) outFps else cur.actualFps,
+                            remoteCaptureLabel = nextInLabel,
+                            remoteActualResolution = if (inW > 0 && inH > 0) "${inW}x${inH}" else cur.remoteActualResolution,
+                            remoteActualFps = if (inFps > 0) inFps else cur.remoteActualFps,
+                            pingRttMs = rttMs,
+                            isScreenSharing = _isScreenSharing.value,
+                            connectionQuality = "E2EE DTLS-SRTP"
+                        )
                     }
                 } catch (_: Exception) {
                 }
