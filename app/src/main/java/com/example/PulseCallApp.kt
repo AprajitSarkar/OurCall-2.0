@@ -11,6 +11,7 @@ import com.example.data.local.PulseCallDatabase
 import com.example.data.local.SettingsDataStore
 import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.location.LiveLocationManager
+import com.example.location.LocationMessagePayload
 import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.NetworkConnectivityMonitor
 import com.example.p2p.OurCallInboxJobService
@@ -69,6 +70,13 @@ class PulseCallApp : Application() {
         }
         callCoordinator = CallSessionCoordinator(this, repository, localSignaling)
         liveLocationManager = LiveLocationManager(this, repository, localSignaling)
+        localSignaling.onIncomingLiveLocation = { peerId, peerName, locationJson, isLiveUpdate ->
+            if (!isLiveUpdate) {
+                LocationMessagePayload.fromJson(locationJson)?.let { parsed ->
+                    liveLocationManager.onIncomingLiveLocationFromPeer(peerId, peerName, parsed)
+                }
+            }
+        }
         updateManager = GitHubUpdateManager(this, repository)
         backupManager = EncryptedBackupManager(this, repository)
 

@@ -1,15 +1,21 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,16 +33,23 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.ShareLocation
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -45,20 +58,24 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.data.local.CallType
+import com.example.call.InCallMediaKind
 import com.example.data.local.ChatDeliveryStatus
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatMessageType
+import com.example.location.LocationGeoUtils
 import com.example.location.LocationMessagePayload
 import com.example.ui.theme.CallHudGlassBorder
 import com.example.ui.theme.OnlinePulseGreen
@@ -69,9 +86,9 @@ import java.util.Locale
 /**
  * Transparent In-Call Silent Mode Chat Overlay:
  * - Background is 100% clear live video (zero scrim / zero darkening).
- * - Displays ONLY messages sent or received during the current call's silent session (never old history).
- * - Incoming peer messages appear on the left side like live comments; outgoing on the right.
- * - Bottom bar matches the call dock footprint and contains ONLY the text field and Send button.
+ * - Displays ONLY messages sent or received during the current call's silent session.
+ * - Incoming peer messages appear on the left like live comments; outgoing on the right.
+ * - Includes compact `+` attach strip for Live Location, Clipboard, Photo, Video, Audio, and Files.
  */
 @Composable
 fun InCallSilentChatOverlay(
@@ -81,12 +98,22 @@ fun InCallSilentChatOverlay(
     draftText: String,
     onDraftTextChange: (String) -> Unit,
     onSendText: (String) -> Unit,
+    onOpenLocationPicker: () -> Unit,
+    onOpenClipboardShare: () -> Unit,
+    onPickMedia: (InCallMediaKind) -> Unit,
+    onOpenLocationMessage: (ChatMessageEntity) -> Unit,
+    onAttachMenuOpenChanged: (Boolean) -> Unit,
     onTapBackground: () -> Unit,
     onMarkRead: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+    var showAttachStrip by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showAttachStrip) {
+        onAttachMenuOpenChanged(showAttachStrip)
+    }
 
     val sessionMessages = remember(messages, sessionStartedAtMillis) {
         if (sessionStartedAtMillis <= 0L) {
@@ -125,13 +152,23 @@ fun InCallSilentChatOverlay(
                 .fillMaxWidth()
                 .background(Color.Transparent)
                 .pointerInput(Unit) {
-                    detectTapGestures(onTap = { onTapBackground() })
+                    detectTapGestures(onTap = {
+                        if (showAttachStrip) {
+                            showAttachStrip = false
+                        } else {
+                            onTapBackground()
+                        }
+                    })
                 },
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 56.dp, bottom = 10.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 74.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom)
         ) {
             items(sessionMessages, key = { it.messageId }) { msg ->
-                SilentChatBubble(msg = msg, timeFmt = timeFmt)
+                SilentChatBubble(
+                    msg = msg,
+                    timeFmt = timeFmt,
+                    onOpenLocation = { onOpenLocationMessage(msg) }
+                )
             }
 
             if (isPeerTyping) {
@@ -141,7 +178,94 @@ fun InCallSilentChatOverlay(
             }
         }
 
-        // Exact same footprint & position as MorphingCallDock: ONLY Text Field + Send Button
+        // Expandable Translucent Quick-Attach Strip (Live Location, Clipboard, Photo, Video, Audio, File)
+        AnimatedVisibility(
+            visible = showAttachStrip,
+            enter = fadeIn(tween(150)) + expandVertically(tween(180)),
+            exit = fadeOut(tween(120)) + shrinkVertically(tween(150))
+        ) {
+            Surface(
+                color = Color(0xB30D1518),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .widthIn(max = 392.dp)
+                    .fillMaxWidth()
+                    .border(1.dp, CallHudGlassBorder, RoundedCornerShape(22.dp))
+                    .testTag("silent_chat_attach_strip")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SilentAttachActionItem(
+                        icon = Icons.Filled.ShareLocation,
+                        label = "Location",
+                        accent = OnlinePulseGreen,
+                        testTag = "silent_attach_location",
+                        onClick = {
+                            showAttachStrip = false
+                            onOpenLocationPicker()
+                        }
+                    )
+                    SilentAttachActionItem(
+                        icon = Icons.Filled.ContentPaste,
+                        label = "Clipboard",
+                        accent = Color(0xFF38BDF8),
+                        testTag = "silent_attach_clipboard",
+                        onClick = {
+                            showAttachStrip = false
+                            onOpenClipboardShare()
+                        }
+                    )
+                    SilentAttachActionItem(
+                        icon = Icons.Filled.Image,
+                        label = "Photo",
+                        accent = Color(0xFFA78BFA),
+                        testTag = "silent_attach_photo",
+                        onClick = {
+                            showAttachStrip = false
+                            onPickMedia(InCallMediaKind.IMAGE)
+                        }
+                    )
+                    SilentAttachActionItem(
+                        icon = Icons.Filled.Videocam,
+                        label = "Video",
+                        accent = Color(0xFFF472B6),
+                        testTag = "silent_attach_video",
+                        onClick = {
+                            showAttachStrip = false
+                            onPickMedia(InCallMediaKind.VIDEO)
+                        }
+                    )
+                    SilentAttachActionItem(
+                        icon = Icons.Filled.Audiotrack,
+                        label = "Audio",
+                        accent = Color(0xFFFBBF24),
+                        testTag = "silent_attach_audio",
+                        onClick = {
+                            showAttachStrip = false
+                            onPickMedia(InCallMediaKind.AUDIO)
+                        }
+                    )
+                    SilentAttachActionItem(
+                        icon = Icons.AutoMirrored.Filled.InsertDriveFile,
+                        label = "File",
+                        accent = Color(0xFF34D399),
+                        testTag = "silent_attach_file",
+                        onClick = {
+                            showAttachStrip = false
+                            onPickMedia(InCallMediaKind.FILE)
+                        }
+                    )
+                }
+            }
+        }
+
+        // Exact same footprint & position as MorphingCallDock: Attach + Text Field + Send Button
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -161,10 +285,30 @@ fun InCallSilentChatOverlay(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 18.dp, end = 9.dp, top = 9.dp, bottom = 9.dp),
+                        .padding(start = 9.dp, end = 9.dp, top = 9.dp, bottom = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // + Attach / Close button (48dp touch target)
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (showAttachStrip) OnlinePulseGreen.copy(alpha = 0.24f)
+                                else Color.White.copy(alpha = 0.10f)
+                            )
+                            .clickable { showAttachStrip = !showAttachStrip }
+                            .testTag("silent_chat_attach_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (showAttachStrip) Icons.Filled.Close else Icons.Filled.Add,
+                            contentDescription = if (showAttachStrip) "Close attachments" else "Share location, clipboard, or media",
+                            tint = if (showAttachStrip) OnlinePulseGreen else Color.White
+                        )
+                    }
+
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -204,6 +348,7 @@ fun InCallSilentChatOverlay(
                             .clickable(enabled = canSend) {
                                 val textToSend = draftText.trim()
                                 if (textToSend.isNotEmpty()) {
+                                    showAttachStrip = false
                                     onSendText(textToSend)
                                 }
                             }
@@ -223,10 +368,54 @@ fun InCallSilentChatOverlay(
 }
 
 @Composable
+private fun SilentAttachActionItem(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 2.dp)
+            .testTag(testTag)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(accent.copy(alpha = 0.18f))
+                .border(1.dp, accent.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = accent,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.90f),
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+@Composable
 private fun SilentChatBubble(
     msg: ChatMessageEntity,
-    timeFmt: SimpleDateFormat
+    timeFmt: SimpleDateFormat,
+    onOpenLocation: () -> Unit
 ) {
+    val isLocationMsg = msg.messageType == ChatMessageType.LOCATION.name ||
+        msg.messageType == ChatMessageType.LIVE_LOCATION.name
     val bubbleColor = if (msg.isOutgoing) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.74f)
     } else {
@@ -259,40 +448,47 @@ private fun SilentChatBubble(
             ChatMessageType.FILE.name -> "File • ${msg.fileName ?: "attachment"}"
             ChatMessageType.LIVE_LOCATION.name -> {
                 val loc = LocationMessagePayload.fromJson(msg.textContent)
-                if (loc?.isLiveActive() == true) "Live location" else "Live location ended"
+                if (loc?.isLiveActive() == true) {
+                    val dur = LocationGeoUtils.formatRemainingTime(loc.remainingMillis(), loc.isAlwaysLive)
+                    "Live location ($dur) • Tap map"
+                } else {
+                    "Live location ended • Tap map"
+                }
             }
-            ChatMessageType.LOCATION.name -> "Shared location"
+            ChatMessageType.LOCATION.name -> "Shared location • Tap map"
             else -> msg.textContent
         }
     }
 
+    val bubbleShape = RoundedCornerShape(
+        topStart = 16.dp,
+        topEnd = 16.dp,
+        bottomStart = if (msg.isOutgoing) 16.dp else 4.dp,
+        bottomEnd = if (msg.isOutgoing) 4.dp else 16.dp
+    )
+
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = align) {
         Surface(
             color = bubbleColor,
-            shape = RoundedCornerShape(
-                topStart = 16.dp,
-                topEnd = 16.dp,
-                bottomStart = if (msg.isOutgoing) 16.dp else 4.dp,
-                bottomEnd = if (msg.isOutgoing) 4.dp else 16.dp
-            ),
+            shape = bubbleShape,
             modifier = Modifier
                 .widthIn(min = 96.dp, max = 304.dp)
+                .clip(bubbleShape)
+                .then(
+                    if (isLocationMsg) Modifier.clickable(onClick = onOpenLocation)
+                    else Modifier
+                )
                 .border(
                     width = 0.6.dp,
-                    color = Color.White.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(
-                        topStart = 16.dp,
-                        topEnd = 16.dp,
-                        bottomStart = if (msg.isOutgoing) 16.dp else 4.dp,
-                        bottomEnd = if (msg.isOutgoing) 4.dp else 16.dp
-                    )
+                    color = if (isLocationMsg) OnlinePulseGreen.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f),
+                    shape = bubbleShape
                 )
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                if (msg.messageType == ChatMessageType.LOCATION.name || msg.messageType == ChatMessageType.LIVE_LOCATION.name) {
+                if (isLocationMsg) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -342,43 +538,6 @@ private fun SilentChatBubble(
                         )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SilentInlineCallLogPill(
-    msg: ChatMessageEntity,
-    timeFmt: SimpleDateFormat
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.68f),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = if (msg.callType == CallType.VIDEO.name) Icons.Filled.Videocam else Icons.Filled.Call,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = "${msg.textContent} • ${timeFmt.format(Date(msg.createdAt))}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
             }
         }
     }

@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -29,12 +31,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import com.example.ui.theme.OnlinePulseGreen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
@@ -52,16 +59,32 @@ import kotlin.math.roundToInt
 import kotlin.math.sinh
 import kotlin.math.tan
 
+const val FREE_MAP_MIN_ZOOM = 2.0f
+const val FREE_MAP_MAX_ZOOM = 21.5f
+
 /**
- * Free, zero-API-key map tile layers:
+ * 7 Free, zero-API-key map tile styles:
  * - SATELLITE: Esri World Imagery + transparent Reference Labels hybrid overlay
+ * - PURE_SATELLITE: Esri World Imagery without text labels
  * - STREET: OpenStreetMap standard cartography
+ * - DARK: CartoDB Dark Matter night map
+ * - LIGHT: CartoDB Positron minimal light map
+ * - TERRAIN: Esri World Topographic map with contours & relief
  * - ROAD: Esri World Street Map
  */
-enum class FreeMapLayer(val label: String) {
-    SATELLITE("Satellite"),
-    STREET("Street"),
-    ROAD("Roads")
+enum class FreeMapLayer(
+    val label: String,
+    val primaryKey: String,
+    val overlayKey: String? = null,
+    val maxNativeZoom: Int = 19
+) {
+    SATELLITE("Satellite", "sat", "sat_labels", 19),
+    PURE_SATELLITE("Earth", "sat", null, 19),
+    STREET("Street", "osm", null, 19),
+    DARK("Dark", "carto_dark", null, 19),
+    LIGHT("Minimal", "carto_light", null, 19),
+    TERRAIN("Terrain", "topo", null, 18),
+    ROAD("Roads", "road", null, 19)
 }
 
 data class MapPinMarker(
@@ -75,12 +98,15 @@ data class MapPinMarker(
 )
 
 /**
- * In-memory LRU + disk cache for 256x256 Web Mercator slippy tiles (free Esri Satellite & OSM).
+ * High-performance in-memory LRU + disk cache for 256x256 Web Mercator slippy tiles
+ * with a concurrency semaphore so tile loading never blocks UI frames or saturates memory.
  */
 object FreeMapTileCache {
-    private const val MAX_MEMORY_TILES = 110
+    private const val MAX_MEMORY_TILES = 240
     private val memoryCache = object : LruCache<String, ImageBitmap>(MAX_MEMORY_TILES) {}
     private val inFlight = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val failedTiles = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val downloadSemaphore = Semaphore(permits = 6)
 
     fun getMemoryTile(key: String): ImageBitmap? = synchronized(memoryCache) {
         memoryCache.get(key)
@@ -90,6 +116,15 @@ object FreeMapTileCache {
         "sat" -> "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
         "sat_labels" -> "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/$z/$y/$x"
         "road" -> "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/$z/$y/$x"
+        "topo" -> "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/$z/$y/$x"
+        "carto_dark" -> {
+            val sub = listOf("a", "b", "c", "d")[(x + y).and(3)]
+            "https://$sub.basemaps.cartocdn.com/dark_all/$z/$x/$y.png"
+        }
+        "carto_light" -> {
+            val sub = listOf("a", "b", "c", "d")[(x + y).and(3)]
+            "https://$sub.basemaps.cartocdn.com/light_all/$z/$x/$y.png"
+        }
         else -> "https://tile.openstreetmap.org/$z/$x/$y.png"
     }
 
@@ -102,32 +137,38 @@ object FreeMapTileCache {
     ): Boolean {
         val key = "${layerKey}_${z}_${x}_${y}"
         if (getMemoryTile(key) != null) return false
+        if (failedTiles.contains(key)) return false
         if (!inFlight.add(key)) return false
 
         return try {
-            withContext(Dispatchers.IO) {
-                val cacheDir = File(context.cacheDir, "free_map_tiles/$layerKey/$z/$x")
-                val cacheFile = File(cacheDir, "$y.png")
-                val bytes = if (cacheFile.exists() && cacheFile.length() > 64L) {
-                    runCatching { cacheFile.readBytes() }.getOrNull()
-                } else {
-                    downloadTileBytes(buildTileUrl(layerKey, z, x, y))?.also { fetched ->
-                        runCatching {
-                            cacheDir.mkdirs()
-                            cacheFile.writeBytes(fetched)
+            downloadSemaphore.withPermit {
+                withContext(Dispatchers.IO) {
+                    val cacheDir = File(context.cacheDir, "free_map_tiles/$layerKey/$z/$x")
+                    val cacheFile = File(cacheDir, "$y.png")
+                    val bytes = if (cacheFile.exists() && cacheFile.length() > 64L) {
+                        runCatching { cacheFile.readBytes() }.getOrNull()
+                    } else {
+                        downloadTileBytes(buildTileUrl(layerKey, z, x, y))?.also { fetched ->
+                            runCatching {
+                                cacheDir.mkdirs()
+                                cacheFile.writeBytes(fetched)
+                            }
                         }
                     }
-                }
-                if (bytes != null) {
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                    if (bmp != null) {
-                        synchronized(memoryCache) {
-                            memoryCache.put(key, bmp)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                        if (bmp != null) {
+                            synchronized(memoryCache) {
+                                memoryCache.put(key, bmp)
+                            }
+                            return@withContext true
                         }
-                        return@withContext true
+                    } else {
+                        // Remember 404/unavailable high-zoom tiles briefly so we fall back cleanly to parent tile
+                        if (z >= 17) failedTiles.add(key)
                     }
+                    false
                 }
-                false
             }
         } finally {
             inFlight.remove(key)
@@ -138,8 +179,8 @@ object FreeMapTileCache {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6_000
-                readTimeout = 8_000
+                connectTimeout = 5_000
+                readTimeout = 7_000
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "OurCallAndroid/1.4 (FreeMapViewer)")
                 setRequestProperty("Accept", "image/png,image/jpeg,image/*")
@@ -189,8 +230,11 @@ private object WebMercator {
 }
 
 /**
- * Pure Compose interactive Slippy-Tile Map supporting Free Satellite (Esri World Imagery + Labels),
- * Street (OpenStreetMap), and Roads layers with zero API keys and zero WebView overhead.
+ * Silky-smooth 60/120 FPS pure Compose Slippy-Tile Map:
+ * - Constant pointerInput key (rememberUpdatedState) so panning & pinch-zooming NEVER drop frames.
+ * - Focal-point pinch-to-zoom + double-tap zoom at tap location, supporting deep zoom up to 21.5x.
+ * - Automatic parent-tile upscaling fallback (up to 4 zoom levels up) for zero-flicker panning/zooming.
+ * - Center-prioritized Semaphore-throttled tile loading & batched redraws across 7 free map styles.
  */
 @Composable
 fun FreeSlippyMap(
@@ -204,7 +248,30 @@ fun FreeSlippyMap(
     onCameraChanged: ((lat: Double, lng: Double, zoom: Float) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current.density
     var tileInvalidateTick by remember { mutableIntStateOf(0) }
+    var viewportSize by remember { mutableIntStateOf(0) }
+    var viewportWidthPx by remember { mutableFloatStateOf(1f) }
+    var viewportHeightPx by remember { mutableFloatStateOf(1f) }
+
+    // Pre-allocate Android Paint objects outside Canvas draw scope to avoid 120fps GC allocations
+    val labelPaint = remember(density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.WHITE
+            textSize = 11.5f * density
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+            setShadowLayer(4f, 0f, 1.5f, android.graphics.Color.argb(210, 0, 0, 0))
+        }
+    }
+    val pillBgPaint = remember {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.argb(205, 10, 18, 24)
+        }
+    }
+    val labelRect = remember { android.graphics.RectF() }
 
     val hasPulsingMarker = markers.any { it.isLivePulsing || it.isSelfDot }
     val pulseProgress by if (hasPulsingMarker) {
@@ -219,76 +286,137 @@ fun FreeSlippyMap(
             label = "pulse_ring"
         )
     } else {
-        remember { mutableIntStateOf(0) }.let {
-            remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
-        }
+        remember { mutableFloatStateOf(0f) }
     }
 
-    val safeZoom = zoom.coerceIn(3f, 18.5f)
-    val tileZoom = floor(safeZoom.toDouble()).toInt().coerceIn(2, 18)
-    val primaryLayerKey = when (layer) {
-        FreeMapLayer.SATELLITE -> "sat"
-        FreeMapLayer.STREET -> "osm"
-        FreeMapLayer.ROAD -> "road"
-    }
-    val overlayLayerKey = if (layer == FreeMapLayer.SATELLITE) "sat_labels" else null
+    val safeZoom = zoom.coerceIn(FREE_MAP_MIN_ZOOM, FREE_MAP_MAX_ZOOM)
+    val tileZoom = floor(safeZoom.toDouble()).toInt().coerceIn(2, layer.maxNativeZoom)
+    val primaryLayerKey = layer.primaryKey
+    val overlayLayerKey = layer.overlayKey
 
-    // Trigger asynchronous tile fetches for the currently visible viewport region
+    // Keep fresh camera references without ever restarting pointerInput coroutines mid-gesture!
+    val latestLat by rememberUpdatedState(centerLatitude)
+    val latestLng by rememberUpdatedState(centerLongitude)
+    val latestZoom by rememberUpdatedState(safeZoom)
+    val latestOnCameraChanged by rememberUpdatedState(onCameraChanged)
+
+    // Prioritize tile fetches nearest the viewport center, with small debounce during rapid panning
     val centerWorldTile = remember(centerLatitude, centerLongitude, tileZoom) {
         val (wx, wy) = WebMercator.latLngToWorldPx(centerLatitude, centerLongitude, tileZoom.toDouble())
         floor(wx / 256.0).toInt() to floor(wy / 256.0).toInt()
     }
     LaunchedEffect(centerWorldTile, tileZoom, primaryLayerKey, overlayLayerKey) {
+        // Brief 45ms settle window during fast fling/pan prevents firing dead intermediate fetches
+        if (interactive) delay(45L)
         val (cx, cy) = centerWorldTile
         val maxTile = (1 shl tileZoom) - 1
-        val radiusX = if (interactive) 3 else 2
-        val radiusY = if (interactive) 4 else 2
-        for (dy in -radiusY..radiusY) {
-            val ty = cy + dy
-            if (ty < 0 || ty > maxTile) continue
-            for (dx in -radiusX..radiusX) {
-                val tx = ((cx + dx) % (maxTile + 1) + (maxTile + 1)) % (maxTile + 1)
-                launch {
-                    val loaded = FreeMapTileCache.fetchTileIfNeeded(context, primaryLayerKey, tileZoom, tx, ty)
-                    if (loaded) tileInvalidateTick++
+        val radiusX = if (interactive) 2 else 1
+        val radiusY = if (interactive) 3 else 1
+
+        val orderedCoords = buildList {
+            for (dy in -radiusY..radiusY) {
+                val ty = cy + dy
+                if (ty < 0 || ty > maxTile) continue
+                for (dx in -radiusX..radiusX) {
+                    val tx = ((cx + dx) % (maxTile + 1) + (maxTile + 1)) % (maxTile + 1)
+                    add(Triple(tx, ty, dx * dx + dy * dy))
                 }
-                if (overlayLayerKey != null) {
-                    launch {
-                        val loadedLabel = FreeMapTileCache.fetchTileIfNeeded(context, overlayLayerKey, tileZoom, tx, ty)
-                        if (loadedLabel) tileInvalidateTick++
-                    }
+            }
+        }.sortedBy { it.third }
+
+        var pendingRedraw = false
+        val batchJob = launch {
+            while (true) {
+                delay(65L)
+                if (pendingRedraw) {
+                    pendingRedraw = false
+                    tileInvalidateTick++
                 }
             }
         }
-    }
-
-    val gestureModifier = if (interactive && onCameraChanged != null) {
-        Modifier
-            .pointerInput(centerLatitude, centerLongitude, safeZoom) {
-                detectTransformGestures { _, pan, gestureZoom, _ ->
-                    val nextZoom = (safeZoom + (ln(gestureZoom.toDouble()) / ln(2.0)).toFloat())
-                        .coerceIn(3f, 18.5f)
-                    val (curWx, curWy) = WebMercator.latLngToWorldPx(
-                        centerLatitude,
-                        centerLongitude,
-                        nextZoom.toDouble()
-                    )
-                    val (nextLat, nextLng) = WebMercator.worldPxToLatLng(
-                        worldX = curWx - pan.x,
-                        worldY = curWy - pan.y,
-                        zoom = nextZoom.toDouble()
-                    )
-                    onCameraChanged(nextLat, nextLng, nextZoom)
+        try {
+            orderedCoords.forEach { (tx, ty, _) ->
+                launch {
+                    if (FreeMapTileCache.fetchTileIfNeeded(context, primaryLayerKey, tileZoom, tx, ty)) {
+                        pendingRedraw = true
+                    }
+                }
+                if (overlayLayerKey != null) {
+                    launch {
+                        if (FreeMapTileCache.fetchTileIfNeeded(context, overlayLayerKey, tileZoom, tx, ty)) {
+                            pendingRedraw = true
+                        }
+                    }
                 }
             }
-            .pointerInput(centerLatitude, centerLongitude, safeZoom) {
+        } finally {
+            batchJob.cancel()
+        }
+    }
+
+    // CONSTANT pointerInput key (interactive) -> zero coroutine restarts -> silky 120fps drag & pinch!
+    val gestureModifier = if (interactive) {
+        Modifier
+            .pointerInput(interactive) {
+                detectTransformGestures { centroid, pan, gestureZoom, _ ->
+                    val callback = latestOnCameraChanged ?: return@detectTransformGestures
+                    val oldZoom = latestZoom
+                    val zoomDelta = if (gestureZoom > 0f && gestureZoom != 1f) {
+                        (ln(gestureZoom.toDouble()) / ln(2.0)).toFloat()
+                    } else 0f
+                    val nextZoom = (oldZoom + zoomDelta).coerceIn(FREE_MAP_MIN_ZOOM, FREE_MAP_MAX_ZOOM)
+
+                    val vw = viewportWidthPx.coerceAtLeast(1f)
+                    val vh = viewportHeightPx.coerceAtLeast(1f)
+                    val dxFromCenter = centroid.x - vw / 2.0
+                    val dyFromCenter = centroid.y - vh / 2.0
+
+                    // Keep the focal point under the user's fingers while pinching & panning
+                    val (oldCenterWx, oldCenterWy) = WebMercator.latLngToWorldPx(
+                        latestLat,
+                        latestLng,
+                        oldZoom.toDouble()
+                    )
+                    val (focalLat, focalLng) = WebMercator.worldPxToLatLng(
+                        worldX = oldCenterWx + dxFromCenter,
+                        worldY = oldCenterWy + dyFromCenter,
+                        zoom = oldZoom.toDouble()
+                    )
+                    val (focalNewWx, focalNewWy) = WebMercator.latLngToWorldPx(
+                        focalLat,
+                        focalLng,
+                        nextZoom.toDouble()
+                    )
+                    val newCenterWx = focalNewWx - dxFromCenter - pan.x
+                    val newCenterWy = focalNewWy - dyFromCenter - pan.y
+                    val (nextLat, nextLng) = WebMercator.worldPxToLatLng(
+                        worldX = newCenterWx,
+                        worldY = newCenterWy,
+                        zoom = nextZoom.toDouble()
+                    )
+                    callback(nextLat, nextLng, nextZoom)
+                }
+            }
+            .pointerInput(interactive) {
                 detectTapGestures(
-                    onDoubleTap = {
-                        onCameraChanged(
-                            centerLatitude,
-                            centerLongitude,
-                            (safeZoom + 1.4f).coerceAtMost(18.5f)
+                    onDoubleTap = { tapOffset ->
+                        val callback = latestOnCameraChanged ?: return@detectTapGestures
+                        val oldZoom = latestZoom
+                        val nextZoom = (oldZoom + 1.5f).coerceAtMost(FREE_MAP_MAX_ZOOM)
+                        val vw = viewportWidthPx.coerceAtLeast(1f)
+                        val vh = viewportHeightPx.coerceAtLeast(1f)
+                        val (oldCenterWx, oldCenterWy) = WebMercator.latLngToWorldPx(
+                            latestLat,
+                            latestLng,
+                            oldZoom.toDouble()
                         )
+                        // Zoom smoothly toward tapped point
+                        val (tapLat, tapLng) = WebMercator.worldPxToLatLng(
+                            worldX = oldCenterWx + (tapOffset.x - vw / 2.0),
+                            worldY = oldCenterWy + (tapOffset.y - vh / 2.0),
+                            zoom = oldZoom.toDouble()
+                        )
+                        callback(tapLat, tapLng, nextZoom)
                     }
                 )
             }
@@ -296,14 +424,25 @@ fun FreeSlippyMap(
         Modifier
     }
 
+    val canvasBg = when (layer) {
+        FreeMapLayer.LIGHT -> Color(0xFFEAEFF2)
+        FreeMapLayer.DARK -> Color(0xFF0A0E12)
+        else -> Color(0xFF0B141A)
+    }
+
     Box(
         modifier = modifier
-            .background(Color(0xFF0B141A))
+            .background(canvasBg)
+            .onSizeChanged { sz ->
+                viewportWidthPx = sz.width.toFloat().coerceAtLeast(1f)
+                viewportHeightPx = sz.height.toFloat().coerceAtLeast(1f)
+                viewportSize = sz.width xor sz.height
+            }
             .then(gestureModifier)
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            // Read tick so Compose redraws as soon as newly downloaded tiles enter memory cache
-            val tickRead = tileInvalidateTick
+            // Read tick & viewport size so Compose redraws as soon as tiles enter cache
+            val tickRead = tileInvalidateTick + viewportSize * 0
             if (tickRead < 0) return@Canvas
 
             val width = size.width
@@ -331,8 +470,8 @@ fun FreeSlippyMap(
             val maxTileY = ceil(bottomScaled / drawnTileSize).toInt()
             val tileCount = 1 shl tileZoom
 
-            // Subtle dark cartographic grid while tiles load
-            val gridColor = Color(0xFF1A2932)
+            // Subtle cartographic grid only visible where no tile or parent tile exists yet
+            val gridColor = if (layer == FreeMapLayer.LIGHT) Color(0xFFD5DEE4) else Color(0xFF15222B)
             for (tx in minTileX..maxTileX) {
                 val sx = (tx * drawnTileSize - leftScaled).toFloat()
                 drawLine(gridColor, Offset(sx, 0f), Offset(sx, height), strokeWidth = 1f)
@@ -342,7 +481,7 @@ fun FreeSlippyMap(
                 drawLine(gridColor, Offset(0f, sy), Offset(width, sy), strokeWidth = 1f)
             }
 
-            // Draw primary tiles (Satellite / OSM / Road) + optional Satellite Hybrid Labels
+            // Draw primary tiles (with instant parent-tile upscaling fallback!) + optional Hybrid Labels
             for (ty in minTileY..maxTileY) {
                 if (ty < 0 || ty >= tileCount) continue
                 val dstTop = (ty * drawnTileSize - topScaled).roundToInt()
@@ -362,7 +501,36 @@ fun FreeSlippyMap(
                             dstOffset = IntOffset(dstLeft, dstTop),
                             dstSize = IntSize(dstW, dstH)
                         )
+                    } else {
+                        // Search up to 4 parent zoom levels for a cached ancestor tile so zooming/panning never flashes blank!
+                        for (delta in 1..4) {
+                            val pz = tileZoom - delta
+                            if (pz < 2) break
+                            val shift = 1 shl delta
+                            val pxTile = wrappedTx shr delta
+                            val pyTile = ty shr delta
+                            val parentTile = FreeMapTileCache.getMemoryTile("${primaryLayerKey}_${pz}_${pxTile}_${pyTile}")
+                            if (parentTile != null) {
+                                val subX = wrappedTx - (pxTile shl delta)
+                                val subY = ty - (pyTile shl delta)
+                                val srcTileW = parentTile.width
+                                val srcTileH = parentTile.height
+                                val srcL = (subX * srcTileW) / shift
+                                val srcT = (subY * srcTileH) / shift
+                                val srcW = (srcTileW / shift).coerceAtLeast(1)
+                                val srcH = (srcTileH / shift).coerceAtLeast(1)
+                                drawImage(
+                                    image = parentTile,
+                                    srcOffset = IntOffset(srcL, srcT),
+                                    srcSize = IntSize(srcW, srcH),
+                                    dstOffset = IntOffset(dstLeft, dstTop),
+                                    dstSize = IntSize(dstW, dstH)
+                                )
+                                break
+                            }
+                        }
                     }
+
                     if (overlayLayerKey != null) {
                         val labelTile = FreeMapTileCache.getMemoryTile("${overlayLayerKey}_${tileZoom}_${wrappedTx}_${ty}")
                         if (labelTile != null) {
@@ -377,28 +545,15 @@ fun FreeSlippyMap(
             }
 
             // Draw markers (live pulsing halos + crisp pin badges)
-            val labelPaint = android.graphics.Paint().apply {
-                isAntiAlias = true
-                color = android.graphics.Color.WHITE
-                textSize = 11.5f * density
-                textAlign = android.graphics.Paint.Align.CENTER
-                isFakeBoldText = true
-                setShadowLayer(4f, 0f, 1.5f, android.graphics.Color.argb(210, 0, 0, 0))
-            }
-            val pillBgPaint = android.graphics.Paint().apply {
-                isAntiAlias = true
-                color = android.graphics.Color.argb(200, 10, 18, 24)
-            }
-
+            val (cWx, cWy) = WebMercator.latLngToWorldPx(
+                centerLatitude,
+                centerLongitude,
+                safeZoom.toDouble()
+            )
             markers.forEach { marker ->
                 val (mWx, mWy) = WebMercator.latLngToWorldPx(
                     marker.latitude,
                     marker.longitude,
-                    safeZoom.toDouble()
-                )
-                val (cWx, cWy) = WebMercator.latLngToWorldPx(
-                    centerLatitude,
-                    centerLongitude,
                     safeZoom.toDouble()
                 )
                 val px = (width / 2.0 + (mWx - cWx)).toFloat()
@@ -418,39 +573,17 @@ fun FreeSlippyMap(
                 }
 
                 if (marker.isSelfDot) {
-                    drawCircle(
-                        color = Color.White,
-                        radius = 8.5f * density,
-                        center = pinCenter
-                    )
-                    drawCircle(
-                        color = marker.accentColor,
-                        radius = 6f * density,
-                        center = pinCenter
-                    )
+                    drawCircle(color = Color.White, radius = 8.5f * density, center = pinCenter)
+                    drawCircle(color = marker.accentColor, radius = 6f * density, center = pinCenter)
                 } else {
-                    // Ground drop shadow
                     drawCircle(
                         color = Color.Black.copy(alpha = 0.34f),
                         radius = 12f * density,
                         center = Offset(px, py + 3f * density)
                     )
-                    // Outer crisp ring
-                    drawCircle(
-                        color = Color.White,
-                        radius = 12.5f * density,
-                        center = pinCenter
-                    )
-                    drawCircle(
-                        color = marker.accentColor,
-                        radius = 9.5f * density,
-                        center = pinCenter
-                    )
-                    drawCircle(
-                        color = Color.White,
-                        radius = 3.5f * density,
-                        center = pinCenter
-                    )
+                    drawCircle(color = Color.White, radius = 12.5f * density, center = pinCenter)
+                    drawCircle(color = marker.accentColor, radius = 9.5f * density, center = pinCenter)
+                    drawCircle(color = Color.White, radius = 3.5f * density, center = pinCenter)
                     drawCircle(
                         color = OnlinePulseGreen.copy(alpha = 0.45f),
                         radius = 12.5f * density,
@@ -464,13 +597,13 @@ fun FreeSlippyMap(
                     val padH = 8f * density
                     val boxH = 19f * density
                     val boxTop = py - 34f * density
-                    val rect = android.graphics.RectF(
+                    labelRect.set(
                         px - textW / 2f - padH,
                         boxTop,
                         px + textW / 2f + padH,
                         boxTop + boxH
                     )
-                    drawContext.canvas.nativeCanvas.drawRoundRect(rect, 9f * density, 9f * density, pillBgPaint)
+                    drawContext.canvas.nativeCanvas.drawRoundRect(labelRect, 9f * density, 9f * density, pillBgPaint)
                     drawContext.canvas.nativeCanvas.drawText(
                         marker.label,
                         px,

@@ -74,6 +74,7 @@ import com.example.ui.components.ConnectivityStatusBanner
 import com.example.ui.components.DynamicIslandCallOverlay
 import com.example.ui.components.DynamicIslandMode
 import com.example.ui.components.HighRefreshRateHelper
+import com.example.ui.components.InAppFloatingPipWindow
 import com.example.ui.components.ModernFloatingToastHost
 import com.example.ui.components.ToastNotification
 import com.example.ui.screens.ActiveCallScreen
@@ -923,6 +924,22 @@ private fun OurCallRoot(
                         CallNotificationManager.cancelChatNotification(context, callPeerId)
                     }
                 },
+                currentLocationFix = currentLocationFix,
+                isLocationProviderEnabled = isLocationProviderEnabled,
+                onAcquireLocationPreview = viewModel::acquireLocationPreview,
+                onReleaseLocationPreview = viewModel::releaseLocationPreview,
+                onRefreshLocationFix = viewModel::refreshLocationFix,
+                onSendCurrentLocation = { lat, lng, acc, caption ->
+                    if (callPeerId.isNotBlank()) {
+                        viewModel.sendCurrentLocation(callPeerId, lat, lng, acc, caption)
+                    }
+                },
+                onStartLiveLocation = { durationMins, lat, lng, acc, caption ->
+                    if (callPeerId.isNotBlank()) {
+                        viewModel.startLiveLocationShare(callPeerId, durationMins, lat, lng, acc, caption)
+                    }
+                },
+                onStopLiveLocation = viewModel::stopLiveLocationShare,
                 onMinimize = {
                     isCallInDynamicIsland = true
                     isIslandExpandedControls = false
@@ -968,6 +985,32 @@ private fun OurCallRoot(
                 onDeclineIncoming = viewModel.callCoordinator::declineIncomingCall,
                 onToggleMute = viewModel.callCoordinator::toggleMute,
                 onToggleSpeaker = viewModel.callCoordinator::toggleSpeaker,
+                onEndCall = viewModel.callCoordinator::endActiveCall
+            )
+        }
+
+        // Draggable In-App Floating Video PiP Window when minimized inside the app during a video call
+        val pipCallState = if (isCallPresentable) activeCall else (lastVisibleCallState ?: activeCall)
+        val shouldShowInAppPip = shouldShowDynamicIsland &&
+            pipCallState.phase != CallPhase.INCOMING_RINGING &&
+            (pipCallState.callType == CallType.VIDEO || pipCallState.hasRemoteVideo || pipCallState.hasRemoteScreenVideo)
+        AnimatedVisibility(
+            visible = shouldShowInAppPip,
+            enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.85f, animationSpec = tween(220)),
+            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.85f, animationSpec = tween(160))
+        ) {
+            InAppFloatingPipWindow(
+                callState = pipCallState,
+                eglBase = viewModel.callCoordinator.eglBase,
+                onAddRemoteCameraSink = viewModel.callCoordinator::addRemoteCameraSink,
+                onRemoveRemoteCameraSink = viewModel.callCoordinator::removeRemoteCameraSink,
+                onAddRemoteScreenSink = viewModel.callCoordinator::addRemoteScreenSink,
+                onRemoveRemoteScreenSink = viewModel.callCoordinator::removeRemoteScreenSink,
+                onExpandCall = {
+                    isCallInDynamicIsland = false
+                    isIslandExpandedControls = false
+                },
+                onToggleMute = viewModel.callCoordinator::toggleMute,
                 onEndCall = viewModel.callCoordinator::endActiveCall
             )
         }

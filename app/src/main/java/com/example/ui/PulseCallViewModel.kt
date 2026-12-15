@@ -188,6 +188,9 @@ class PulseCallViewModel(
             callCoordinator.events.collect { msg -> _snackbarMessages.tryEmit(msg) }
         }
         viewModelScope.launch {
+            liveLocationManager.events.collect { msg -> _snackbarMessages.tryEmit(msg) }
+        }
+        viewModelScope.launch {
             profile.collect { prof ->
                 if (prof != null) {
                     localSignaling.syncIdentityNow(prof)
@@ -462,12 +465,7 @@ class PulseCallViewModel(
             initialAccuracyMeters = accuracyMeters,
             caption = caption
         )
-        val label = when (durationMinutes) {
-            15 -> "15 min"
-            60 -> "1 hour"
-            480 -> "8 hours"
-            else -> "$durationMinutes min"
-        }
+        val label = com.example.location.LocationGeoUtils.formatDurationLabel(durationMinutes)
         _snackbarMessages.tryEmit("Live location sharing started ($label)")
     }
 

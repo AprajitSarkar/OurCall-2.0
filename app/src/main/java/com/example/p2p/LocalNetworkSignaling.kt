@@ -132,6 +132,9 @@ class LocalNetworkSignaling(
         )
     }
 
+    @Volatile
+    var onIncomingLiveLocation: ((peerDeviceId: String, peerUsername: String, locationJson: String, isLiveUpdate: Boolean) -> Unit)? = null
+
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         Log.e(TAG, "Uncaught signaling coroutine error: ${throwable.message}", throwable)
         AppDiagnosticsLogger.logError("LocalNetwork", "Background signaling error", throwable)
@@ -3246,6 +3249,14 @@ class LocalNetworkSignaling(
                             peerDeviceId = senderDeviceId,
                             peerUsername = existingFriend?.username ?: senderUsername,
                             previewText = if (msgType == ChatMessageType.LIVE_LOCATION.name) "Shared live location" else "Shared a location"
+                        )
+                    }
+                    if (msgType == ChatMessageType.LIVE_LOCATION.name) {
+                        onIncomingLiveLocation?.invoke(
+                            senderDeviceId,
+                            existingFriend?.username ?: senderUsername,
+                            locationJson,
+                            isLiveUpdate
                         )
                     }
                 }

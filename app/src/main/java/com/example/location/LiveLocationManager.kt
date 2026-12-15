@@ -22,8 +22,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -59,13 +62,19 @@ data class LocationMessagePayload(
     val isStopped: Boolean = false,
     val caption: String = "",
     val bearingDegrees: Float = 0f,
-    val speedMetersPerSec: Float = 0f
+    val speedMetersPerSec: Float = 0f,
+    val isAlways: Boolean = false,
+    val isAutoReciprocal: Boolean = false
 ) {
+    val isAlwaysLive: Boolean
+        get() = isAlways || durationMinutes == DURATION_ALWAYS
+
     fun isLiveActive(nowMillis: Long = System.currentTimeMillis()): Boolean {
-        return isLive && !isStopped && expiresAt > nowMillis
+        return isLive && !isStopped && (isAlwaysLive || expiresAt > nowMillis)
     }
 
     fun remainingMillis(nowMillis: Long = System.currentTimeMillis()): Long {
+        if (isAlwaysLive) return Long.MAX_VALUE
         return (expiresAt - nowMillis).coerceAtLeast(0L)
     }
 
@@ -81,26 +90,34 @@ data class LocationMessagePayload(
         put("caption", caption)
         put("bearing", bearingDegrees.toDouble())
         put("speed", speedMetersPerSec.toDouble())
+        put("always", isAlwaysLive)
+        put("autoRecip", isAutoReciprocal)
     }.toString()
 
     companion object {
+        const val DURATION_ALWAYS = -1
+
         fun fromJson(raw: String?): LocationMessagePayload? {
             if (raw.isNullOrBlank()) return null
             return runCatching {
                 val obj = JSONObject(raw)
                 if (!obj.has("lat") || !obj.has("lng")) return null
+                val dur = obj.optInt("durMin", 0)
+                val alwaysFlag = obj.optBoolean("always", dur == DURATION_ALWAYS)
                 LocationMessagePayload(
                     latitude = obj.getDouble("lat"),
                     longitude = obj.getDouble("lng"),
                     accuracyMeters = obj.optDouble("acc", 0.0).toFloat(),
                     isLive = obj.optBoolean("live", false),
-                    durationMinutes = obj.optInt("durMin", 0),
+                    durationMinutes = dur,
                     expiresAt = obj.optLong("expiresAt", 0L),
                     updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
                     isStopped = obj.optBoolean("stopped", false),
                     caption = obj.optString("caption", ""),
                     bearingDegrees = obj.optDouble("bearing", 0.0).toFloat(),
-                    speedMetersPerSec = obj.optDouble("speed", 0.0).toFloat()
+                    speedMetersPerSec = obj.optDouble("speed", 0.0).toFloat(),
+                    isAlways = alwaysFlag,
+                    isAutoReciprocal = obj.optBoolean("autoRecip", false)
                 )
             }.getOrNull()
         }
@@ -116,7 +133,8 @@ data class ActiveLiveLocationShare(
     val caption: String,
     val lastSentLatitude: Double,
     val lastSentLongitude: Double,
-    val lastSentAt: Long
+    val lastSentAt: Long,
+    val isAlways: Boolean = false
 )
 
 object LocationGeoUtils {
@@ -131,6 +149,20 @@ object LocationGeoUtils {
         return r * c
     }
 
+    /**
+     * Initial great-circle bearing in degrees (0° = North, 90° = East, 180° = South, 270° = West)
+     * from point 1 to point 2 — powers the Apple AirTag-style directional compass arrow.
+     */
+    fun bearingDegrees(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
+        val phi1 = Math.toRadians(lat1)
+        val phi2 = Math.toRadians(lat2)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val y = sin(dLon) * cos(phi2)
+        val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLon)
+        val theta = Math.toDegrees(atan2(y, x))
+        return (((theta % 360.0) + 360.0) % 360.0).toFloat()
+    }
+
     fun formatDistance(meters: Double): String {
         return when {
             meters < 20.0 -> "Right here"
@@ -140,12 +172,36 @@ object LocationGeoUtils {
         }
     }
 
-    fun formatRemainingTime(remainingMillis: Long): String {
+    fun formatCompactDistance(meters: Double): String {
+        return when {
+            meters < 5.0 -> "Here"
+            meters < 1000.0 -> "${meters.roundToInt()} m"
+            meters < 10_000.0 -> String.format("%.1f km", meters / 1000.0)
+            else -> "${(meters / 1000.0).roundToInt()} km"
+        }
+    }
+
+    fun formatDurationLabel(durationMinutes: Int): String {
+        if (durationMinutes == LocationMessagePayload.DURATION_ALWAYS) return "Always"
+        val hrs = durationMinutes / 60
+        val mins = durationMinutes % 60
+        return when {
+            hrs > 0 && mins > 0 -> "${hrs}h ${mins}m"
+            hrs == 1 -> "1 hour"
+            hrs > 1 -> "$hrs hours"
+            else -> "$mins min"
+        }
+    }
+
+    fun formatRemainingTime(remainingMillis: Long, isAlways: Boolean = false): String {
+        if (isAlways || remainingMillis == Long.MAX_VALUE) return "Always"
         val totalSec = (remainingMillis / 1000L).coerceAtLeast(0L)
-        val hours = totalSec / 3600L
+        val days = totalSec / 86400L
+        val hours = (totalSec % 86400L) / 3600L
         val mins = (totalSec % 3600L) / 60L
         val secs = totalSec % 60L
         return when {
+            days > 0L -> "${days}d ${hours}h left"
             hours > 0L -> "${hours}h ${mins}m left"
             mins > 0L -> "${mins}m left"
             else -> "${secs}s left"
@@ -190,8 +246,12 @@ class LiveLocationManager(
     private val _activeShares = MutableStateFlow<Map<String, ActiveLiveLocationShare>>(emptyMap())
     val activeShares: StateFlow<Map<String, ActiveLiveLocationShare>> = _activeShares.asStateFlow()
 
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val events: SharedFlow<String> = _events.asSharedFlow()
+
     private val previewClients = AtomicInteger(0)
     private val shareJobs = ConcurrentHashMap<String, Job>()
+    private val autoReciprocalInFlight = ConcurrentHashMap<String, Boolean>()
 
     @Volatile
     private var isListenerRegistered = false
@@ -341,7 +401,8 @@ class LiveLocationManager(
         initialLatitude: Double,
         initialLongitude: Double,
         initialAccuracyMeters: Float,
-        caption: String = ""
+        caption: String = "",
+        isAutoReciprocal: Boolean = false
     ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
@@ -354,18 +415,30 @@ class LiveLocationManager(
 
             val msgId = UUID.randomUUID().toString()
             val now = System.currentTimeMillis()
-            val expiresAt = now + durationMinutes.coerceIn(1, 480) * 60_000L
+            val isAlways = durationMinutes == LocationMessagePayload.DURATION_ALWAYS
+            val normalizedDuration = if (isAlways) {
+                LocationMessagePayload.DURATION_ALWAYS
+            } else {
+                durationMinutes.coerceIn(1, 10_080)
+            }
+            val expiresAt = if (isAlways) {
+                Long.MAX_VALUE / 2L
+            } else {
+                now + normalizedDuration * 60_000L
+            }
             val cleanCaption = caption.trim()
             val initialPayload = LocationMessagePayload(
                 latitude = initialLatitude,
                 longitude = initialLongitude,
                 accuracyMeters = initialAccuracyMeters,
                 isLive = true,
-                durationMinutes = durationMinutes,
+                durationMinutes = normalizedDuration,
                 expiresAt = expiresAt,
                 updatedAt = now,
                 isStopped = false,
-                caption = cleanCaption
+                caption = cleanCaption,
+                isAlways = isAlways,
+                isAutoReciprocal = isAutoReciprocal
             )
             val json = initialPayload.toJsonString()
             val entity = ChatMessageEntity(
@@ -394,11 +467,12 @@ class LiveLocationManager(
                 peerDeviceId = peerDeviceId,
                 startedAt = now,
                 expiresAt = expiresAt,
-                durationMinutes = durationMinutes,
+                durationMinutes = normalizedDuration,
                 caption = cleanCaption,
                 lastSentLatitude = initialLatitude,
                 lastSentLongitude = initialLongitude,
-                lastSentAt = now
+                lastSentAt = now,
+                isAlways = isAlways
             )
             _activeShares.update { it + (msgId to share) }
             ensureTrackingState()
@@ -409,7 +483,7 @@ class LiveLocationManager(
                         delay(4_500L)
                         val active = _activeShares.value[msgId] ?: break
                         val tickNow = System.currentTimeMillis()
-                        if (tickNow >= active.expiresAt) {
+                        if (!active.isAlways && tickNow >= active.expiresAt) {
                             finishShareLocked(active, stoppedByUser = false)
                             break
                         }
@@ -422,8 +496,8 @@ class LiveLocationManager(
                                 fix.longitude
                             )
                             val elapsedSincePush = tickNow - active.lastSentAt
-                            // Push immediately when moved >= 4m OR heartbeat every 15s so peer sees "Updated just now"
-                            if (movedMeters >= 4.0 || elapsedSincePush >= 15_000L) {
+                            // Push immediately when moved >= 3m OR heartbeat every 12s so peer & AirTag arrow stay live
+                            if (movedMeters >= 3.0 || elapsedSincePush >= 12_000L) {
                                 val updatedPayload = LocationMessagePayload(
                                     latitude = fix.latitude,
                                     longitude = fix.longitude,
@@ -435,7 +509,8 @@ class LiveLocationManager(
                                     isStopped = false,
                                     caption = active.caption,
                                     bearingDegrees = fix.bearingDegrees,
-                                    speedMetersPerSec = fix.speedMetersPerSec
+                                    speedMetersPerSec = fix.speedMetersPerSec,
+                                    isAlways = active.isAlways
                                 )
                                 val updatedJson = updatedPayload.toJsonString()
                                 val existingEntity = repository.getChatMessageById(msgId)
@@ -469,6 +544,56 @@ class LiveLocationManager(
                 }
             }
             shareJobs[msgId] = job
+        }
+    }
+
+    /**
+     * Instant reciprocal live location sharing:
+     * When a peer shares their live location with us and our device's Location is already ON + permitted,
+     * automatically share our live location back with them right away (without creating a loop).
+     */
+    fun onIncomingLiveLocationFromPeer(
+        peerDeviceId: String,
+        peerUsername: String,
+        incomingPayload: LocationMessagePayload
+    ) {
+        if (!incomingPayload.isLiveActive()) return
+        if (incomingPayload.isAutoReciprocal) return
+        if (_activeShares.value.values.any { it.peerDeviceId == peerDeviceId }) return
+        if (!hasLocationPermission() || !refreshProviderStatus()) return
+        if (autoReciprocalInFlight.putIfAbsent(peerDeviceId, true) != null) return
+
+        scope.launch {
+            try {
+                seedBestLastKnownLocation()
+                requestFreshSingleFix()
+                var fix = _currentLocation.value
+                var waitedMs = 0L
+                while (fix == null && waitedMs < 4_000L) {
+                    delay(250L)
+                    waitedMs += 250L
+                    fix = _currentLocation.value
+                }
+                val resolvedFix = fix ?: return@launch
+                if (_activeShares.value.values.any { it.peerDeviceId == peerDeviceId }) return@launch
+                val duration = if (incomingPayload.isAlwaysLive) {
+                    LocationMessagePayload.DURATION_ALWAYS
+                } else {
+                    incomingPayload.durationMinutes.coerceIn(1, 10_080)
+                }
+                startLiveLocationShare(
+                    peerDeviceId = peerDeviceId,
+                    durationMinutes = duration,
+                    initialLatitude = resolvedFix.latitude,
+                    initialLongitude = resolvedFix.longitude,
+                    initialAccuracyMeters = resolvedFix.accuracyMeters,
+                    caption = "",
+                    isAutoReciprocal = true
+                )
+                _events.tryEmit("Auto-shared your live location with @$peerUsername")
+            } finally {
+                autoReciprocalInFlight.remove(peerDeviceId)
+            }
         }
     }
 
@@ -518,7 +643,8 @@ class LiveLocationManager(
             expiresAt = if (stoppedByUser) now else share.expiresAt,
             updatedAt = now,
             isStopped = true,
-            caption = share.caption
+            caption = share.caption,
+            isAlways = share.isAlways
         )
         val finalJson = finalPayload.toJsonString()
         val existingEntity = repository.getChatMessageById(share.messageId)

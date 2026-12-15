@@ -1,11 +1,14 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -63,6 +66,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.ScreenShare
@@ -74,6 +78,12 @@ import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.ZoomOutMap
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatMessageType
+import com.example.location.DeviceLocationFix
+import com.example.location.LocationGeoUtils
+import com.example.location.LocationMessagePayload
+import com.example.location.rememberDeviceCompassHeading
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -209,12 +219,20 @@ fun ActiveCallScreen(
     onDismissInCallPopup: () -> Unit,
     onSaveInCallPopup: () -> Unit,
     onOpenOneClickInCallPopupFile: () -> Unit,
-    chatMessages: List<com.example.data.local.ChatMessageEntity> = emptyList(),
+    chatMessages: List<ChatMessageEntity> = emptyList(),
     isPeerTyping: Boolean = false,
     onToggleSilentMode: () -> Unit = {},
     onSendSilentChatText: (String) -> Unit = {},
     onSilentTypingChanged: (Boolean) -> Unit = {},
     onMarkSilentChatRead: () -> Unit = {},
+    currentLocationFix: DeviceLocationFix? = null,
+    isLocationProviderEnabled: Boolean = true,
+    onAcquireLocationPreview: () -> Unit = {},
+    onReleaseLocationPreview: () -> Unit = {},
+    onRefreshLocationFix: () -> Unit = {},
+    onSendCurrentLocation: (lat: Double, lng: Double, accuracy: Float, caption: String) -> Unit = { _, _, _, _ -> },
+    onStartLiveLocation: (durationMinutes: Int, lat: Double, lng: Double, accuracy: Float, caption: String) -> Unit = { _, _, _, _, _ -> },
+    onStopLiveLocation: (messageId: String) -> Unit = {},
     onMinimize: () -> Unit,
     onEndCall: () -> Unit
 ) {
@@ -287,6 +305,89 @@ fun ActiveCallScreen(
     var zoomChangeTick by remember(callState.callId) { mutableIntStateOf(0) }
     var isCapturingScreenshot by remember { mutableStateOf(false) }
     var silentDraftText by remember(callState.callId) { mutableStateOf("") }
+    var isSilentAttachMenuOpen by remember(callState.callId) { mutableStateOf(false) }
+    var showInCallLocationPicker by remember(callState.callId) { mutableStateOf(false) }
+    var viewingInCallLocationMessageId by remember(callState.callId) { mutableStateOf<String?>(null) }
+
+    val hasLocationPermission = remember(context, showInCallLocationPicker, viewingInCallLocationMessageId) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            showInCallLocationPicker = true
+        }
+    }
+
+    fun openLocationPickerWithPermission() {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showInCallLocationPicker = true
+        } else {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    // Track peer's active live location (whether started in Silent Mode OR in Chat outside call!)
+    var locationClockMs by remember(callState.callId) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(callState.callId, callState.phase) {
+        while (callState.phase == CallPhase.CONNECTED) {
+            locationClockMs = System.currentTimeMillis()
+            delay(4_000L)
+        }
+    }
+    val activePeerLiveLocation = remember(chatMessages, locationClockMs) {
+        chatMessages
+            .asReversed()
+            .firstNotNullOfOrNull { msg ->
+                if (!msg.isOutgoing && msg.messageType == ChatMessageType.LIVE_LOCATION.name) {
+                    val parsed = LocationMessagePayload.fromJson(msg.textContent)
+                    if (parsed != null && parsed.isLiveActive(locationClockMs)) {
+                        msg to parsed
+                    } else null
+                } else null
+            }
+    }
+    val needsLiveCompass = activePeerLiveLocation != null &&
+        callState.phase == CallPhase.CONNECTED &&
+        hasLocationPermission
+
+    DisposableEffect(needsLiveCompass) {
+        if (needsLiveCompass) onAcquireLocationPreview()
+        onDispose { if (needsLiveCompass) onReleaseLocationPreview() }
+    }
+    val deviceCompassHeading by rememberDeviceCompassHeading(
+        enabled = needsLiveCompass && currentLocationFix != null
+    )
+    val airTagFinderState = remember(activePeerLiveLocation, currentLocationFix, deviceCompassHeading) {
+        val peerPair = activePeerLiveLocation ?: return@remember null
+        val myFix = currentLocationFix ?: return@remember null
+        val peerLoc = peerPair.second
+        val distMeters = LocationGeoUtils.distanceMeters(
+            myFix.latitude,
+            myFix.longitude,
+            peerLoc.latitude,
+            peerLoc.longitude
+        )
+        val bearingToPeer = LocationGeoUtils.bearingDegrees(
+            myFix.latitude,
+            myFix.longitude,
+            peerLoc.latitude,
+            peerLoc.longitude
+        )
+        val relativeAngle = ((bearingToPeer - deviceCompassHeading) % 360f + 360f) % 360f
+        Triple(peerPair.first, relativeAngle, LocationGeoUtils.formatCompactDistance(distMeters))
+    }
 
     // Continuous 1:1 finger-tracked Controls Sheet state
     var controlsSheetHeightPx by remember { mutableFloatStateOf(1600f) }
@@ -371,7 +472,8 @@ fun ActiveCallScreen(
         !callState.isLocalScreenSharing &&
         callState.phase == CallPhase.CONNECTED &&
         !showAudioSheet && !isControlsSheetOpen && !showShareSheet && !showTextShareDialog &&
-        !showSafetyDialog && dockMorphMode == DockMorphMode.NONE
+        !showSafetyDialog && !showInCallLocationPicker && viewingInCallLocationMessageId == null &&
+        !isSilentAttachMenuOpen && dockMorphMode == DockMorphMode.NONE
 
     val hudVisible = uiLayer == CallUiLayer.HUD || !canAutoHideHud
 
@@ -658,6 +760,41 @@ fun ActiveCallScreen(
             peerUsername = callState.peerUsername,
             onDismiss = { showTextShareDialog = false },
             onSendText = onShareInCallText
+        )
+    }
+
+    if (showInCallLocationPicker) {
+        LocationPickerDialog(
+            peerUsername = callState.peerUsername,
+            currentFix = currentLocationFix,
+            isProviderEnabled = isLocationProviderEnabled,
+            onAcquireTracking = onAcquireLocationPreview,
+            onReleaseTracking = onReleaseLocationPreview,
+            onRefreshFix = onRefreshLocationFix,
+            onSendCurrentLocation = onSendCurrentLocation,
+            onStartLiveLocation = onStartLiveLocation,
+            onDismiss = { showInCallLocationPicker = false }
+        )
+    }
+
+    val viewingLocationEntity = remember(viewingInCallLocationMessageId, chatMessages) {
+        val id = viewingInCallLocationMessageId ?: return@remember null
+        chatMessages.firstOrNull { it.messageId == id }
+    }
+    if (viewingLocationEntity != null) {
+        LiveLocationFullScreenDialog(
+            message = viewingLocationEntity,
+            peerUsername = callState.peerUsername,
+            myCurrentFix = currentLocationFix,
+            hasLocationPermission = hasLocationPermission,
+            onAcquireTracking = onAcquireLocationPreview,
+            onReleaseTracking = onReleaseLocationPreview,
+            onStopSharing = onStopLiveLocation,
+            onShareMyLiveLocation = {
+                viewingInCallLocationMessageId = null
+                openLocationPickerWithPermission()
+            },
+            onDismiss = { viewingInCallLocationMessageId = null }
         )
     }
 
@@ -1268,6 +1405,16 @@ fun ActiveCallScreen(
                         color = if (callState.phase == CallPhase.RECONNECTING) Color(0xFFFBBF24) else Color.White.copy(alpha = 0.80f),
                         maxLines = 1
                     )
+
+                    // Apple AirTag-style compact compass arrow + distance pill right in the FPS & Time HUD section
+                    if (airTagFinderState != null) {
+                        val (peerLocMsg, relAngle, compactDist) = airTagFinderState
+                        AirTagCompassHudPill(
+                            relativeAngleDegrees = relAngle,
+                            distanceText = compactDist,
+                            onClick = { viewingInCallLocationMessageId = peerLocMsg.messageId }
+                        )
+                    }
                 }
 
                 // Top-right: Switch Camera button (48dp touch target, matching 40dp borderless circle)
@@ -1501,33 +1648,73 @@ fun ActiveCallScreen(
                 exit = fadeOut(tween(180)),
                 modifier = Modifier.fillMaxSize()
             ) {
-                InCallSilentChatOverlay(
-                    messages = chatMessages,
-                    sessionStartedAtMillis = callState.silentSessionStartedAtMillis,
-                    isPeerTyping = isPeerTyping,
-                    draftText = silentDraftText,
-                    onDraftTextChange = { next ->
-                        silentDraftText = next
-                        silentChatInteractionTick++
-                        onSilentTypingChanged(next.isNotBlank())
-                    },
-                    onSendText = { textToSend ->
-                        silentDraftText = ""
-                        silentChatInteractionTick++
-                        onSilentTypingChanged(false)
-                        onSendSilentChatText(textToSend)
-                    },
-                    onTapBackground = {
-                        if (silentDisableGraceActive || !callState.isSilentModeEnabled) {
-                            silentDisableGraceActive = false
-                            uiLayer = CallUiLayer.CLEAN
-                        } else {
-                            uiLayer = CallUiLayer.HUD
-                            hudInteractionTick++
+                Box(modifier = Modifier.fillMaxSize()) {
+                    InCallSilentChatOverlay(
+                        messages = chatMessages,
+                        sessionStartedAtMillis = callState.silentSessionStartedAtMillis,
+                        isPeerTyping = isPeerTyping,
+                        draftText = silentDraftText,
+                        onDraftTextChange = { next ->
+                            silentDraftText = next
+                            silentChatInteractionTick++
+                            onSilentTypingChanged(next.isNotBlank())
+                        },
+                        onSendText = { textToSend ->
+                            silentDraftText = ""
+                            silentChatInteractionTick++
+                            onSilentTypingChanged(false)
+                            onSendSilentChatText(textToSend)
+                        },
+                        onOpenLocationPicker = {
+                            silentChatInteractionTick++
+                            openLocationPickerWithPermission()
+                        },
+                        onOpenClipboardShare = {
+                            silentChatInteractionTick++
+                            showTextShareDialog = true
+                        },
+                        onPickMedia = { kind ->
+                            silentChatInteractionTick++
+                            launchSharePicker(kind)
+                        },
+                        onOpenLocationMessage = { locMsg ->
+                            silentChatInteractionTick++
+                            viewingInCallLocationMessageId = locMsg.messageId
+                        },
+                        onAttachMenuOpenChanged = { open ->
+                            isSilentAttachMenuOpen = open
+                            silentChatInteractionTick++
+                        },
+                        onTapBackground = {
+                            if (silentDisableGraceActive || !callState.isSilentModeEnabled) {
+                                silentDisableGraceActive = false
+                                uiLayer = CallUiLayer.CLEAN
+                            } else {
+                                uiLayer = CallUiLayer.HUD
+                                hudInteractionTick++
+                            }
+                        },
+                        onMarkRead = onMarkSilentChatRead
+                    )
+
+                    // Apple AirTag-style translucent compass arrow + distance in the top FPS/time section
+                    // Appears with Silent Chat and hides automatically the moment Silent Chat hides!
+                    if (airTagFinderState != null) {
+                        val (peerLocMsg, relAngle, compactDist) = airTagFinderState
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .displayCutoutPadding()
+                                .padding(top = 12.dp)
+                        ) {
+                            AirTagCompassHudPill(
+                                relativeAngleDegrees = relAngle,
+                                distanceText = compactDist,
+                                onClick = { viewingInCallLocationMessageId = peerLocMsg.messageId }
+                            )
                         }
-                    },
-                    onMarkRead = onMarkSilentChatRead
-                )
+                    }
+                }
             }
         }
 
@@ -2171,6 +2358,78 @@ private fun AudioSourceVolumeCard(
 }
 
 
+/**
+ * Apple AirTag-style Precision Finding compact translucent HUD pill:
+ * - Sits unobtrusively at lower opacity right in the top FPS & Time HUD section (and top of Silent Chat).
+ * - Rotates smoothly along the shortest circular angle as the user turns left/right so the arrow
+ *   always points directly toward the peer's live location, glowing emerald when aligned straight ahead.
+ * - Automatically hides whenever the call HUD / Silent Chat hides.
+ */
+@Composable
+private fun AirTagCompassHudPill(
+    relativeAngleDegrees: Float,
+    distanceText: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Unwrap angle continuously so crossing 359° <-> 0° never spins the full circle backwards
+    var continuousAngle by remember { mutableFloatStateOf(relativeAngleDegrees) }
+    LaunchedEffect(relativeAngleDegrees) {
+        val currentMod = ((continuousAngle % 360f) + 360f) % 360f
+        var diff = relativeAngleDegrees - currentMod
+        if (diff > 180f) diff -= 360f
+        if (diff < -180f) diff += 360f
+        continuousAngle += diff
+    }
+    val smoothAngle by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = continuousAngle,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 260f),
+        label = "airtag_arrow_angle"
+    )
+    val isAlignedAhead = relativeAngleDegrees <= 20f || relativeAngleDegrees >= 340f
+    val arrowTint = if (isAlignedAhead) OnlinePulseGreen else Color.White.copy(alpha = 0.90f)
+
+    Surface(
+        color = Color.Black.copy(alpha = 0.34f),
+        shape = RoundedCornerShape(50),
+        modifier = modifier
+            .padding(top = 3.dp)
+            .graphicsLayer { alpha = 0.78f }
+            .clip(RoundedCornerShape(50))
+            .border(
+                width = 0.8.dp,
+                color = if (isAlignedAhead) OnlinePulseGreen.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.22f),
+                shape = RoundedCornerShape(50)
+            )
+            .clickable(onClick = onClick)
+            .testTag("airtag_compass_hud_pill")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Navigation,
+                contentDescription = "Direction to peer: $distanceText",
+                tint = arrowTint,
+                modifier = Modifier
+                    .size(13.dp)
+                    .graphicsLayer { rotationZ = smoothAngle }
+            )
+            Text(
+                text = distanceText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = Color.White.copy(alpha = 0.92f),
+                maxLines = 1
+            )
+        }
+    }
+}
+
 private fun formatCallDuration(totalSeconds: Long): String {
     val hrs = totalSeconds / 3600
     val mins = (totalSeconds % 3600) / 60
@@ -2178,3 +2437,4 @@ private fun formatCallDuration(totalSeconds: Long): String {
     return if (hrs > 0) String.format("%02d:%02d:%02d", hrs, mins, secs)
     else String.format("%02d:%02d", mins, secs)
 }
+
