@@ -1299,7 +1299,10 @@ class CallSessionCoordinator(
     ) {
         scope.launch {
             val cur = _callState.value
-            if (cur.phase != CallPhase.CONNECTED && cur.phase != CallPhase.CONNECTING) return@launch
+            if (cur.phase != CallPhase.CONNECTED &&
+                cur.phase != CallPhase.CONNECTING &&
+                cur.phase != CallPhase.RECONNECTING
+            ) return@launch
             val settings = repository.settingsFlow.first()
             isStartingScreenShare = true
             try {
@@ -1346,10 +1349,21 @@ class CallSessionCoordinator(
                         )
                     }
                     pushTelemetryOnce()
+                    // Re-sync telemetry briefly after start so peer binds remote screen track reliably
+                    scope.launch {
+                        delay(600L)
+                        if (_callState.value.isLocalScreenSharing) {
+                            pushTelemetryOnce()
+                        }
+                    }
                     _events.tryEmit("Screen sharing started (${settings.screenShareResolution.label} • ${settings.screenShareFps.label})")
                 } else {
                     isStartingScreenShare = false
                     syncOngoingNotification(includeMediaProjection = false)
+                    val errDetail = webRtcEngine.lastScreenShareError
+                    if (!errDetail.isNullOrBlank()) {
+                        AppDiagnosticsLogger.logError("ScreenShare", "Failed to start screen share: $errDetail")
+                    }
                     _events.tryEmit("Could not start screen sharing — please allow screen capture and retry")
                 }
             } finally {
@@ -1841,6 +1855,12 @@ class CallSessionCoordinator(
      * displays an alert if the receiver is an Admin (non-admins never see anything).
      */
     fun notifyLocalSystemCapture(captureType: String) {
+        // Don't treat our own intentional in-call Screen Share virtual display as external screen recording
+        if ((captureType == "SCREEN_RECORDING" || captureType == "SCREEN_RECORDING_STOPPED") &&
+            (isStartingScreenShare || _callState.value.isLocalScreenSharing)
+        ) {
+            return
+        }
         when (captureType) {
             "SCREEN_RECORDING" -> isLocalSystemScreenRecording = true
             "SCREEN_RECORDING_STOPPED" -> isLocalSystemScreenRecording = false

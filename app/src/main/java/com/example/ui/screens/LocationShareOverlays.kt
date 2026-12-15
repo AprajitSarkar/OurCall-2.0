@@ -1,8 +1,15 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import android.view.Gravity
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,16 +17,25 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -67,12 +84,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.example.data.local.ChatMessageEntity
 import com.example.location.DeviceLocationFix
 import com.example.location.LocationGeoUtils
@@ -94,6 +118,7 @@ import kotlinx.coroutines.delay
  * - Live Location with 15m, 1h, 8h, ALWAYS (until stopped), and Custom hours/minutes
  * - One-time Current Location pin
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LocationPickerDialog(
     peerUsername: String,
@@ -148,14 +173,25 @@ fun LocationPickerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        ConfigureFullScreenLocationDialogWindow()
+        val topSafeInsets = WindowInsets.statusBars
+            .union(WindowInsets.displayCutout)
+            .only(WindowInsetsSides.Top)
+        val horizontalSafeInsets = WindowInsets.displayCutout
+            .union(WindowInsets.navigationBarsIgnoringVisibility)
+            .only(WindowInsetsSides.Horizontal)
+        val bottomSafeInsets = WindowInsets.navigationBars
+            .union(WindowInsets.navigationBarsIgnoringVisibility)
+            .union(WindowInsets.ime)
+            .only(WindowInsetsSides.Bottom)
+        val fallbackBottomNavDp = rememberFallbackBottomNavDp(bottomSafeInsets)
+
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .imePadding()
+                modifier = Modifier.fillMaxSize()
             ) {
                 // Top Bar
                 Surface(
@@ -165,7 +201,8 @@ fun LocationPickerDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .statusBarsPadding()
+                            .windowInsetsPadding(topSafeInsets)
+                            .windowInsetsPadding(horizontalSafeInsets)
                             .padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -345,7 +382,7 @@ fun LocationPickerDialog(
                     }
                 }
 
-                // Anchored Bottom Action Card — Instant & Always Visible (Send Button Always Accessible!)
+                // Anchored Bottom Action Card — Instant & Always Visible (Send Button Always Above System Bar!)
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     tonalElevation = 4.dp,
@@ -355,8 +392,14 @@ fun LocationPickerDialog(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .windowInsetsPadding(bottomSafeInsets)
+                            .windowInsetsPadding(horizontalSafeInsets)
+                            .padding(
+                                start = 14.dp,
+                                end = 14.dp,
+                                top = 12.dp,
+                                bottom = 16.dp + fallbackBottomNavDp
+                            ),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // Mode Switcher: Live Location vs One-Time Pin
@@ -576,6 +619,7 @@ fun LocationPickerDialog(
                                     disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
                                 ),
                                 modifier = Modifier
+                                    .heightIn(min = 48.dp)
                                     .testTag("confirm_start_live_location_btn")
                             ) {
                                 Icon(
@@ -644,6 +688,7 @@ private fun CompactDurationStepper(
 /**
  * Full-screen silky-smooth Live Location & Multi-Layer Map Viewer (2x–21.5x zoom).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LiveLocationFullScreenDialog(
     message: ChatMessageEntity,
@@ -722,6 +767,19 @@ fun LiveLocationFullScreenDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        ConfigureFullScreenLocationDialogWindow()
+        val topSafeInsets = WindowInsets.statusBars
+            .union(WindowInsets.displayCutout)
+            .only(WindowInsetsSides.Top)
+        val horizontalSafeInsets = WindowInsets.displayCutout
+            .union(WindowInsets.navigationBarsIgnoringVisibility)
+            .only(WindowInsetsSides.Horizontal)
+        val bottomSafeInsets = WindowInsets.navigationBars
+            .union(WindowInsets.navigationBarsIgnoringVisibility)
+            .union(WindowInsets.ime)
+            .only(WindowInsetsSides.Bottom)
+        val fallbackBottomNavDp = rememberFallbackBottomNavDp(bottomSafeInsets)
+
         Box(modifier = Modifier.fillMaxSize()) {
             FreeSlippyMap(
                 centerLatitude = camLat,
@@ -744,7 +802,8 @@ fun LiveLocationFullScreenDialog(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .statusBarsPadding()
+                    .windowInsetsPadding(topSafeInsets)
+                    .windowInsetsPadding(horizontalSafeInsets)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -861,8 +920,14 @@ fun LiveLocationFullScreenDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                        .windowInsetsPadding(bottomSafeInsets)
+                        .windowInsetsPadding(horizontalSafeInsets)
+                        .padding(
+                            start = 18.dp,
+                            end = 18.dp,
+                            top = 16.dp,
+                            bottom = 18.dp + fallbackBottomNavDp
+                        ),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
@@ -1083,3 +1148,76 @@ private fun MapRoundControlButton(
         }
     }
 }
+
+/**
+ * Aligns full-screen Compose Dialog windows exactly with MainActivity's edge-to-edge cutout window
+ * so Android 14/15/16 never offsets the dialog downward and pushes bottom action buttons off-screen.
+ */
+@Composable
+private fun ConfigureFullScreenLocationDialogWindow() {
+    val view = LocalView.current
+    SideEffect {
+        val win = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        win.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+        win.setDimAmount(0f)
+        win.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT
+        )
+        win.setGravity(Gravity.FILL)
+        WindowCompat.setDecorFitsSystemWindows(win, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = win.attributes
+            val desiredCutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (lp.layoutInDisplayCutoutMode != desiredCutout) {
+                lp.layoutInDisplayCutoutMode = desiredCutout
+                win.attributes = lp
+            }
+        }
+        @Suppress("DEPRECATION")
+        win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        win.decorView.post {
+            runCatching {
+                val controller = WindowCompat.getInsetsController(win, win.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            }
+        }
+    }
+}
+
+/**
+ * Fallback bottom navigation-bar padding when an OEM DialogWindow fails to dispatch
+ * WindowInsets.navigationBars (returns 0px despite a visible bottom navigation bar).
+ */
+@Composable
+private fun rememberFallbackBottomNavDp(dialogBottomInsets: WindowInsets): Dp {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val dialogBottomPx = dialogBottomInsets.getBottom(density)
+    if (dialogBottomPx > 0) return 0.dp
+    val activityNavBottomPx = remember(context) {
+        val activity = context.findHostActivity()
+        val rootInsets = activity?.window?.decorView?.rootWindowInsets
+        if (rootInsets != null) {
+            WindowInsetsCompat.toWindowInsetsCompat(rootInsets)
+                .getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+                .bottom
+        } else {
+            0
+        }
+    }
+    return with(density) { activityNavBottomPx.toDp() }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
+

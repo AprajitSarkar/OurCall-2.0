@@ -139,6 +139,8 @@ class WebRtcCallEngine(private val context: Context) {
 
     private var screenVideoSource: VideoSource? = null
     private var screenVideoTrack: VideoTrack? = null
+    private var placeholderScreenSource: VideoSource? = null
+    private var placeholderScreenTrack: VideoTrack? = null
     private var screenCapturer: SafeScreenCapturer? = null
     private var screenTextureHelper: SurfaceTextureHelper? = null
     @Volatile
@@ -148,6 +150,7 @@ class WebRtcCallEngine(private val context: Context) {
     private var cameraSender: RtpSender? = null
     private var screenSender: RtpSender? = null
     private var usingLegacySingleSenderForScreen = false
+    private var currentIsVideoCall = true
 
     private val localCameraSinks = CopyOnWriteArraySet<VideoSink>()
     private val remoteCameraSinks = CopyOnWriteArraySet<VideoSink>()
@@ -294,6 +297,7 @@ class WebRtcCallEngine(private val context: Context) {
         val token = sessionSeq.incrementAndGet()
         ensureFactory(noiseSuppression)
         expectedPeerDtlsFingerprint = pinnedPeerDtlsFingerprint?.takeIf { it.isNotBlank() }
+        currentIsVideoCall = isVideoCall
         currentCameraResolution = cameraResolution
         currentCameraFps = cameraFps
         currentAdaptiveBitrate = adaptiveBitrate
@@ -419,6 +423,10 @@ class WebRtcCallEngine(private val context: Context) {
         val audioSender = pc.addTrack(aTrack, listOf("ourcall_stream"))
         configureHighPriorityAudioEncoding(audioSender)
 
+        // Pre-create an idle (0-CPU, 0-bandwidth) placeholder screen VideoTrack so BOTH Initiator
+        // and Answerer negotiate a full bidirectional SEND_RECV screen transceiver with a real SSRC.
+        val idleScreenSlotTrack = createPlaceholderScreenTrack(token)
+
         if (isVideoCall) {
             prepareCameraVideoTrack(cameraResolution, cameraFps, token)
             if (isInitiator) {
@@ -434,7 +442,11 @@ class WebRtcCallEngine(private val context: Context) {
                     RtpTransceiver.RtpTransceiverDirection.SEND_RECV,
                     listOf("ourcall_screen")
                 )
-                val screenTransceiver = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, screenInit)
+                val screenTransceiver = if (idleScreenSlotTrack != null) {
+                    pc.addTransceiver(idleScreenSlotTrack, screenInit)
+                } else {
+                    pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, screenInit)
+                }
                 screenSender = screenTransceiver?.sender
             }
         } else if (isInitiator) {
@@ -443,7 +455,11 @@ class WebRtcCallEngine(private val context: Context) {
                 RtpTransceiver.RtpTransceiverDirection.SEND_RECV,
                 listOf("ourcall_screen")
             )
-            val screenTransceiver = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, screenInit)
+            val screenTransceiver = if (idleScreenSlotTrack != null) {
+                pc.addTransceiver(idleScreenSlotTrack, screenInit)
+            } else {
+                pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, screenInit)
+            }
             screenSender = screenTransceiver?.sender
         }
 
@@ -467,6 +483,21 @@ class WebRtcCallEngine(private val context: Context) {
         try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
     }
 
+    private fun createPlaceholderScreenTrack(token: Int): VideoTrack? {
+        val f = factory ?: return null
+        return try {
+            val src = f.createVideoSource(true)
+            val trk = f.createVideoTrack("ourcall_screen_slot_$token", src)
+            trk.setEnabled(false)
+            placeholderScreenSource = src
+            placeholderScreenTrack = trk
+            trk
+        } catch (e: Exception) {
+            Log.w(TAG, "Placeholder screen track creation warning: ${e.message}")
+            null
+        }
+    }
+
     private fun bindRemoteVideoTrack(track: VideoTrack, transceiver: RtpTransceiver?) {
         val pc = peerConnection
         val videoTransceivers = pc?.transceivers?.filter {
@@ -478,10 +509,13 @@ class WebRtcCallEngine(private val context: Context) {
             -1
         }
 
-        val isSecondVideoSlot = videoIndex >= 1 ||
+        // In audio calls there is only 1 video transceiver dedicated to screen sharing (index 0).
+        // In video calls, transceiver 0 is remote camera and transceiver 1+ is remote screen share.
+        val isScreenSlot = !currentIsVideoCall ||
+            videoIndex >= 1 ||
             (remoteCameraVideoTrack != null && remoteCameraVideoTrack?.id() != track.id())
 
-        if (!isSecondVideoSlot) {
+        if (!isScreenSlot) {
             if (remoteCameraVideoTrack?.id() == track.id()) return
             remoteCameraVideoTrack?.let { old ->
                 remoteCameraSinks.forEach { sink ->
@@ -495,7 +529,10 @@ class WebRtcCallEngine(private val context: Context) {
             }
             _hasRemoteVideo.value = true
         } else {
-            if (remoteScreenVideoTrack?.id() == track.id()) return
+            if (remoteScreenVideoTrack?.id() == track.id()) {
+                track.setEnabled(true)
+                return
+            }
             remoteScreenVideoTrack?.let { old ->
                 try { old.removeSink(remoteScreenFrameWatcher) } catch (_: Exception) {}
                 remoteScreenSinks.forEach { sink ->
@@ -511,8 +548,26 @@ class WebRtcCallEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Ensures remote camera & screen receiver tracks are bound directly from Unified-Plan
+     * transceivers even if an onTrack callback was skipped or fired before track readiness.
+     */
+    private fun ensureRemoteVideoTracksBound() {
+        val pc = peerConnection ?: return
+        val videoTransceivers = pc.transceivers.filter {
+            it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
+        }
+        videoTransceivers.forEach { tx ->
+            val track = tx.receiver?.track() as? VideoTrack ?: return@forEach
+            bindRemoteVideoTrack(track, tx)
+        }
+    }
+
     fun onRemoteScreenShareStateChanged(isPeerSharing: Boolean) {
-        if (!isPeerSharing) {
+        if (isPeerSharing) {
+            ensureRemoteVideoTracksBound()
+            try { remoteScreenVideoTrack?.setEnabled(true) } catch (_: Exception) {}
+        } else {
             _hasRemoteScreenVideo.value = false
             systemAudioMixer.stopPlayback()
         }
@@ -549,7 +604,7 @@ class WebRtcCallEngine(private val context: Context) {
         val vSource = factory!!.createVideoSource(false)
         cameraVideoSource = vSource
         try {
-            vSource.adaptOutputFormat(profile.width, profile.height, profile.fps)
+            vSource.adaptOutputFormat(profile.width, profile.height, (profile.fps + 2).coerceAtMost(120))
         } catch (_: Exception) {}
         val helper = SurfaceTextureHelper.create("OurCallCam_$token", eglBase.eglBaseContext)
         cameraTextureHelper = helper
@@ -600,7 +655,7 @@ class WebRtcCallEngine(private val context: Context) {
         val camMaxFps = CameraCapabilityHelper.getMaxSupportedCameraFps(context, activeCameraId, profile.width, profile.height)
         lastCameraProfile = profile
         try {
-            cameraVideoSource?.adaptOutputFormat(profile.width, profile.height, profile.fps)
+            cameraVideoSource?.adaptOutputFormat(profile.width, profile.height, (profile.fps + 2).coerceAtMost(120))
             cameraCapturer?.changeCaptureFormat(profile.width, profile.height, profile.fps)
         } catch (_: Exception) {}
         configureHighQualityEncoding(cameraSender, profile, resolution, adaptiveBitrate, fpsOption)
@@ -718,8 +773,25 @@ class WebRtcCallEngine(private val context: Context) {
             screenVideoTrack = sTrack
 
             val dedicatedScreenSender = screenSender
-            if (dedicatedScreenSender != null) {
+            val screenTransceiver = dedicatedScreenSender?.let { s ->
+                pc.transceivers.firstOrNull { it.sender == s }
+            }
+            if (screenTransceiver != null) {
+                try {
+                    screenTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                } catch (_: Exception) {}
+            }
+            val screenTxCanSend = dedicatedScreenSender != null &&
+                (screenTransceiver == null ||
+                    screenTransceiver.currentDirection == null ||
+                    screenTransceiver.currentDirection == RtpTransceiver.RtpTransceiverDirection.SEND_RECV ||
+                    screenTransceiver.currentDirection == RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
+
+            if (screenTxCanSend && dedicatedScreenSender != null) {
                 usingLegacySingleSenderForScreen = false
+                if (dedicatedScreenSender.streams.isNullOrEmpty()) {
+                    try { dedicatedScreenSender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
+                }
                 dedicatedScreenSender.setTrack(sTrack, false)
                 configureHighQualityEncoding(
                     sender = dedicatedScreenSender,
@@ -730,7 +802,7 @@ class WebRtcCallEngine(private val context: Context) {
                     isScreenShare = true
                 )
             } else if (cameraSender != null) {
-                // Backward compatibility fallback for older peers with only 1 video transceiver
+                // Fallback when peer's screen transceiver negotiated recvonly/inactive
                 usingLegacySingleSenderForScreen = true
                 cameraSender?.setTrack(sTrack, false)
                 configureHighQualityEncoding(
@@ -786,7 +858,7 @@ class WebRtcCallEngine(private val context: Context) {
             } catch (_: Exception) {}
             usingLegacySingleSenderForScreen = false
         } else {
-            try { screenSender?.setTrack(null, false) } catch (_: Exception) {}
+            try { screenSender?.setTrack(placeholderScreenTrack, false) } catch (_: Exception) {}
         }
 
         try { screenCapturer?.stopCapture() } catch (_: Exception) {}
@@ -881,28 +953,33 @@ class WebRtcCallEngine(private val context: Context) {
             val shortEdge = minOf(profile.width, profile.height)
             val lockResolution = isScreenShare || resolutionOption != ResolutionOption.AUTO
 
+            // CRITICAL: NEVER use MAINTAIN_RESOLUTION — it instructs WebRTC to slash FPS (down to 1–10 FPS)
+            // whenever bandwidth or CPU fluctuates.
+            // - Explicit resolutions & Screen Share: DISABLED locks BOTH exact resolution AND full smooth FPS
+            //   (hardware encoder adapts quantization instead of dropping resolution or FPS).
+            // - Camera AUTO: MAINTAIN_FRAMERATE keeps FPS silky smooth at all times while allowing gentle scaling.
             params.degradationPreference = if (lockResolution) {
-                RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+                RtpParameters.DegradationPreference.DISABLED
             } else {
-                RtpParameters.DegradationPreference.BALANCED
+                RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             }
 
             val baseMinBitrate = when {
-                shortEdge >= 2160 -> 3_000_000
-                shortEdge >= 1440 -> 2_200_000
-                shortEdge >= 1080 -> 1_600_000
-                shortEdge >= 720 -> 900_000
-                else -> 450_000
+                shortEdge >= 2160 -> 2_500_000
+                shortEdge >= 1440 -> 1_800_000
+                shortEdge >= 1080 -> 1_200_000
+                shortEdge >= 720 -> 750_000
+                else -> 400_000
             }
             val safeMinBitrate = if (!lockResolution) {
-                minOf(baseMinBitrate, 600_000)
+                minOf(baseMinBitrate, 550_000)
             } else {
                 baseMinBitrate
             }
             val targetMaxBitrate = maxOf(profile.maxBitrateBps, safeMinBitrate * 3)
                 .coerceIn(2_000_000, 18_000_000)
             val targetStartBitrate = (safeMinBitrate * 2)
-                .coerceIn(1_800_000, minOf(targetMaxBitrate, 6_500_000))
+                .coerceIn(1_600_000, minOf(targetMaxBitrate, 6_000_000))
 
             params.encodings.forEach { encoding ->
                 encoding.scaleResolutionDownBy = 1.0
@@ -1095,7 +1172,8 @@ class WebRtcCallEngine(private val context: Context) {
         iceGatheringDeferred = CompletableDeferred()
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", isVideoCall.toString()))
+            // Always allow receiving video so screen sharing works even in voice-only calls
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
         }
         val rawOffer = createSdpSuspend { observer -> pc.createOffer(observer, constraints) } ?: return null
         val patchedOffer = SessionDescription(rawOffer.type, patchHighBitrateSdp(rawOffer.description))
@@ -1128,7 +1206,10 @@ class WebRtcCallEngine(private val context: Context) {
         val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
         if (!setRemoteDescriptionSuspend(pc, remoteDesc)) return null
 
-        // Bind local camera & screen senders to the exact matching Unified-Plan video transceivers from Offer
+        // Bind local camera & screen senders to the exact matching Unified-Plan video transceivers from Offer.
+        // Attaching the disabled placeholder track + stream IDs to the screen transceiver guarantees the Answer
+        // negotiates a true SEND_RECV m-line with an SSRC so the Answerer can screen-share immediately!
+        val idleScreenSlotTrack = placeholderScreenTrack ?: createPlaceholderScreenTrack(sessionSeq.get())
         val videoTransceivers = pc.transceivers.filter {
             it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
         }
@@ -1136,6 +1217,7 @@ class WebRtcCallEngine(private val context: Context) {
             if (videoTransceivers.isNotEmpty()) {
                 val camTransceiver = videoTransceivers[0]
                 camTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                try { camTransceiver.sender.streams = listOf("ourcall_camera") } catch (_: Exception) {}
                 camTransceiver.sender.setTrack(cameraVideoTrack, false)
                 cameraSender = camTransceiver.sender
                 lastCameraProfile?.let { prof ->
@@ -1151,18 +1233,28 @@ class WebRtcCallEngine(private val context: Context) {
             if (videoTransceivers.size >= 2) {
                 val scrTransceiver = videoTransceivers[1]
                 scrTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                try { scrTransceiver.sender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
+                if (idleScreenSlotTrack != null) {
+                    scrTransceiver.sender.setTrack(idleScreenSlotTrack, false)
+                }
                 screenSender = scrTransceiver.sender
             }
         } else if (videoTransceivers.isNotEmpty()) {
             val scrTransceiver = videoTransceivers.last()
             scrTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+            try { scrTransceiver.sender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
+            if (idleScreenSlotTrack != null) {
+                scrTransceiver.sender.setTrack(idleScreenSlotTrack, false)
+            }
             screenSender = scrTransceiver.sender
         }
+
+        ensureRemoteVideoTracksBound()
 
         iceGatheringDeferred = CompletableDeferred()
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", isVideoCall.toString()))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
         }
         val rawAnswer = createSdpSuspend { observer -> pc.createAnswer(observer, constraints) } ?: return null
         val patchedAnswer = SessionDescription(rawAnswer.type, patchHighBitrateSdp(rawAnswer.description))
@@ -1186,10 +1278,14 @@ class WebRtcCallEngine(private val context: Context) {
             return false
         }
         remoteDtlsFingerprint = actualFp
-        return setRemoteDescriptionSuspend(
+        val ok = setRemoteDescriptionSuspend(
             pc,
             SessionDescription(SessionDescription.Type.ANSWER, remoteAnswerSdp)
         )
+        if (ok) {
+            ensureRemoteVideoTracksBound()
+        }
+        return ok
     }
 
     fun addRemoteIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) {
@@ -1250,7 +1346,11 @@ class WebRtcCallEngine(private val context: Context) {
                         context, activeCameraId, lockedProfile.width, lockedProfile.height
                     )
                     lastCameraProfile = lockedProfile
-                    cameraVideoSource?.adaptOutputFormat(lockedProfile.width, lockedProfile.height, lockedProfile.fps)
+                    cameraVideoSource?.adaptOutputFormat(
+                        lockedProfile.width,
+                        lockedProfile.height,
+                        (lockedProfile.fps + 2).coerceAtMost(120)
+                    )
                     cameraCapturer?.changeCaptureFormat(lockedProfile.width, lockedProfile.height, lockedProfile.fps)
                     configureHighQualityEncoding(
                         cameraSender,
@@ -1836,10 +1936,11 @@ class WebRtcCallEngine(private val context: Context) {
                         }
                         if (outFps > 0) lastValidOutFps = outFps else if (lastValidOutFps > 0) outFps = lastValidOutFps
 
-                        // Auto-recover immediately if outbound camera encoder ever stalls near 1-6 FPS
+                        // Auto-recover immediately if outbound camera encoder ever stalls below 12 FPS
                         val camActive = (cameraVideoTrack?.enabled() == true) && !_isScreenSharing.value
                         val activeProf = lastCameraProfile
-                        if (camActive && activeProf != null && outFps in 1..6) {
+                        val lowFpsThreshold = if ((activeProf?.fps ?: 30) >= 24) 12 else 6
+                        if (camActive && activeProf != null && outFps in 1..lowFpsThreshold) {
                             lowFpsStreak++
                             if (lowFpsStreak >= 2 && (nowMs - lastFpsRecoveryMs) > 6_000L) {
                                 lowFpsStreak = 0
@@ -1849,15 +1950,19 @@ class WebRtcCallEngine(private val context: Context) {
                                     cameraSender,
                                     activeProf,
                                     currentCameraResolution,
-                                    true,
+                                    currentAdaptiveBitrate,
                                     currentCameraFps
                                 )
                                 try {
-                                    cameraVideoSource?.adaptOutputFormat(activeProf.width, activeProf.height, activeProf.fps)
+                                    cameraVideoSource?.adaptOutputFormat(
+                                        activeProf.width,
+                                        activeProf.height,
+                                        (activeProf.fps + 2).coerceAtMost(120)
+                                    )
                                 } catch (_: Exception) {}
                                 applyFpsRangeToActiveCamera2Session(activeProf.fps, activeProf.width, activeProf.height)
                             }
-                        } else if (outFps > 10) {
+                        } else if (outFps > lowFpsThreshold + 4) {
                             lowFpsStreak = 0
                         }
 
@@ -1970,6 +2075,10 @@ class WebRtcCallEngine(private val context: Context) {
         screenVideoTrack = null
         try { screenVideoSource?.dispose() } catch (_: Exception) {}
         screenVideoSource = null
+        try { placeholderScreenTrack?.dispose() } catch (_: Exception) {}
+        placeholderScreenTrack = null
+        try { placeholderScreenSource?.dispose() } catch (_: Exception) {}
+        placeholderScreenSource = null
         try { screenTextureHelper?.dispose() } catch (_: Exception) {}
         screenTextureHelper = null
 

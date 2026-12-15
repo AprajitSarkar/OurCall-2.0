@@ -306,6 +306,7 @@ fun ActiveCallScreen(
     var isCapturingScreenshot by remember { mutableStateOf(false) }
     var silentDraftText by remember(callState.callId) { mutableStateOf("") }
     var isSilentAttachMenuOpen by remember(callState.callId) { mutableStateOf(false) }
+    var isPickingSilentMedia by remember(callState.callId) { mutableStateOf(false) }
     var showInCallLocationPicker by remember(callState.callId) { mutableStateOf(false) }
     var viewingInCallLocationMessageId by remember(callState.callId) { mutableStateOf<String?>(null) }
 
@@ -316,6 +317,7 @@ fun ActiveCallScreen(
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        isPickingSilentMedia = false
         val granted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
@@ -329,6 +331,7 @@ fun ActiveCallScreen(
         if (granted) {
             showInCallLocationPicker = true
         } else {
+            isPickingSilentMedia = true
             locationPermissionLauncher.launch(
                 arrayOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
@@ -437,15 +440,19 @@ fun ActiveCallScreen(
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        isPickingSilentMedia = false
         if (uri != null) onShareInCallMedia(uri, InCallMediaKind.IMAGE, shareViewOnce, shareTimerSeconds)
     }
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        isPickingSilentMedia = false
         if (uri != null) onShareInCallMedia(uri, InCallMediaKind.VIDEO, shareViewOnce, shareTimerSeconds)
     }
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        isPickingSilentMedia = false
         if (uri != null) onShareInCallMedia(uri, InCallMediaKind.AUDIO, shareViewOnce, shareTimerSeconds)
     }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        isPickingSilentMedia = false
         if (uri != null) onShareInCallMedia(uri, InCallMediaKind.FILE, shareViewOnce, shareTimerSeconds)
     }
 
@@ -468,14 +475,27 @@ fun ActiveCallScreen(
     var silentDisableGraceActive by remember(callState.callId) { mutableStateOf(false) }
     var prevSilentModeEnabled by remember(callState.callId) { mutableStateOf(callState.isSilentModeEnabled) }
     val hasSilentChatFeature = callState.isSilentModeEnabled || silentDisableGraceActive
-    val canAutoHideHud = (isVideoActive && callState.hasRemoteVideo || hasSilentChatFeature) &&
-        !callState.isLocalScreenSharing &&
-        callState.phase == CallPhase.CONNECTED &&
-        !showAudioSheet && !isControlsSheetOpen && !showShareSheet && !showTextShareDialog &&
-        !showSafetyDialog && !showInCallLocationPicker && viewingInCallLocationMessageId == null &&
-        !isSilentAttachMenuOpen && dockMorphMode == DockMorphMode.NONE
 
-    val hudVisible = uiLayer == CallUiLayer.HUD || !canAutoHideHud
+    // Separate Layer-1 HUD modals from Layer-3 Silent Chat attach/location/clipboard modals so opening
+    // Silent Chat tools NEVER kicks the screen back to default call controls!
+    val canUseLayeredUi = (isVideoActive && callState.hasRemoteVideo || hasSilentChatFeature) &&
+        !callState.isLocalScreenSharing &&
+        callState.phase == CallPhase.CONNECTED
+
+    val hasHudModalOpen = showAudioSheet || isControlsSheetOpen || showShareSheet ||
+        showSafetyDialog || dockMorphMode != DockMorphMode.NONE
+
+    val hasSilentModalOpen = isSilentAttachMenuOpen ||
+        showInCallLocationPicker ||
+        viewingInCallLocationMessageId != null ||
+        isPickingSilentMedia ||
+        (showTextShareDialog && uiLayer == CallUiLayer.SILENT_CHAT)
+
+    val canAutoHideHud = canUseLayeredUi &&
+        !hasHudModalOpen &&
+        !(showTextShareDialog && uiLayer == CallUiLayer.HUD)
+
+    val hudVisible = !canUseLayeredUi || hasHudModalOpen || uiLayer == CallUiLayer.HUD
 
     // Layer 3: Sync Silent Mode enable/disable for both users with 5s auto-hide / tap-to-hide delay on disable
     LaunchedEffect(callState.isSilentModeEnabled) {
@@ -507,7 +527,7 @@ fun ActiveCallScreen(
     // Incoming silent message pops up Layer 3 for 5 seconds
     LaunchedEffect(callState.incomingSilentMessageTick) {
         if (callState.incomingSilentMessageTick > 0 && callState.phase == CallPhase.CONNECTED) {
-            if (!showAudioSheet && !isControlsSheetOpen && !showShareSheet && !showTextShareDialog && !showSafetyDialog) {
+            if (!hasHudModalOpen && !showTextShareDialog) {
                 silentDisableGraceActive = false
                 uiLayer = CallUiLayer.SILENT_CHAT
                 silentChatInteractionTick++
@@ -516,23 +536,32 @@ fun ActiveCallScreen(
     }
 
     // Layer 1 (HUD) auto-hide to Layer 2 (CLEAN) after 5s
-    LaunchedEffect(canAutoHideHud, uiLayer, hudInteractionTick) {
-        if (!canAutoHideHud) {
+    LaunchedEffect(canUseLayeredUi, hasHudModalOpen, uiLayer, hudInteractionTick, showTextShareDialog) {
+        if (!canUseLayeredUi || hasHudModalOpen) {
             uiLayer = CallUiLayer.HUD
-        } else if (uiLayer == CallUiLayer.HUD) {
+        } else if (uiLayer == CallUiLayer.HUD && !showTextShareDialog) {
             delay(5_000L)
             uiLayer = CallUiLayer.CLEAN
         }
     }
 
-    // Layer 3 (SILENT_CHAT) auto-hide to Layer 2 (CLEAN) after 5s (during disable grace, always auto-hides after 5s)
-    LaunchedEffect(canAutoHideHud, uiLayer, silentChatInteractionTick, isImeOpen, silentDraftText, silentDisableGraceActive) {
-        if (canAutoHideHud && uiLayer == CallUiLayer.SILENT_CHAT) {
-            if (silentDisableGraceActive) {
+    // Layer 3 (SILENT_CHAT) auto-hide to Layer 2 (CLEAN) after 5s (paused while attach strip / picker / IME / draft is active)
+    LaunchedEffect(
+        canUseLayeredUi,
+        hasHudModalOpen,
+        hasSilentModalOpen,
+        uiLayer,
+        silentChatInteractionTick,
+        isImeOpen,
+        silentDraftText,
+        silentDisableGraceActive
+    ) {
+        if (canUseLayeredUi && !hasHudModalOpen && uiLayer == CallUiLayer.SILENT_CHAT) {
+            if (silentDisableGraceActive && !hasSilentModalOpen) {
                 delay(5_000L)
                 silentDisableGraceActive = false
                 uiLayer = CallUiLayer.CLEAN
-            } else if (!isImeOpen && silentDraftText.isEmpty()) {
+            } else if (!isImeOpen && silentDraftText.isEmpty() && !hasSilentModalOpen) {
                 delay(5_000L)
                 uiLayer = CallUiLayer.CLEAN
             }
@@ -1669,9 +1698,10 @@ fun ActiveCallScreen(
             }
 
             // 5b. Layer 3: Transparent In-Call Silent Mode Chat (100% clear video, current session messages only, auto-hides every 5s)
-            val showSilentChat = uiLayer == CallUiLayer.SILENT_CHAT &&
+            val showSilentChat = canUseLayeredUi &&
+                !hasHudModalOpen &&
+                uiLayer == CallUiLayer.SILENT_CHAT &&
                 hasSilentChatFeature &&
-                canAutoHideHud &&
                 callState.phase == CallPhase.CONNECTED &&
                 callState.inCallPopupMedia == null
             AnimatedVisibility(
@@ -1707,6 +1737,7 @@ fun ActiveCallScreen(
                         },
                         onPickMedia = { kind ->
                             silentChatInteractionTick++
+                            isPickingSilentMedia = true
                             launchSharePicker(kind)
                         },
                         onOpenLocationMessage = { locMsg ->
