@@ -78,26 +78,66 @@ jobs:
           yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
 
-      - name: Prepare debug signing keystore
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         shell: bash
         run: |
-          if [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-          fi
-          if [ ! -s debug.keystore ]; then
-            rm -f debug.keystore
-            keytool -genkey -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
+          set -euo pipefail
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
+          fi
+
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${STORE_PASSWORD:-}" ]; then
+            echo "Found release signing secrets — configuring signed Release APK build..."
+            printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 -d > /tmp/ourcall-release.jks
+            if [ ! -s /tmp/ourcall-release.jks ]; then
+              echo "::error::Decoded KEYSTORE_BASE64 is empty. Please check the KEYSTORE_BASE64 repository secret."
+              exit 1
+            fi
+
+            EFFECTIVE_KEY_PASS="${KEY_PASSWORD:-$STORE_PASSWORD}"
+            RESOLVED_ALIAS="$(printf '%s' "${KEY_ALIAS:-}" | tr -d '\r\n' | xargs)"
+            if [ -z "${RESOLVED_ALIAS}" ]; then
+              RESOLVED_ALIAS="$(keytool -list -keystore /tmp/ourcall-release.jks -storepass "${STORE_PASSWORD}" 2>/dev/null | grep -i 'PrivateKeyEntry' | head -n 1 | cut -d',' -f1 | tr -d '\r\n ' || true)"
+            fi
+            RESOLVED_ALIAS="${RESOLVED_ALIAS:-androidkey}"
+            echo "Using release keystore alias: ${RESOLVED_ALIAS}"
+
+            # app/build.gradle.kts release signingConfig expects alias 'upload'; rename alias on the temporary copy
+            # (this preserves the exact same private key, X.509 certificate, and SHA-256 signature fingerprint).
+            if [ "${RESOLVED_ALIAS}" != "upload" ]; then
+              keytool -changealias \
+                -keystore /tmp/ourcall-release.jks \
+                -storepass "${STORE_PASSWORD}" \
+                -alias "${RESOLVED_ALIAS}" \
+                -destalias upload \
+                -keypass "${EFFECTIVE_KEY_PASS}"
+            fi
+
+            echo "USE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PATH=/tmp/ourcall-release.jks" >> "$GITHUB_ENV"
+          else
+            echo "Release signing secrets not configured — falling back to debug.keystore..."
+            if [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
+              tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+            fi
+            if [ ! -s debug.keystore ]; then
+              rm -f debug.keystore
+              keytool -genkey -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            echo "USE_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
           fi
 
       - name: Prepare Firebase google-services.json
@@ -123,21 +163,42 @@ jobs:
           echo "Verified app/google-services.json ($(wc -c < app/google-services.json) bytes)"
 
       - name: Build OurCall APK
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.STORE_PASSWORD }}
         shell: bash
         run: |
+          set -euo pipefail
           GRADLE_ARGS="-POURCALL_GITHUB_REPO=${GITHUB_REPOSITORY} -POURCALL_BUILD_NUMBER=${GITHUB_RUN_NUMBER} -POURCALL_BUILD_SHA=${SHORT_SHA}"
+          if [ "${USE_RELEASE_SIGNING:-false}" = "true" ]; then
+            GRADLE_TASK=":app:assembleRelease"
+          else
+            GRADLE_TASK=":app:assembleDebug"
+          fi
+          echo "Running Gradle task ${GRADLE_TASK}..."
           if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x ./gradlew
-            ./gradlew :app:assembleDebug $GRADLE_ARGS --no-daemon --stacktrace
+            ./gradlew ${GRADLE_TASK} ${GRADLE_ARGS} --no-daemon --stacktrace
           else
-            gradle :app:assembleDebug $GRADLE_ARGS --no-daemon --stacktrace
+            gradle ${GRADLE_TASK} ${GRADLE_ARGS} --no-daemon --stacktrace
           fi
 
-      - name: Prepare versioned APK file
+      - name: Prepare and verify signed APK file
         shell: bash
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
+          set -euo pipefail
+          if [ "${USE_RELEASE_SIGNING:-false}" = "true" ]; then
+            cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
+            rm -f /tmp/ourcall-release.jks
+          else
+            cp app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
+          fi
           ls -lh "${APK_NAME}"
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
+          if [ -x "${APKSIGNER}" ]; then
+            "${APKSIGNER}" verify --print-certs "${APK_NAME}"
+          fi
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v7
