@@ -33,6 +33,7 @@ import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.ServerlessInvitePayload
 import com.example.webrtc.VideoTelemetry
 import com.example.webrtc.WebRtcCallEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -311,38 +312,46 @@ class CallSessionCoordinator(
                         )
                     }
                     scope.launch {
-                        val settings = repository.settingsFlow.first()
-                        val lockedCamRes = cur.cameraResolution
-                        val lockedCamFps = cur.cameraFps
-                        hasSyncedRecoveryOverDc = false
-                        remoteDescriptionReadyCallId = null
-                        webRtcEngine.startSession(
-                            isVideoCall = offer.callType == CallType.VIDEO,
-                            cameraResolution = lockedCamRes,
-                            cameraFps = lockedCamFps,
-                            adaptiveBitrate = settings.adaptiveBitrateEnabled,
-                            noiseSuppression = settings.noiseSuppressionEnabled,
-                            isInitiator = false,
-                            pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
-                        )
-                        val isRelay = offer.callerHost == LocalNetworkSignaling.RELAY_HOST || offer.callerPort <= 0
-                        val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
-                            remoteOfferSdp = offer.offerSdp,
-                            waitForFullIce = isRelay,
-                            isVideoCall = offer.callType == CallType.VIDEO
-                        )
-                        if (answerSdp != null) {
-                            flushPendingRemoteIce(offer.callId)
-                            recomputeSafetyCodeWithDtls()
-                            localSignaling.sendCallAnswer(
-                                host = offer.callerHost,
-                                port = offer.callerPort,
-                                callId = offer.callId,
-                                answerSdp = answerSdp,
-                                targetDeviceId = offer.callerDeviceId,
-                                targetPublicKey = offer.callerPublicKeyBase64
+                        try {
+                            val settings = repository.settingsFlow.first()
+                            val lockedCamRes = cur.cameraResolution
+                            val lockedCamFps = cur.cameraFps
+                            hasSyncedRecoveryOverDc = false
+                            remoteDescriptionReadyCallId = null
+                            webRtcEngine.startSession(
+                                isVideoCall = offer.callType == CallType.VIDEO,
+                                cameraResolution = lockedCamRes,
+                                cameraFps = lockedCamFps,
+                                adaptiveBitrate = settings.adaptiveBitrateEnabled,
+                                noiseSuppression = settings.noiseSuppressionEnabled,
+                                isInitiator = false,
+                                pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
                             )
-                            _events.tryEmit("Reconnected with @${offer.callerUsername}")
+                            val isRelay = offer.callerHost == LocalNetworkSignaling.RELAY_HOST || offer.callerPort <= 0
+                            val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
+                                remoteOfferSdp = offer.offerSdp,
+                                waitForFullIce = isRelay,
+                                isVideoCall = offer.callType == CallType.VIDEO
+                            )
+                            if (answerSdp != null) {
+                                flushPendingRemoteIce(offer.callId)
+                                recomputeSafetyCodeWithDtls()
+                                localSignaling.sendCallAnswer(
+                                    host = offer.callerHost,
+                                    port = offer.callerPort,
+                                    callId = offer.callId,
+                                    answerSdp = answerSdp,
+                                    targetDeviceId = offer.callerDeviceId,
+                                    targetPublicKey = offer.callerPublicKeyBase64
+                                )
+                                _events.tryEmit("Reconnected with @${offer.callerUsername}")
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            AppDiagnosticsLogger.logError("Call", "Rejoin call handshake failed", t, "callId=${offer.callId}")
+                            _events.tryEmit("Unable to reconnect call")
+                            finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
                         }
                     }
                     return@collect
@@ -409,14 +418,22 @@ class CallSessionCoordinator(
                 val cur = _callState.value
                 if (cur.callId == callId && (cur.phase == CallPhase.OUTGOING_RINGING || cur.phase == CallPhase.CONNECTING || cur.phase == CallPhase.RECONNECTING)) {
                     _callState.update { it.copy(phase = CallPhase.CONNECTING) }
-                    val ok = webRtcEngine.setRemoteAnswer(answerSdp)
-                    if (ok) {
-                        flushPendingRemoteIce(callId)
-                        recomputeSafetyCodeWithDtls()
-                    } else {
-                        AppDiagnosticsLogger.logError("Call", "DTLS fingerprint mismatch on remote answer", details = "callId=$callId")
-                        _events.tryEmit("Security alert: DTLS fingerprint mismatch. Call aborted.")
-                        endActiveCall()
+                    try {
+                        val ok = webRtcEngine.setRemoteAnswer(answerSdp)
+                        if (ok) {
+                            flushPendingRemoteIce(callId)
+                            recomputeSafetyCodeWithDtls()
+                        } else {
+                            AppDiagnosticsLogger.logError("Call", "DTLS fingerprint mismatch on remote answer", details = "callId=$callId")
+                            _events.tryEmit("Security alert: DTLS fingerprint mismatch. Call aborted.")
+                            endActiveCall()
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        AppDiagnosticsLogger.logError("Call", "Failed applying remote answer", t, "callId=$callId")
+                        _events.tryEmit("Call connection failed. Please try again.")
+                        finalizeCall(CallStatus.MISSED, notifyRemote = true)
                     }
                 }
             }
@@ -654,36 +671,44 @@ class CallSessionCoordinator(
 
             remoteDescriptionReadyCallId = null
             pendingRemoteIceByCall.remove(callId)
-            webRtcEngine.startSession(
-                isVideoCall = callType == CallType.VIDEO,
-                cameraResolution = settings.cameraResolution,
-                cameraFps = settings.cameraFps,
-                adaptiveBitrate = settings.adaptiveBitrateEnabled,
-                noiseSuppression = settings.noiseSuppressionEnabled,
-                isInitiator = true
-            )
+            try {
+                webRtcEngine.startSession(
+                    isVideoCall = callType == CallType.VIDEO,
+                    cameraResolution = settings.cameraResolution,
+                    cameraFps = settings.cameraFps,
+                    adaptiveBitrate = settings.adaptiveBitrateEnabled,
+                    noiseSuppression = settings.noiseSuppressionEnabled,
+                    isInitiator = true
+                )
 
-            val offerSdp = webRtcEngine.createOffer(
-                waitForFullIce = true,
-                isVideoCall = callType == CallType.VIDEO
-            )
-            if (offerSdp == null) {
-                _events.tryEmit("Unable to initialize encrypted WebRTC session")
+                val offerSdp = webRtcEngine.createOffer(
+                    waitForFullIce = true,
+                    isVideoCall = callType == CallType.VIDEO
+                )
+                if (offerSdp == null) {
+                    _events.tryEmit("Unable to initialize encrypted WebRTC session")
+                    finalizeCall(CallStatus.MISSED, notifyRemote = false)
+                    return@launch
+                }
+
+                localSignaling.sendCallOffer(
+                    host = targetHost,
+                    port = targetPort,
+                    callId = callId,
+                    callType = callType,
+                    offerSdp = offerSdp,
+                    targetDeviceId = friend.friendDeviceId,
+                    targetPublicKey = friend.publicKeyBase64,
+                    isRejoin = false
+                )
+                syncOngoingNotification()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppDiagnosticsLogger.logError("Call", "Failed starting outgoing call", t, "callId=$callId")
+                _events.tryEmit("Unable to start call. Please try again.")
                 finalizeCall(CallStatus.MISSED, notifyRemote = false)
-                return@launch
             }
-
-            localSignaling.sendCallOffer(
-                host = targetHost,
-                port = targetPort,
-                callId = callId,
-                callType = callType,
-                offerSdp = offerSdp,
-                targetDeviceId = friend.friendDeviceId,
-                targetPublicKey = friend.publicKeyBase64,
-                isRejoin = false
-            )
-            syncOngoingNotification()
         }
     }
 
@@ -742,32 +767,40 @@ class CallSessionCoordinator(
             )
 
             remoteDescriptionReadyCallId = null
-            webRtcEngine.startSession(
-                isVideoCall = snapshot.callType == CallType.VIDEO,
-                cameraResolution = settings.cameraResolution,
-                cameraFps = settings.cameraFps,
-                adaptiveBitrate = settings.adaptiveBitrateEnabled,
-                noiseSuppression = settings.noiseSuppressionEnabled,
-                isInitiator = true
-            )
-            val offerSdp = webRtcEngine.createOffer(waitForFullIce = true, isVideoCall = snapshot.callType == CallType.VIDEO)
-            if (offerSdp == null) {
-                AppDiagnosticsLogger.logError("Call", "Failed to create rejoin WebRTC offer")
+            try {
+                webRtcEngine.startSession(
+                    isVideoCall = snapshot.callType == CallType.VIDEO,
+                    cameraResolution = settings.cameraResolution,
+                    cameraFps = settings.cameraFps,
+                    adaptiveBitrate = settings.adaptiveBitrateEnabled,
+                    noiseSuppression = settings.noiseSuppressionEnabled,
+                    isInitiator = true
+                )
+                val offerSdp = webRtcEngine.createOffer(waitForFullIce = true, isVideoCall = snapshot.callType == CallType.VIDEO)
+                if (offerSdp == null) {
+                    AppDiagnosticsLogger.logError("Call", "Failed to create rejoin WebRTC offer")
+                    finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
+                    return@launch
+                }
+                localSignaling.sendCallOffer(
+                    host = targetHost,
+                    port = targetPort,
+                    callId = snapshot.callId,
+                    callType = snapshot.callType,
+                    offerSdp = offerSdp,
+                    targetDeviceId = snapshot.peerDeviceId,
+                    targetPublicKey = peerPub,
+                    isRejoin = true
+                )
+                syncOngoingNotification()
+                beginReconnectGraceWindow(initialSeconds = 30, sendInitialOffer = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppDiagnosticsLogger.logError("Call", "Failed rejoining recovered call", t, "callId=${snapshot.callId}")
+                _events.tryEmit("Unable to rejoin call")
                 finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
-                return@launch
             }
-            localSignaling.sendCallOffer(
-                host = targetHost,
-                port = targetPort,
-                callId = snapshot.callId,
-                callType = snapshot.callType,
-                offerSdp = offerSdp,
-                targetDeviceId = snapshot.peerDeviceId,
-                targetPublicKey = peerPub,
-                isRejoin = true
-            )
-            syncOngoingNotification()
-            beginReconnectGraceWindow(initialSeconds = 30, sendInitialOffer = false)
         }
     }
 
@@ -803,45 +836,53 @@ class CallSessionCoordinator(
         CallNotificationManager.cancelIncomingNotification(context)
 
         scope.launch {
-            val settings = repository.settingsFlow.first()
-            hasSyncedRecoveryOverDc = false
-            remoteDescriptionReadyCallId = null
-            audioRouteManager.startForCall(
-                defaultToSpeaker = offer.callType == CallType.VIDEO,
-                preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
-            )
+            try {
+                val settings = repository.settingsFlow.first()
+                hasSyncedRecoveryOverDc = false
+                remoteDescriptionReadyCallId = null
+                audioRouteManager.startForCall(
+                    defaultToSpeaker = offer.callType == CallType.VIDEO,
+                    preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
+                )
 
-            _callState.update { it.copy(phase = CallPhase.CONNECTING) }
-            webRtcEngine.startSession(
-                isVideoCall = offer.callType == CallType.VIDEO,
-                cameraResolution = settings.cameraResolution,
-                cameraFps = settings.cameraFps,
-                adaptiveBitrate = settings.adaptiveBitrateEnabled,
-                noiseSuppression = settings.noiseSuppressionEnabled,
-                isInitiator = false,
-                pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
-            )
-            val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
-                remoteOfferSdp = offer.offerSdp,
-                waitForFullIce = true,
-                isVideoCall = offer.callType == CallType.VIDEO
-            )
-            if (answerSdp == null) {
-                _events.tryEmit("Call handshake verification failed")
+                _callState.update { it.copy(phase = CallPhase.CONNECTING) }
+                webRtcEngine.startSession(
+                    isVideoCall = offer.callType == CallType.VIDEO,
+                    cameraResolution = settings.cameraResolution,
+                    cameraFps = settings.cameraFps,
+                    adaptiveBitrate = settings.adaptiveBitrateEnabled,
+                    noiseSuppression = settings.noiseSuppressionEnabled,
+                    isInitiator = false,
+                    pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
+                )
+                val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
+                    remoteOfferSdp = offer.offerSdp,
+                    waitForFullIce = true,
+                    isVideoCall = offer.callType == CallType.VIDEO
+                )
+                if (answerSdp == null) {
+                    _events.tryEmit("Call handshake verification failed")
+                    finalizeCall(CallStatus.DECLINED, notifyRemote = true)
+                    return@launch
+                }
+                flushPendingRemoteIce(offer.callId)
+                recomputeSafetyCodeWithDtls()
+                localSignaling.sendCallAnswer(
+                    host = offer.callerHost,
+                    port = offer.callerPort,
+                    callId = offer.callId,
+                    answerSdp = answerSdp,
+                    targetDeviceId = offer.callerDeviceId,
+                    targetPublicKey = offer.callerPublicKeyBase64
+                )
+                syncOngoingNotification()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppDiagnosticsLogger.logError("Call", "Failed accepting incoming call", t, "callId=${offer.callId}")
+                _events.tryEmit("Unable to join call. Please try again.")
                 finalizeCall(CallStatus.DECLINED, notifyRemote = true)
-                return@launch
             }
-            flushPendingRemoteIce(offer.callId)
-            recomputeSafetyCodeWithDtls()
-            localSignaling.sendCallAnswer(
-                host = offer.callerHost,
-                port = offer.callerPort,
-                callId = offer.callId,
-                answerSdp = answerSdp,
-                targetDeviceId = offer.callerDeviceId,
-                targetPublicKey = offer.callerPublicKeyBase64
-            )
-            syncOngoingNotification()
         }
     }
 

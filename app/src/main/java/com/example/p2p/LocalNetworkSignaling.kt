@@ -430,6 +430,7 @@ class LocalNetworkSignaling(
                     pairCode = _myPairCode.value
                 )
             }
+            runCatching { internetRelay.ensureOnlineNow() }
             runCatching {
                 internetRelay.publishPairCode(
                     pairCode = _myPairCode.value,

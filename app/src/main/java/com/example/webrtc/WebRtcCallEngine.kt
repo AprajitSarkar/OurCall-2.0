@@ -147,6 +147,10 @@ class WebRtcCallEngine(private val context: Context) {
     var lastScreenShareError: String? = null
         private set
 
+    private var cameraTransceiver: RtpTransceiver? = null
+    private var screenTransceiver: RtpTransceiver? = null
+    private var cameraTransceiverMid: String? = null
+    private var screenTransceiverMid: String? = null
     private var cameraSender: RtpSender? = null
     private var screenSender: RtpSender? = null
     private var usingLegacySingleSenderForScreen = false
@@ -368,7 +372,7 @@ class WebRtcCallEngine(private val context: Context) {
 
             override fun onTrack(transceiver: RtpTransceiver?) {
                 if (sessionSeq.get() != token) return
-                val track = transceiver?.receiver?.track()
+                val track = try { transceiver?.receiver?.track() } catch (_: Exception) { null }
                 when (track) {
                     is VideoTrack -> bindRemoteVideoTrack(track, transceiver)
                     is AudioTrack -> bindRemoteAudioTrack(track)
@@ -377,12 +381,9 @@ class WebRtcCallEngine(private val context: Context) {
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
                 if (sessionSeq.get() != token) return
-                val track = receiver?.track()
+                val track = try { receiver?.track() } catch (_: Exception) { null }
                 when (track) {
-                    is VideoTrack -> {
-                        val matching = peerConnection?.transceivers?.firstOrNull { it.receiver == receiver }
-                        bindRemoteVideoTrack(track, matching)
-                    }
+                    is VideoTrack -> bindRemoteVideoTrack(track, transceiver = null)
                     is AudioTrack -> bindRemoteAudioTrack(track)
                 }
             }
@@ -431,7 +432,17 @@ class WebRtcCallEngine(private val context: Context) {
             prepareCameraVideoTrack(cameraResolution, cameraFps, token)
             if (isInitiator) {
                 cameraVideoTrack?.let { camTrack ->
-                    val camSender = pc.addTrack(camTrack, listOf("ourcall_camera"))
+                    val camInit = RtpTransceiver.RtpTransceiverInit(
+                        RtpTransceiver.RtpTransceiverDirection.SEND_RECV,
+                        listOf("ourcall_camera")
+                    )
+                    val camTx = try {
+                        pc.addTransceiver(camTrack, camInit)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val camSender = camTx?.sender ?: pc.addTrack(camTrack, listOf("ourcall_camera"))
+                    cameraTransceiver = camTx
                     cameraSender = camSender
                     lastCameraProfile?.let { prof ->
                         configureHighQualityEncoding(camSender, prof, cameraResolution, adaptiveBitrate)
@@ -442,12 +453,13 @@ class WebRtcCallEngine(private val context: Context) {
                     RtpTransceiver.RtpTransceiverDirection.SEND_RECV,
                     listOf("ourcall_screen")
                 )
-                val screenTransceiver = if (idleScreenSlotTrack != null) {
+                val scrTx = if (idleScreenSlotTrack != null) {
                     pc.addTransceiver(idleScreenSlotTrack, screenInit)
                 } else {
                     pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, screenInit)
                 }
-                screenSender = screenTransceiver?.sender
+                screenTransceiver = scrTx
+                screenSender = scrTx?.sender
             }
         } else if (isInitiator) {
             // Even in audio calls, allocate a video transceiver so screen sharing works seamlessly if started!
@@ -455,12 +467,13 @@ class WebRtcCallEngine(private val context: Context) {
                 RtpTransceiver.RtpTransceiverDirection.SEND_RECV,
                 listOf("ourcall_screen")
             )
-            val screenTransceiver = if (idleScreenSlotTrack != null) {
+            val scrTx = if (idleScreenSlotTrack != null) {
                 pc.addTransceiver(idleScreenSlotTrack, screenInit)
             } else {
                 pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, screenInit)
             }
-            screenSender = screenTransceiver?.sender
+            screenTransceiver = scrTx
+            screenSender = scrTx?.sender
         }
 
         if (isInitiator) {
@@ -498,39 +511,51 @@ class WebRtcCallEngine(private val context: Context) {
         }
     }
 
-    private fun bindRemoteVideoTrack(track: VideoTrack, transceiver: RtpTransceiver?) {
-        val pc = peerConnection
-        val videoTransceivers = pc?.transceivers?.filter {
-            it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
-        }.orEmpty()
-        val videoIndex = if (transceiver != null) {
-            videoTransceivers.indexOf(transceiver)
-        } else {
-            -1
+    /**
+     * Binds a remote VideoTrack to either the camera slot or the screen-share slot.
+     * IMPORTANT: NEVER calls `peerConnection.transceivers` here — in Android libwebrtc,
+     * `PeerConnection.getTransceivers()` disposes all previously-returned RtpTransceiver,
+     * RtpSender, RtpReceiver, and MediaStreamTrack wrappers!
+     */
+    private fun bindRemoteVideoTrack(
+        track: VideoTrack,
+        transceiver: RtpTransceiver?,
+        explicitIsScreenSlot: Boolean? = null
+    ) {
+        val trackId = try { track.id() } catch (_: Exception) { return }
+        val txMid = try { transceiver?.mid } catch (_: Exception) { null }
+        val existingCamId = try { remoteCameraVideoTrack?.id() } catch (_: Exception) { null }
+        val existingScreenId = try { remoteScreenVideoTrack?.id() } catch (_: Exception) { null }
+
+        val isScreenSlot = explicitIsScreenSlot ?: when {
+            !currentIsVideoCall -> true
+            screenTransceiverMid != null && txMid != null && txMid == screenTransceiverMid -> true
+            cameraTransceiverMid != null && txMid != null && txMid == cameraTransceiverMid -> false
+            existingScreenId != null && existingScreenId == trackId -> true
+            existingCamId != null && existingCamId == trackId -> false
+            existingCamId != null -> true
+            else -> false
         }
 
-        // In audio calls there is only 1 video transceiver dedicated to screen sharing (index 0).
-        // In video calls, transceiver 0 is remote camera and transceiver 1+ is remote screen share.
-        val isScreenSlot = !currentIsVideoCall ||
-            videoIndex >= 1 ||
-            (remoteCameraVideoTrack != null && remoteCameraVideoTrack?.id() != track.id())
-
         if (!isScreenSlot) {
-            if (remoteCameraVideoTrack?.id() == track.id()) return
+            if (existingCamId == trackId) {
+                try { track.setEnabled(true) } catch (_: Exception) {}
+                return
+            }
             remoteCameraVideoTrack?.let { old ->
                 remoteCameraSinks.forEach { sink ->
                     try { old.removeSink(sink) } catch (_: Exception) {}
                 }
             }
             remoteCameraVideoTrack = track
-            track.setEnabled(true)
+            try { track.setEnabled(true) } catch (_: Exception) {}
             remoteCameraSinks.forEach { sink ->
                 try { track.addSink(sink) } catch (_: Exception) {}
             }
             _hasRemoteVideo.value = true
         } else {
-            if (remoteScreenVideoTrack?.id() == track.id()) {
-                track.setEnabled(true)
+            if (existingScreenId == trackId) {
+                try { track.setEnabled(true) } catch (_: Exception) {}
                 return
             }
             remoteScreenVideoTrack?.let { old ->
@@ -540,7 +565,7 @@ class WebRtcCallEngine(private val context: Context) {
                 }
             }
             remoteScreenVideoTrack = track
-            track.setEnabled(true)
+            try { track.setEnabled(true) } catch (_: Exception) {}
             try { track.addSink(remoteScreenFrameWatcher) } catch (_: Exception) {}
             remoteScreenSinks.forEach { sink ->
                 try { track.addSink(sink) } catch (_: Exception) {}
@@ -548,24 +573,8 @@ class WebRtcCallEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Ensures remote camera & screen receiver tracks are bound directly from Unified-Plan
-     * transceivers even if an onTrack callback was skipped or fired before track readiness.
-     */
-    private fun ensureRemoteVideoTracksBound() {
-        val pc = peerConnection ?: return
-        val videoTransceivers = pc.transceivers.filter {
-            it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
-        }
-        videoTransceivers.forEach { tx ->
-            val track = tx.receiver?.track() as? VideoTrack ?: return@forEach
-            bindRemoteVideoTrack(track, tx)
-        }
-    }
-
     fun onRemoteScreenShareStateChanged(isPeerSharing: Boolean) {
         if (isPeerSharing) {
-            ensureRemoteVideoTracksBound()
             try { remoteScreenVideoTrack?.setEnabled(true) } catch (_: Exception) {}
         } else {
             _hasRemoteScreenVideo.value = false
@@ -773,25 +782,26 @@ class WebRtcCallEngine(private val context: Context) {
             screenVideoTrack = sTrack
 
             val dedicatedScreenSender = screenSender
-            val screenTransceiver = dedicatedScreenSender?.let { s ->
-                pc.transceivers.firstOrNull { it.sender == s }
-            }
-            if (screenTransceiver != null) {
+            val cachedScreenTx = screenTransceiver
+            if (cachedScreenTx != null) {
                 try {
-                    screenTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                    cachedScreenTx.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
                 } catch (_: Exception) {}
             }
+            val currentTxDir = try { cachedScreenTx?.currentDirection } catch (_: Exception) { null }
             val screenTxCanSend = dedicatedScreenSender != null &&
-                (screenTransceiver == null ||
-                    screenTransceiver.currentDirection == null ||
-                    screenTransceiver.currentDirection == RtpTransceiver.RtpTransceiverDirection.SEND_RECV ||
-                    screenTransceiver.currentDirection == RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
+                (cachedScreenTx == null ||
+                    currentTxDir == null ||
+                    currentTxDir == RtpTransceiver.RtpTransceiverDirection.SEND_RECV ||
+                    currentTxDir == RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
 
             if (screenTxCanSend && dedicatedScreenSender != null) {
                 usingLegacySingleSenderForScreen = false
-                if (dedicatedScreenSender.streams.isNullOrEmpty()) {
-                    try { dedicatedScreenSender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
-                }
+                try {
+                    if (dedicatedScreenSender.streams.isNullOrEmpty()) {
+                        dedicatedScreenSender.streams = listOf("ourcall_screen")
+                    }
+                } catch (_: Exception) {}
                 dedicatedScreenSender.setTrack(sTrack, false)
                 configureHighQualityEncoding(
                     sender = dedicatedScreenSender,
@@ -1180,6 +1190,10 @@ class WebRtcCallEngine(private val context: Context) {
         val setOk = setLocalDescriptionSuspend(pc, patchedOffer)
         if (!setOk) return null
 
+        // Record negotiated transceiver MIDs once local SDP is applied (without calling pc.transceivers)
+        cameraTransceiverMid = try { cameraTransceiver?.mid } catch (_: Exception) { null }
+        screenTransceiverMid = try { screenTransceiver?.mid } catch (_: Exception) { null }
+
         if (waitForFullIce) {
             withTimeoutOrNull(2600L) { iceGatheringDeferred?.await() }
         }
@@ -1207,21 +1221,26 @@ class WebRtcCallEngine(private val context: Context) {
         if (!setRemoteDescriptionSuspend(pc, remoteDesc)) return null
 
         // Bind local camera & screen senders to the exact matching Unified-Plan video transceivers from Offer.
-        // Attaching the disabled placeholder track + stream IDs to the screen transceiver guarantees the Answer
-        // negotiates a true SEND_RECV m-line with an SSRC so the Answerer can screen-share immediately!
+        // CRITICAL: Call pc.transceivers EXACTLY ONCE here and cache the references — calling pc.transceivers
+        // again later would dispose these transceivers, senders, receivers, and remote tracks!
         val idleScreenSlotTrack = placeholderScreenTrack ?: createPlaceholderScreenTrack(sessionSeq.get())
         val videoTransceivers = pc.transceivers.filter {
             it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
         }
         if (isVideoCall && cameraVideoTrack != null) {
             if (videoTransceivers.isNotEmpty()) {
-                val camTransceiver = videoTransceivers[0]
-                camTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
-                try { camTransceiver.sender.streams = listOf("ourcall_camera") } catch (_: Exception) {}
-                camTransceiver.sender.setTrack(cameraVideoTrack, false)
-                cameraSender = camTransceiver.sender
+                val camTx = videoTransceivers[0]
+                cameraTransceiver = camTx
+                cameraTransceiverMid = try { camTx.mid } catch (_: Exception) { null }
+                try { camTx.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV } catch (_: Exception) {}
+                try { camTx.sender.streams = listOf("ourcall_camera") } catch (_: Exception) {}
+                camTx.sender.setTrack(cameraVideoTrack, false)
+                cameraSender = camTx.sender
                 lastCameraProfile?.let { prof ->
                     configureHighQualityEncoding(cameraSender, prof, currentCameraResolution, currentAdaptiveBitrate)
+                }
+                (try { camTx.receiver?.track() as? VideoTrack } catch (_: Exception) { null })?.let { remCam ->
+                    bindRemoteVideoTrack(remCam, camTx, explicitIsScreenSlot = false)
                 }
             } else {
                 val sender = pc.addTrack(cameraVideoTrack, listOf("ourcall_camera"))
@@ -1231,25 +1250,33 @@ class WebRtcCallEngine(private val context: Context) {
                 }
             }
             if (videoTransceivers.size >= 2) {
-                val scrTransceiver = videoTransceivers[1]
-                scrTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
-                try { scrTransceiver.sender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
+                val scrTx = videoTransceivers[1]
+                screenTransceiver = scrTx
+                screenTransceiverMid = try { scrTx.mid } catch (_: Exception) { null }
+                try { scrTx.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV } catch (_: Exception) {}
+                try { scrTx.sender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
                 if (idleScreenSlotTrack != null) {
-                    scrTransceiver.sender.setTrack(idleScreenSlotTrack, false)
+                    scrTx.sender.setTrack(idleScreenSlotTrack, false)
                 }
-                screenSender = scrTransceiver.sender
+                screenSender = scrTx.sender
+                (try { scrTx.receiver?.track() as? VideoTrack } catch (_: Exception) { null })?.let { remScr ->
+                    bindRemoteVideoTrack(remScr, scrTx, explicitIsScreenSlot = true)
+                }
             }
         } else if (videoTransceivers.isNotEmpty()) {
-            val scrTransceiver = videoTransceivers.last()
-            scrTransceiver.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
-            try { scrTransceiver.sender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
+            val scrTx = videoTransceivers.last()
+            screenTransceiver = scrTx
+            screenTransceiverMid = try { scrTx.mid } catch (_: Exception) { null }
+            try { scrTx.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV } catch (_: Exception) {}
+            try { scrTx.sender.streams = listOf("ourcall_screen") } catch (_: Exception) {}
             if (idleScreenSlotTrack != null) {
-                scrTransceiver.sender.setTrack(idleScreenSlotTrack, false)
+                scrTx.sender.setTrack(idleScreenSlotTrack, false)
             }
-            screenSender = scrTransceiver.sender
+            screenSender = scrTx.sender
+            (try { scrTx.receiver?.track() as? VideoTrack } catch (_: Exception) { null })?.let { remScr ->
+                bindRemoteVideoTrack(remScr, scrTx, explicitIsScreenSlot = true)
+            }
         }
-
-        ensureRemoteVideoTracksBound()
 
         iceGatheringDeferred = CompletableDeferred()
         val constraints = MediaConstraints().apply {
@@ -1278,14 +1305,10 @@ class WebRtcCallEngine(private val context: Context) {
             return false
         }
         remoteDtlsFingerprint = actualFp
-        val ok = setRemoteDescriptionSuspend(
+        return setRemoteDescriptionSuspend(
             pc,
             SessionDescription(SessionDescription.Type.ANSWER, remoteAnswerSdp)
         )
-        if (ok) {
-            ensureRemoteVideoTracksBound()
-        }
-        return ok
     }
 
     fun addRemoteIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) {
@@ -2056,6 +2079,10 @@ class WebRtcCallEngine(private val context: Context) {
         try { dataChannel?.close() } catch (_: Exception) {}
         try { dataChannel?.dispose() } catch (_: Exception) {}
         dataChannel = null
+        cameraTransceiver = null
+        screenTransceiver = null
+        cameraTransceiverMid = null
+        screenTransceiverMid = null
         cameraSender = null
         screenSender = null
 

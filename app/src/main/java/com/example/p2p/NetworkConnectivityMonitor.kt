@@ -45,20 +45,30 @@ class NetworkConnectivityMonitor(
 
     @Volatile
     private var wasOffline: Boolean = !_isOnline.value
+    @Volatile
+    private var lastActiveNetworkHandle: Long = runCatching {
+        connectivityManager.activeNetwork?.networkHandle ?: -1L
+    }.getOrDefault(-1L)
     private var hideOnlineJob: Job? = null
     private var networkLostDebounceJob: Job? = null
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             networkLostDebounceJob?.cancel()
-            evaluateConnectivity()
+            val handle = runCatching { network.networkHandle }.getOrDefault(-1L)
+            val switchedNetwork = handle != -1L && lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle
+            if (handle != -1L) lastActiveNetworkHandle = handle
+            evaluateConnectivity(forceRefresh = switchedNetwork)
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val online = hasValidatedInternet(networkCapabilities)
             if (online) {
                 networkLostDebounceJob?.cancel()
-                handleOnlineTransition()
+                val handle = runCatching { network.networkHandle }.getOrDefault(-1L)
+                val switchedNetwork = handle != -1L && lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle
+                if (handle != -1L) lastActiveNetworkHandle = handle
+                handleOnlineTransition(forceRefresh = switchedNetwork)
             } else {
                 scheduleOfflineCheck()
             }
@@ -93,10 +103,10 @@ class NetworkConnectivityMonitor(
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    private fun evaluateConnectivity() {
+    private fun evaluateConnectivity(forceRefresh: Boolean = false) {
         val online = checkCurrentlyOnline()
         if (online) {
-            handleOnlineTransition()
+            handleOnlineTransition(forceRefresh = forceRefresh)
         } else {
             scheduleOfflineCheck()
         }
@@ -115,7 +125,7 @@ class NetworkConnectivityMonitor(
         }
     }
 
-    private fun handleOnlineTransition() {
+    private fun handleOnlineTransition(forceRefresh: Boolean = false) {
         scope.launch {
             networkLostDebounceJob?.cancel()
             val previouslyOffline = wasOffline || !_isOnline.value
@@ -131,6 +141,9 @@ class NetworkConnectivityMonitor(
                         _bannerState.value = ConnectivityBannerState.HIDDEN
                     }
                 }
+            } else if (forceRefresh) {
+                // Seamless network switch (e.g. Wi-Fi <-> 5G): quietly refresh RTDB presence/onDisconnect
+                runCatching { onNetworkRestored() }
             }
         }
     }
