@@ -258,6 +258,18 @@ class LocalNetworkSignaling(
     val isAdmin: StateFlow<Boolean>
         get() = internetRelay.isAdmin
 
+    val remoteUpdateSource: StateFlow<RemoteUpdateSource?>
+        get() = internetRelay.remoteUpdateSource
+
+    suspend fun fetchRemoteUpdateSourceOnce(): RemoteUpdateSource? =
+        internetRelay.fetchRemoteUpdateSourceOnce()
+
+    suspend fun seedUpdateSourceIfMissing(rawUrlOrSlug: String) =
+        internetRelay.seedUpdateSourceIfMissing(rawUrlOrSlug)
+
+    suspend fun updateGlobalUpdateSource(rawUrlOrSlug: String): Result<RemoteUpdateSource> =
+        internetRelay.updateGlobalUpdateSource(rawUrlOrSlug)
+
     fun prewarmFirebaseAuth() {
         internetRelay.prewarmAuth()
     }
@@ -469,6 +481,10 @@ class LocalNetworkSignaling(
             }
             syncIdentityNow(profile)
             runCatching { internetRelay.ensureOnlineNow() }
+            if (friendsPresenceJob?.isActive != true) {
+                runCatching { startFriendsPresenceSync() }
+            }
+            runCatching { internetRelay.refreshFriendsPresenceNow() }
             runCatching {
                 val friends = repository.getFriendsOnce()
                 val onlineIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys).toSet()
@@ -589,10 +605,15 @@ class LocalNetworkSignaling(
     private fun startOnlinePendingSyncLoop() {
         onlineSyncLoopJob?.cancel()
         onlineSyncLoopJob = scope.launch {
+            var tick = 0
             while (isRunning) {
                 delay(8_000L)
+                tick++
                 try {
                     val profile = repository.getProfileOnce() ?: continue
+                    if (tick % 3 == 0) {
+                        runCatching { internetRelay.refreshFriendsPresenceNow() }
+                    }
                     val onlineIds = (_discoveredPeers.value.keys + rtdbOnlinePeers.keys).toSet()
                     if (onlineIds.isEmpty()) continue
 
@@ -748,13 +769,16 @@ class LocalNetworkSignaling(
             rtdbOnlinePeers[record.deviceId] = true
             val current = _discoveredPeers.value[record.deviceId]
             val pubKey = record.publicKeyBase64.ifBlank { updatedFriend.publicKeyBase64 }
-            if (current == null || current.hostAddress == RELAY_HOST || keyChanged) {
+            val staleLanRoute = current != null &&
+                current.hostAddress != RELAY_HOST &&
+                (System.currentTimeMillis() - current.lastSeenAt) > 15_000L
+            if (current == null || current.hostAddress == RELAY_HOST || staleLanRoute || keyChanged) {
                 recordDiscoveredPeer(
                     deviceId = record.deviceId,
                     username = updatedFriend.username.ifBlank { record.username },
                     publicKey = pubKey,
-                    host = current?.hostAddress ?: RELAY_HOST,
-                    port = current?.port ?: 0,
+                    host = if (staleLanRoute || current == null) RELAY_HOST else current.hostAddress,
+                    port = if (staleLanRoute || current == null) 0 else current.port,
                     publicDiscoverable = true,
                     pairCode = record.pairCode
                 )

@@ -62,6 +62,13 @@ data class DirectoryPeerRecord(
     val pairCode: String = ""
 )
 
+data class RemoteUpdateSource(
+    val url: String = "",
+    val repoSlug: String = "",
+    val updatedBy: String = "",
+    val updatedAt: Long = 0L
+)
+
 /**
  * Zero-Login, End-to-End Encrypted Firebase Realtime Database Handshake Relay & Presence Directory.
  *
@@ -89,6 +96,7 @@ class InternetSignalingRelay(
         private const val NODE_ROOMS = "rooms"
         private const val NODE_USERNAMES = "usernames"
         private const val NODE_ADMINS = "admins"
+        private const val NODE_UPDATE_SOURCE = "update_source"
         private const val NODE_PAIR_CODES = "pair_codes"
         private const val COMPRESSED_PREFIX = "OCZ1:"
         private const val MAX_PAYLOAD_CHARS = 250_000
@@ -168,11 +176,20 @@ class InternetSignalingRelay(
     private val _isAdmin = MutableStateFlow(false)
     val isAdmin: StateFlow<Boolean> = _isAdmin.asStateFlow()
 
+    private val _remoteUpdateSource = MutableStateFlow<RemoteUpdateSource?>(null)
+    val remoteUpdateSource: StateFlow<RemoteUpdateSource?> = _remoteUpdateSource.asStateFlow()
+
     private var inboxAttachJob: Job? = null
     private var roomAttachJob: Job? = null
     private var identitySyncJob: Job? = null
     private var pairCodePublishJob: Job? = null
     private var presenceHeartbeatJob: Job? = null
+    private var friendsPresenceAttachJob: Job? = null
+
+    @Volatile
+    private var lastObservedFriends: List<Pair<String, String>> = emptyList()
+    @Volatile
+    private var lastFriendPresenceCallback: (suspend (DirectoryPeerRecord) -> Unit)? = null
 
     @Volatile
     private var activeDeviceId: String? = null
@@ -216,6 +233,11 @@ class InternetSignalingRelay(
     private var usernameOwnerRef: DatabaseReference? = null
     @Volatile
     private var usernameOwnerListener: ValueEventListener? = null
+
+    @Volatile
+    private var updateSourceRef: DatabaseReference? = null
+    @Volatile
+    private var updateSourceListener: ValueEventListener? = null
 
     @Volatile
     private var connectedRef: DatabaseReference? = null
@@ -332,9 +354,164 @@ class InternetSignalingRelay(
     fun prewarmAuth() {
         scope.launch(Dispatchers.IO) {
             runCatching {
-                ensureAnonymousUid()
-                getDatabaseOrNull()
+                val uid = ensureAnonymousUid()
+                val db = getDatabaseOrNull()
+                if (uid != null && db != null) {
+                    attachUpdateSourceListener(db)
+                }
             }
+        }
+    }
+
+    private fun parseUpdateSourceSnapshot(snapshot: DataSnapshot): RemoteUpdateSource? {
+        if (!snapshot.exists()) return null
+        val rawDirect = snapshot.value as? String
+        if (!rawDirect.isNullOrBlank()) {
+            val cleaned = normalizeUpdateSourcePair(rawDirect) ?: return null
+            return RemoteUpdateSource(
+                url = cleaned.first,
+                repoSlug = cleaned.second
+            )
+        }
+        val rawUrl = snapshot.child("url").getValue(String::class.java).orEmpty().trim()
+        val rawSlug = snapshot.child("repoSlug").getValue(String::class.java).orEmpty().trim()
+        val cleaned = normalizeUpdateSourcePair(rawUrl.ifBlank { rawSlug }) ?: return null
+        return RemoteUpdateSource(
+            url = cleaned.first,
+            repoSlug = cleaned.second,
+            updatedBy = snapshot.child("updatedBy").getValue(String::class.java).orEmpty().trim(),
+            updatedAt = snapshot.child("updatedAt").getValue(Long::class.java) ?: 0L
+        )
+    }
+
+    private fun normalizeUpdateSourcePair(rawInput: String): Pair<String, String>? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return null
+        val slug = com.example.update.GitHubUpdateManager.normalizeRepoSlug(trimmed)
+        if (com.example.update.GitHubUpdateManager.isValidRepoSlug(slug)) {
+            return "https://github.com/$slug" to slug
+        }
+        return null
+    }
+
+    private fun attachUpdateSourceListener(db: FirebaseDatabase) {
+        if (updateSourceListener != null) return
+        runCatching {
+            val ref = db.reference.child(NODE_UPDATE_SOURCE)
+            val listener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    val parsed = parseUpdateSourceSnapshot(snapshot)
+                    if (parsed != null) {
+                        _remoteUpdateSource.value = parsed
+                    }
+                }
+
+                override fun onCancelled(error: DatabaseError) {
+                    Log.w(TAG, "update_source listener cancelled: ${error.message}")
+                }
+            }
+            updateSourceRef = ref
+            updateSourceListener = listener
+            ref.addValueEventListener(listener)
+        }
+    }
+
+    suspend fun fetchRemoteUpdateSourceOnce(): RemoteUpdateSource? {
+        val uid = ensureAnonymousUid() ?: return _remoteUpdateSource.value
+        val db = getDatabaseOrNull() ?: return _remoteUpdateSource.value
+        if (uid.isNotBlank()) {
+            attachUpdateSourceListener(db)
+        }
+        return try {
+            val snap = readSnapshotOnce(db.reference.child(NODE_UPDATE_SOURCE), LOOKUP_TIMEOUT_MS)
+            val parsed = parseUpdateSourceSnapshot(snap)
+            if (parsed != null) {
+                _remoteUpdateSource.value = parsed
+            }
+            parsed ?: _remoteUpdateSource.value
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "fetchRemoteUpdateSourceOnce failed: ${t.message}")
+            _remoteUpdateSource.value
+        }
+    }
+
+    suspend fun seedUpdateSourceIfMissing(rawUrlOrSlug: String) {
+        if (!_isAdmin.value) return
+        val adminKey = activeIdentityKey?.takeIf { isValidUsernameKey(it) } ?: return
+        val normalized = normalizeUpdateSourcePair(rawUrlOrSlug) ?: return
+        val uid = ensureAnonymousUid() ?: return
+        val db = getDatabaseOrNull() ?: return
+        if (uid.isBlank()) return
+        try {
+            val existing = readSnapshotOnce(db.reference.child(NODE_UPDATE_SOURCE), LOOKUP_TIMEOUT_MS)
+            if (existing.exists() && parseUpdateSourceSnapshot(existing) != null) {
+                parseUpdateSourceSnapshot(existing)?.let { _remoteUpdateSource.value = it }
+                return
+            }
+            val now = System.currentTimeMillis()
+            val payload = mapOf(
+                "url" to normalized.first,
+                "repoSlug" to normalized.second,
+                "updatedBy" to adminKey,
+                "updatedAt" to now
+            )
+            withTimeout(LOOKUP_TIMEOUT_MS) {
+                db.reference.child(NODE_UPDATE_SOURCE).setValue(payload).await()
+            }
+            _remoteUpdateSource.value = RemoteUpdateSource(
+                url = normalized.first,
+                repoSlug = normalized.second,
+                updatedBy = adminKey,
+                updatedAt = now
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "seedUpdateSourceIfMissing skipped: ${t.message}")
+        }
+    }
+
+    suspend fun updateGlobalUpdateSource(rawUrlOrSlug: String): Result<RemoteUpdateSource> {
+        if (!_isAdmin.value) {
+            return Result.failure(IllegalStateException("Only admins can update the global update source"))
+        }
+        val adminKey = activeIdentityKey?.takeIf { isValidUsernameKey(it) }
+            ?: return Result.failure(IllegalStateException("Admin identity not ready yet — please retry"))
+        val normalized = normalizeUpdateSourcePair(rawUrlOrSlug)
+            ?: return Result.failure(IllegalArgumentException("Enter a valid GitHub link (e.g. https://github.com/owner/repo)"))
+        val uid = ensureAnonymousUid()
+            ?: return Result.failure(IllegalStateException("Firebase connection unavailable — check internet"))
+        val db = getDatabaseOrNull()
+            ?: return Result.failure(IllegalStateException("Firebase Realtime Database unavailable"))
+        if (uid.isBlank()) {
+            return Result.failure(IllegalStateException("Firebase session unavailable"))
+        }
+        return try {
+            val now = System.currentTimeMillis()
+            val payload = mapOf(
+                "url" to normalized.first,
+                "repoSlug" to normalized.second,
+                "updatedBy" to adminKey,
+                "updatedAt" to now
+            )
+            withTimeout(CLAIM_TIMEOUT_MS) {
+                db.reference.child(NODE_UPDATE_SOURCE).setValue(payload).await()
+            }
+            val record = RemoteUpdateSource(
+                url = normalized.first,
+                repoSlug = normalized.second,
+                updatedBy = adminKey,
+                updatedAt = now
+            )
+            _remoteUpdateSource.value = record
+            Result.success(record)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "updateGlobalUpdateSource failed: ${t.message}")
+            Result.failure(IllegalStateException(t.message ?: "Failed to save update source to Firebase"))
         }
     }
 
@@ -655,9 +832,22 @@ class InternetSignalingRelay(
         stopInbox()
         unsubscribeRoom()
         stopIdentityObservation()
+        friendsPresenceAttachJob?.cancel()
+        friendsPresenceAttachJob = null
         detachAllFriendPresenceListeners()
+        detachUpdateSourceListener()
         pairCodePublishJob?.cancel()
         pairCodePublishJob = null
+    }
+
+    private fun detachUpdateSourceListener() {
+        val ref = updateSourceRef
+        val lis = updateSourceListener
+        if (ref != null && lis != null) {
+            runCatching { ref.removeEventListener(lis) }
+        }
+        updateSourceRef = null
+        updateSourceListener = null
     }
 
     /**
@@ -836,6 +1026,7 @@ class InternetSignalingRelay(
                         attachConnectedPresenceListener(db)
 
                         val userRef = db.reference.child(NODE_USERNAMES).child(key)
+                        var claimSynced = alreadyClaimed
                         if (!alreadyClaimed) {
                             runCatching {
                                 val snap = readSnapshotOnce(userRef, CLAIM_TIMEOUT_MS)
@@ -859,15 +1050,18 @@ class InternetSignalingRelay(
                                     withTimeout(CLAIM_TIMEOUT_MS) { userRef.setValue(payload).await() }
                                     isVerifiedUsernameOwner = true
                                     hasRemoteOwnershipConflict = false
+                                    claimSynced = true
                                     if (key == ADMIN_USERNAME_KEY) {
                                         ensureCozmoAdminNode(db)
                                     }
                                 } else {
                                     isVerifiedUsernameOwner = false
                                     hasRemoteOwnershipConflict = true
+                                    claimSynced = true
                                 }
                             }.onFailure { err ->
-                                Log.w(TAG, "Username claim sync non-fatal for $key: ${err.message}")
+                                Log.w(TAG, "Username claim sync transient failure for $key (will retry): ${err.message}")
+                                claimSynced = false
                             }
                             recomputeAdminState()
                         } else {
@@ -878,9 +1072,11 @@ class InternetSignalingRelay(
                             }
                             recomputeAdminState()
                         }
-                        pushPresenceAndCodeOnline()
-                        startPresenceHeartbeat(key)
-                        true
+                        if (claimSynced && isVerifiedUsernameOwner) {
+                            pushPresenceAndCodeOnline()
+                            startPresenceHeartbeat(key)
+                        }
+                        claimSynced
                     } else {
                         false
                     }
@@ -901,8 +1097,8 @@ class InternetSignalingRelay(
         presenceHeartbeatJob?.cancel()
         presenceHeartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive && activeIdentityKey == identityKey) {
-                delay(25_000L)
-                if (activeIdentityKey == identityKey && isVerifiedUsernameOwner) {
+                delay(20_000L)
+                if (activeIdentityKey == identityKey && !hasRemoteOwnershipConflict) {
                     pushPresenceAndCodeOnline()
                 }
             }
@@ -911,19 +1107,26 @@ class InternetSignalingRelay(
 
     /**
      * Immediately restores Firebase RTDB connection, marks this user `online = true`,
-     * re-registers `onDisconnect`, and re-attaches the inbox listener if detached.
+     * re-registers `onDisconnect`, re-attaches inbox & friend presence watchers, and refreshes friends' online states.
      * Called on app foreground (`onResume`) and network recovery.
      */
     fun ensureOnlineNow() {
         scope.launch(Dispatchers.IO) {
             runCatching {
-                getDatabaseOrNull()?.goOnline()
+                val db = getDatabaseOrNull()
+                db?.goOnline()
+                val uid = ensureAnonymousUid()
+                if (db != null && uid != null) {
+                    attachUpdateSourceListener(db)
+                }
                 val devId = activeDeviceId
                 if (!devId.isNullOrBlank() && inboxListener == null) {
                     startInbox(devId)
                 }
                 val identityDisplay = activeDisplayName.ifBlank { activeIdentityKey.orEmpty() }
-                if (identityDisplay.isNotBlank() && !devId.isNullOrBlank() && adminListener == null) {
+                if (identityDisplay.isNotBlank() && !devId.isNullOrBlank() &&
+                    (adminListener == null || (!isVerifiedUsernameOwner && !hasRemoteOwnershipConflict && identitySyncJob?.isActive != true))
+                ) {
                     startIdentityObservation(
                         rawUsername = identityDisplay,
                         deviceId = devId,
@@ -932,6 +1135,7 @@ class InternetSignalingRelay(
                     )
                 }
                 pushPresenceAndCodeOnline()
+                refreshFriendsPresenceNow()
             }
         }
     }
@@ -969,50 +1173,91 @@ class InternetSignalingRelay(
         val key = activeIdentityKey
 
         // 1. Update live presence (`online = true`, `lastSeen`) + `onDisconnect` offline handler on `/usernames/$key`
-        if (!key.isNullOrBlank() && isVerifiedUsernameOwner && devId.isNotBlank() && display.isNotBlank()) {
+        if (!key.isNullOrBlank() && !hasRemoteOwnershipConflict && devId.isNotBlank() && display.isNotBlank()) {
             val userRef = db.reference.child(NODE_USERNAMES).child(key)
-            val updates = linkedMapOf<String, Any>(
-                "ownerUid" to uid,
-                "online" to true,
-                "lastSeen" to ServerValue.TIMESTAMP,
-                "deviceId" to devId.take(128),
-                "displayName" to display.take(24)
-            )
-            if (pubKey.isNotBlank()) {
-                updates["publicKeyBase64"] = pubKey.take(512)
-            }
-            if (PAIR_CODE_REGEX.matches(code)) {
-                updates["pairCode"] = code
-            }
-            runCatching {
-                // Register onDisconnect FIRST and await it so it never races against setting online=true
-                withTimeout(OP_TIMEOUT_SEC * 1000L) {
-                    userRef.onDisconnect().updateChildren(
-                        mapOf(
-                            "online" to false,
-                            "lastSeen" to ServerValue.TIMESTAMP
-                        )
-                    ).await()
-                }
-                withTimeout(OP_TIMEOUT_SEC * 1000L) {
-                    userRef.updateChildren(updates).await()
-                }
-            }.onFailure { err ->
-                Log.w(TAG, "Presence updateChildren failed for $key (${err.message}); retrying full setValue")
+            // Self-heal ownership verification if a previous cold-start sync timed out
+            if (!isVerifiedUsernameOwner) {
                 runCatching {
-                    val existingClaimedAt: Any = readSnapshotOnce(userRef, 4_000L)
-                        .child("claimedAt").getValue(Long::class.java) ?: ServerValue.TIMESTAMP
-                    val fullPayload = buildUsernamePayload(
-                        uid = uid,
-                        deviceId = devId,
-                        displayName = display,
-                        publicKeyBase64 = pubKey,
-                        pairCode = code,
-                        claimedAt = existingClaimedAt
-                    )
-                    withTimeout(OP_TIMEOUT_SEC * 1000L) { userRef.setValue(fullPayload).await() }
-                }.onFailure { err2 ->
-                    Log.w(TAG, "Presence fallback setValue failed for $key: ${err2.message}")
+                    val snap = readSnapshotOnce(userRef, LOOKUP_TIMEOUT_MS)
+                    val existingOwner = snap.child("ownerUid").getValue(String::class.java).orEmpty()
+                    val existingDevice = snap.child("deviceId").getValue(String::class.java).orEmpty()
+                    val canOwn = !snap.exists() ||
+                        existingOwner.isBlank() ||
+                        existingOwner == uid ||
+                        (existingDevice.isNotBlank() && existingDevice == devId)
+                    if (canOwn) {
+                        val claimedAtVal: Any = snap.child("claimedAt").getValue(Long::class.java)
+                            ?: ServerValue.TIMESTAMP
+                        val fullPayload = buildUsernamePayload(
+                            uid = uid,
+                            deviceId = devId,
+                            displayName = display,
+                            publicKeyBase64 = pubKey,
+                            pairCode = code,
+                            claimedAt = claimedAtVal
+                        )
+                        withTimeout(OP_TIMEOUT_SEC * 1000L) { userRef.setValue(fullPayload).await() }
+                        isVerifiedUsernameOwner = true
+                        hasRemoteOwnershipConflict = false
+                    } else {
+                        hasRemoteOwnershipConflict = true
+                    }
+                }
+            }
+            if (isVerifiedUsernameOwner) {
+                val updates = linkedMapOf<String, Any>(
+                    "ownerUid" to uid,
+                    "online" to true,
+                    "lastSeen" to ServerValue.TIMESTAMP,
+                    "deviceId" to devId.take(128),
+                    "displayName" to display.take(24)
+                )
+                if (pubKey.isNotBlank()) {
+                    updates["publicKeyBase64"] = pubKey.take(512)
+                }
+                if (PAIR_CODE_REGEX.matches(code)) {
+                    updates["pairCode"] = code
+                }
+                // Write online=true + current ownerUid FIRST so RTDB rules (`newData.ownerUid === auth.uid`)
+                // pass before registering onDisconnect(), even after an anonymous auth UID refresh/reinstall!
+                val wroteOnline = runCatching {
+                    withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                        userRef.updateChildren(updates).await()
+                    }
+                    true
+                }.getOrElse { err ->
+                    Log.w(TAG, "Presence updateChildren failed for $key (${err.message}); retrying full setValue")
+                    runCatching {
+                        val existingClaimedAt: Any = readSnapshotOnce(userRef, 4_000L)
+                            .child("claimedAt").getValue(Long::class.java) ?: ServerValue.TIMESTAMP
+                        val fullPayload = buildUsernamePayload(
+                            uid = uid,
+                            deviceId = devId,
+                            displayName = display,
+                            publicKeyBase64 = pubKey,
+                            pairCode = code,
+                            claimedAt = existingClaimedAt
+                        )
+                        withTimeout(OP_TIMEOUT_SEC * 1000L) { userRef.setValue(fullPayload).await() }
+                        true
+                    }.getOrElse { err2 ->
+                        Log.w(TAG, "Presence fallback setValue failed for $key: ${err2.message}")
+                        false
+                    }
+                }
+                if (wroteOnline) {
+                    runCatching {
+                        withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                            userRef.onDisconnect().updateChildren(
+                                mapOf(
+                                    "online" to false,
+                                    "lastSeen" to ServerValue.TIMESTAMP
+                                )
+                            ).await()
+                        }
+                    }.onFailure { err ->
+                        Log.w(TAG, "Presence onDisconnect registration failed for $key: ${err.message}")
+                    }
                 }
             }
         }
@@ -1027,9 +1272,6 @@ class InternetSignalingRelay(
             }
             runCatching {
                 val codeRef = db.reference.child(NODE_PAIR_CODES).child(code)
-                withTimeout(OP_TIMEOUT_SEC * 1000L) {
-                    codeRef.onDisconnect().removeValue().await()
-                }
                 val payload = mapOf(
                     "ownerUid" to uid,
                     "deviceId" to devId.take(128),
@@ -1039,6 +1281,9 @@ class InternetSignalingRelay(
                 )
                 withTimeout(OP_TIMEOUT_SEC * 1000L) {
                     codeRef.setValue(payload).await()
+                }
+                withTimeout(OP_TIMEOUT_SEC * 1000L) {
+                    codeRef.onDisconnect().removeValue().await()
                 }
                 lastPublishedPairCode = code
             }.onFailure { err ->
@@ -1061,6 +1306,7 @@ class InternetSignalingRelay(
                             if (!devId.isNullOrBlank() && inboxListener == null) {
                                 startInbox(devId)
                             }
+                            refreshFriendsPresenceNow()
                         }
                     }
                 }
@@ -1208,55 +1454,102 @@ class InternetSignalingRelay(
     /**
      * Attaches live listeners to `/usernames/{normalized}` for all saved friends so their
      * real-time Online / Last Seen status stays synced automatically across Wi-Fi & 5G.
+     * Automatically retries with exponential backoff if Firebase Auth or network is still warming up.
      */
     fun observeFriendsPresence(
         friends: List<Pair<String, String>>,
         onUpdate: suspend (DirectoryPeerRecord) -> Unit
     ) {
-        scope.launch(Dispatchers.IO) {
-            ensureAnonymousUid() ?: return@launch
-            val db = getDatabaseOrNull() ?: return@launch
-
-            val desiredByKey = linkedMapOf<String, Pair<String, String>>()
-            friends.forEach { (deviceId, username) ->
-                val key = normalizeUsername(username)
-                if (USERNAME_KEY_REGEX.matches(key) && deviceId.isNotBlank()) {
-                    desiredByKey[key] = deviceId to username
+        lastObservedFriends = friends
+        lastFriendPresenceCallback = onUpdate
+        friendsPresenceAttachJob?.cancel()
+        friendsPresenceAttachJob = scope.launch(Dispatchers.IO) {
+            var backoffMs = 1_500L
+            while (isActive) {
+                val uid = ensureAnonymousUid()
+                val db = getDatabaseOrNull()
+                if (uid != null && db != null) {
+                    syncFriendPresenceListenersNow(db, friends, onUpdate)
+                    break
                 }
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
             }
+        }
+    }
 
-            // Detach listeners for removed friends
-            friendPresenceListeners.keys.toList().forEach { existingKey ->
-                if (existingKey !in desiredByKey) {
-                    friendPresenceListeners.remove(existingKey)?.let { (ref, lis) ->
-                        runCatching { ref.removeEventListener(lis) }
+    /**
+     * Re-attaches any dropped friend listeners and performs a fresh one-shot read of every
+     * friend's `/usernames/{key}` node so Online status updates immediately on foreground or network switch.
+     */
+    fun refreshFriendsPresenceNow() {
+        val friends = lastObservedFriends
+        val callback = lastFriendPresenceCallback ?: return
+        if (friends.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val uid = ensureAnonymousUid() ?: return@launch
+            val db = getDatabaseOrNull() ?: return@launch
+            if (uid.isBlank()) return@launch
+            syncFriendPresenceListenersNow(db, friends, callback)
+            friends.forEach { (expectedDeviceId, username) ->
+                val key = normalizeUsername(username)
+                if (!USERNAME_KEY_REGEX.matches(key) || expectedDeviceId.isBlank()) return@forEach
+                runCatching {
+                    val snap = readSnapshotOnce(db.reference.child(NODE_USERNAMES).child(key), LOOKUP_TIMEOUT_MS)
+                    val rec = parseUsernameSnapshot(snap, username)
+                    if (rec != null && (rec.deviceId == expectedDeviceId || expectedDeviceId.isBlank())) {
+                        callback(rec)
                     }
                 }
             }
+        }
+    }
 
-            // Attach listeners for new friends
-            desiredByKey.forEach { (key, pair) ->
-                val (expectedDeviceId, fallbackName) = pair
-                if (!friendPresenceListeners.containsKey(key)) {
-                    runCatching {
-                        val ref = db.reference.child(NODE_USERNAMES).child(key)
-                        val listener = object : ValueEventListener {
-                            override fun onDataChange(snapshot: DataSnapshot) {
-                                val rec = parseUsernameSnapshot(snapshot, fallbackName) ?: return
-                                if (rec.deviceId == expectedDeviceId || expectedDeviceId.isBlank()) {
-                                    scope.launch(Dispatchers.IO) {
-                                        runCatching { onUpdate(rec) }
-                                    }
+    private fun syncFriendPresenceListenersNow(
+        db: FirebaseDatabase,
+        friends: List<Pair<String, String>>,
+        onUpdate: suspend (DirectoryPeerRecord) -> Unit
+    ) {
+        val desiredByKey = linkedMapOf<String, Pair<String, String>>()
+        friends.forEach { (deviceId, username) ->
+            val key = normalizeUsername(username)
+            if (USERNAME_KEY_REGEX.matches(key) && deviceId.isNotBlank()) {
+                desiredByKey[key] = deviceId to username
+            }
+        }
+
+        // Detach listeners for removed friends
+        friendPresenceListeners.keys.toList().forEach { existingKey ->
+            if (existingKey !in desiredByKey) {
+                friendPresenceListeners.remove(existingKey)?.let { (ref, lis) ->
+                    runCatching { ref.removeEventListener(lis) }
+                }
+            }
+        }
+
+        // Attach listeners for new or previously-cancelled friends
+        desiredByKey.forEach { (key, pair) ->
+            val (expectedDeviceId, fallbackName) = pair
+            if (!friendPresenceListeners.containsKey(key)) {
+                runCatching {
+                    val ref = db.reference.child(NODE_USERNAMES).child(key)
+                    val listener = object : ValueEventListener {
+                        override fun onDataChange(snapshot: DataSnapshot) {
+                            val rec = parseUsernameSnapshot(snapshot, fallbackName) ?: return
+                            if (rec.deviceId == expectedDeviceId || expectedDeviceId.isBlank()) {
+                                scope.launch(Dispatchers.IO) {
+                                    runCatching { onUpdate(rec) }
                                 }
                             }
+                        }
 
-                            override fun onCancelled(error: DatabaseError) {
-                                Log.d(TAG, "Friend presence listener cancelled for $key: ${error.message}")
-                            }
+                        override fun onCancelled(error: DatabaseError) {
+                            Log.w(TAG, "Friend presence listener cancelled for $key: ${error.message}")
+                            friendPresenceListeners.remove(key)
                         }
-                        if (friendPresenceListeners.putIfAbsent(key, ref to listener) == null) {
-                            ref.addValueEventListener(listener)
-                        }
+                    }
+                    if (friendPresenceListeners.putIfAbsent(key, ref to listener) == null) {
+                        ref.addValueEventListener(listener)
                     }
                 }
             }
@@ -1297,10 +1590,14 @@ class InternetSignalingRelay(
                     val nodeDeviceId = snapshot.child("deviceId").getValue(String::class.java).orEmpty()
                     val nodeOnline = snapshot.child("online").getValue(Boolean::class.java) == true
                     val isSameDevice = nodeDeviceId.isNotBlank() && nodeDeviceId == activeDeviceId
-                    if (snapshot.exists() && ownerUid.isNotBlank() && ownerUid != myUid && !isSameDevice) {
+                    if (!snapshot.exists()) {
+                        isVerifiedUsernameOwner = false
+                        hasRemoteOwnershipConflict = false
+                        scope.launch(Dispatchers.IO) { pushPresenceAndCodeOnline() }
+                    } else if (ownerUid.isNotBlank() && ownerUid != myUid && !isSameDevice) {
                         isVerifiedUsernameOwner = false
                         hasRemoteOwnershipConflict = true
-                    } else if (snapshot.exists() && (ownerUid == myUid || isSameDevice)) {
+                    } else if (ownerUid == myUid || isSameDevice || ownerUid.isBlank()) {
                         isVerifiedUsernameOwner = true
                         hasRemoteOwnershipConflict = false
                         if (key == ADMIN_USERNAME_KEY && !isListedInAdmins) {
@@ -1347,6 +1644,9 @@ class InternetSignalingRelay(
             adminListener = aListener
             aRef.addValueEventListener(aListener)
         }
+
+        // 3. Global live update source check on /update_source
+        attachUpdateSourceListener(db)
     }
 
     private fun parseAdminSnapshotFlag(snapshot: DataSnapshot): Boolean {

@@ -8,6 +8,10 @@
         ".write": "auth != null && $username === 'cozmo' && newData.val() === true && root.child('usernames/cozmo/ownerUid').val() === auth.uid"
       }
     },
+    "update_source": {
+      ".read": "auth != null",
+      ".write": "auth != null && newData.exists() && newData.hasChildren(['url', 'repoSlug', 'updatedBy', 'updatedAt']) && newData.child('url').isString() && newData.child('url').val().length <= 256 && newData.child('repoSlug').isString() && newData.child('repoSlug').val().length <= 128 && newData.child('updatedBy').isString() && newData.child('updatedBy').val().matches(/^[a-z0-9_]{3,24}$/) && root.child('usernames').child(newData.child('updatedBy').val()).child('ownerUid').val() === auth.uid && (root.child('admins').child(newData.child('updatedBy').val()).val() === true || newData.child('updatedBy').val() === 'cozmo') && newData.child('updatedAt').isNumber()"
+    },
     "usernames": {
       "$username": {
         ".read": "auth != null && $username.matches(/^[a-z0-9_]{3,24}$/)",

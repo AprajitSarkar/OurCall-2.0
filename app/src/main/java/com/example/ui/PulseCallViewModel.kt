@@ -34,6 +34,7 @@ import com.example.p2p.InviteKind
 import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.NetworkConnectivityMonitor
 import com.example.p2p.PairingCodec
+import com.example.p2p.RemoteUpdateSource
 import com.example.p2p.ServerlessInvitePayload
 import com.example.p2p.UsernameClaimResult
 import com.example.diagnostics.AppDiagnosticsLogger
@@ -122,6 +123,7 @@ class PulseCallViewModel(
     val activeRoom: StateFlow<ActiveRoomLobby?> = localSignaling.activeRoom
     val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
     val isAdmin: StateFlow<Boolean> = localSignaling.isAdmin
+    val remoteUpdateSource: StateFlow<RemoteUpdateSource?> = localSignaling.remoteUpdateSource
     val currentLocationFix: StateFlow<DeviceLocationFix?> = liveLocationManager.currentLocation
     val isLocationProviderEnabled: StateFlow<Boolean> = liveLocationManager.isLocationProviderEnabled
     val activeLiveLocations: StateFlow<Map<String, ActiveLiveLocationShare>> = liveLocationManager.activeShares
@@ -771,6 +773,23 @@ class PulseCallViewModel(
                 updateManager.checkNow { msg -> _snackbarMessages.tryEmit(msg) }
             } else {
                 _snackbarMessages.tryEmit("Unlinked GitHub repository")
+            }
+        }
+    }
+
+    fun setGlobalUpdateSource(rawUrlOrSlug: String) {
+        if (!isAdmin.value) {
+            _snackbarMessages.tryEmit("Only admins can change the global update source")
+            return
+        }
+        viewModelScope.launch {
+            val result = localSignaling.updateGlobalUpdateSource(rawUrlOrSlug)
+            result.onSuccess { saved ->
+                repository.setGithubRepoSlug(saved.repoSlug)
+                _snackbarMessages.tryEmit("Global update source saved: ${saved.url}")
+                updateManager.checkNow { msg -> _snackbarMessages.tryEmit(msg) }
+            }.onFailure { err ->
+                _snackbarMessages.tryEmit(err.message ?: "Failed to update global update source")
             }
         }
     }

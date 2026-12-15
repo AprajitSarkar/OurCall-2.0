@@ -24,6 +24,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.PulseCallRepository
 import com.example.diagnostics.AppDiagnosticsLogger
+import com.example.p2p.LocalNetworkSignaling
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,7 +103,8 @@ data class UpdateUiState(
  */
 class GitHubUpdateManager(
     private val context: Context,
-    private val repository: PulseCallRepository
+    private val repository: PulseCallRepository,
+    private val localSignaling: LocalNetworkSignaling? = null
 ) {
     companion object {
         const val EXTRA_OPEN_UPDATE = "ourcall_open_update_screen"
@@ -117,13 +119,25 @@ class GitHubUpdateManager(
 
         fun normalizeRepoSlug(raw: String): String {
             val trimmed = raw.trim()
+                .removePrefix("https://api.github.com/repos/")
+                .removePrefix("http://api.github.com/repos/")
+                .removePrefix("https://www.github.com/")
+                .removePrefix("http://www.github.com/")
                 .removePrefix("https://github.com/")
                 .removePrefix("http://github.com/")
+                .removePrefix("www.github.com/")
                 .removePrefix("github.com/")
+                .substringBefore("?")
+                .substringBefore("#")
                 .removeSuffix(".git")
                 .trim('/')
             val parts = trimmed.split("/").filter { it.isNotBlank() }
             return if (parts.size >= 2) "${parts[0]}/${parts[1]}" else trimmed
+        }
+
+        fun toGitHubRepoUrl(raw: String): String {
+            val slug = normalizeRepoSlug(raw)
+            return if (REPO_SLUG_REGEX.matches(slug)) "https://github.com/$slug" else ""
         }
 
         fun isValidRepoSlug(raw: String): Boolean {
@@ -141,6 +155,8 @@ class GitHubUpdateManager(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+    private var remoteSourceObserverJob: Job? = null
+    private var adminSeedJob: Job? = null
     private var downloadJob: Job? = null
     private var lastNotifiedReleaseKey: String? = null
 
@@ -150,6 +166,44 @@ class GitHubUpdateManager(
     fun startBackgroundMonitoring() {
         if (monitorJob?.isActive == true) return
         ensureNotificationChannel()
+
+        // Observe live Firebase RTDB /update_source changes so all devices switch immediately when Admin edits it
+        if (remoteSourceObserverJob?.isActive != true && localSignaling != null) {
+            remoteSourceObserverJob = scope.launch {
+                var lastAppliedSlug = ""
+                localSignaling.remoteUpdateSource.collect { remote ->
+                    val slug = remote?.repoSlug?.let(::normalizeRepoSlug).orEmpty()
+                    if (isValidRepoSlug(slug) && !slug.equals(lastAppliedSlug, ignoreCase = true)) {
+                        lastAppliedSlug = slug
+                        val currentSettings = repository.settingsFlow.first()
+                        if (!currentSettings.githubRepoSlug.equals(slug, ignoreCase = true)) {
+                            repository.setGithubRepoSlug(slug)
+                        }
+                        if (currentSettings.autoCheckUpdates) {
+                            checkForUpdatesInternal(manual = false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // If an Admin connects and Firebase RTDB /update_source does not exist yet, auto-seed it with the active repo
+        if (adminSeedJob?.isActive != true && localSignaling != null) {
+            adminSeedJob = scope.launch {
+                localSignaling.isAdmin.collect { admin ->
+                    if (admin && localSignaling.remoteUpdateSource.value == null) {
+                        val settings = repository.settingsFlow.first()
+                        val seedSlug = normalizeRepoSlug(
+                            settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                        )
+                        if (isValidRepoSlug(seedSlug)) {
+                            localSignaling.seedUpdateSourceIfMissing(seedSlug)
+                        }
+                    }
+                }
+            }
+        }
+
         monitorJob = scope.launch {
             // Automatically remove any downloaded OurCall APK files for versions already installed
             cleanupAlreadyInstalledUpdateApks()
@@ -157,15 +211,32 @@ class GitHubUpdateManager(
             delay(2500L)
             while (isActive) {
                 val settings = repository.settingsFlow.first()
-                val effectiveSlug = normalizeRepoSlug(
-                    settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
-                )
+                val effectiveSlug = resolveEffectiveRepoSlug(settings.githubRepoSlug, fetchRemoteLive = true)
                 if (settings.autoCheckUpdates && isValidRepoSlug(effectiveSlug)) {
                     checkForUpdatesInternal(manual = false)
                 }
                 delay(BACKGROUND_POLL_INTERVAL_MS)
             }
         }
+    }
+
+    private suspend fun resolveEffectiveRepoSlug(
+        localSettingsSlug: String,
+        fetchRemoteLive: Boolean
+    ): String {
+        val remoteSource = if (fetchRemoteLive) {
+            localSignaling?.fetchRemoteUpdateSourceOnce() ?: localSignaling?.remoteUpdateSource?.value
+        } else {
+            localSignaling?.remoteUpdateSource?.value
+        }
+        val rtdbSlug = remoteSource?.repoSlug?.let(::normalizeRepoSlug).orEmpty()
+        if (isValidRepoSlug(rtdbSlug)) {
+            if (!localSettingsSlug.equals(rtdbSlug, ignoreCase = true)) {
+                runCatching { repository.setGithubRepoSlug(rtdbSlug) }
+            }
+            return rtdbSlug
+        }
+        return normalizeRepoSlug(localSettingsSlug.ifBlank { BuildConfig.GITHUB_REPO })
     }
 
     /**
@@ -229,9 +300,7 @@ class GitHubUpdateManager(
         if (System.currentTimeMillis() - current.lastCheckedMillis < RESUME_CHECK_MIN_GAP_MS) return
         scope.launch {
             val settings = repository.settingsFlow.first()
-            val effectiveSlug = normalizeRepoSlug(
-                settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
-            )
+            val effectiveSlug = resolveEffectiveRepoSlug(settings.githubRepoSlug, fetchRemoteLive = true)
             if (settings.autoCheckUpdates && isValidRepoSlug(effectiveSlug)) {
                 checkForUpdatesInternal(manual = false)
             }
@@ -636,11 +705,9 @@ class GitHubUpdateManager(
 
     private suspend fun checkForUpdatesInternal(manual: Boolean): String {
         val settings = repository.settingsFlow.first()
-        val slug = normalizeRepoSlug(
-            settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
-        )
+        val slug = resolveEffectiveRepoSlug(settings.githubRepoSlug, fetchRemoteLive = true)
         if (!REPO_SLUG_REGEX.matches(slug)) {
-            val msg = "Link your GitHub repo (owner/repo) in Settings to check for updates."
+            val msg = "No GitHub update source configured yet."
             if (manual) {
                 _state.update { it.copy(isChecking = false, statusMessage = msg) }
             }

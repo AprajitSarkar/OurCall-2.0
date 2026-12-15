@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.HighQuality
@@ -115,6 +116,7 @@ import com.example.data.local.ResolutionOption
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.diagnostics.AppDiagnosticsLogger
+import com.example.p2p.RemoteUpdateSource
 import com.example.ui.components.CustomAppStatusRow
 import com.example.ui.components.EncryptedBackupSettingsSection
 import com.example.ui.components.HairlineDivider
@@ -156,6 +158,8 @@ fun SettingsScreen(
     onBackgroundStyleChanged: (AppBackgroundStyle) -> Unit = {},
     onSurfaceTransparencyChanged: (Float) -> Unit = {},
     updateState: UpdateUiState = UpdateUiState(),
+    remoteUpdateSource: RemoteUpdateSource? = null,
+    onUpdateGlobalSource: (String) -> Unit = {},
     onGithubRepoSlugChanged: (String) -> Unit = {},
     onAutoCheckUpdatesChanged: (Boolean) -> Unit = {},
     onCheckUpdatesNow: () -> Unit = {},
@@ -176,8 +180,18 @@ fun SettingsScreen(
     val context = LocalContext.current
     val deviceCaps = remember(context) { CameraCapabilityHelper.queryDeviceCapabilities(context) }
     val diagnosticsCount = remember(context) { AppDiagnosticsLogger.loadEntries(context).size }
+    val effectiveUpdateRepoSlug = remember(remoteUpdateSource?.repoSlug, settings.githubRepoSlug) {
+        remoteUpdateSource?.repoSlug?.takeIf { it.isNotBlank() }
+            ?: settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+    }
+    val effectiveUpdateUrl = remember(remoteUpdateSource?.url, effectiveUpdateRepoSlug) {
+        remoteUpdateSource?.url?.takeIf { it.isNotBlank() }
+            ?: GitHubUpdateManager.toGitHubRepoUrl(effectiveUpdateRepoSlug)
+    }
     var showGitHubRepoDialog by remember { mutableStateOf(false) }
-    var repoInput by remember(settings.githubRepoSlug) { mutableStateOf(settings.githubRepoSlug) }
+    var repoInput by remember(effectiveUpdateRepoSlug) { mutableStateOf(effectiveUpdateRepoSlug) }
+    var showAdminUpdateSourceDialog by remember { mutableStateOf(false) }
+    var adminUpdateSourceInput by remember(effectiveUpdateUrl) { mutableStateOf(effectiveUpdateUrl) }
     var cameraQualityExpanded by remember { mutableStateOf(false) }
     var screenShareQualityExpanded by remember { mutableStateOf(false) }
     val myAvatarVer by AvatarStore.myAvatarVersion.collectAsState()
@@ -254,6 +268,79 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showGitHubRepoDialog = false }) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.primary)
+                }
+            }
+        )
+    }
+
+    if (showAdminUpdateSourceDialog && isAdmin) {
+        val previewUrl = GitHubUpdateManager.toGitHubRepoUrl(adminUpdateSourceInput)
+        val isValidSource = adminUpdateSourceInput.isNotBlank() && GitHubUpdateManager.isValidRepoSlug(adminUpdateSourceInput)
+        AlertDialog(
+            onDismissRequest = { showAdminUpdateSourceDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = {
+                Text(
+                    text = "Global Update Source",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Paste a GitHub repository link (or owner/repo). Saved to Firebase Realtime Database so every OurCall user checks this source automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = adminUpdateSourceInput,
+                        onValueChange = { adminUpdateSourceInput = it },
+                        singleLine = true,
+                        label = { Text("GitHub Update Source Link") },
+                        placeholder = { Text("https://github.com/owner/OurCall") },
+                        isError = adminUpdateSourceInput.isNotBlank() && !isValidSource,
+                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                            focusedLabelColor = MaterialTheme.colorScheme.primary,
+                            unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            cursorColor = MaterialTheme.colorScheme.primary
+                        ),
+                        supportingText = {
+                            if (adminUpdateSourceInput.isNotBlank() && !isValidSource) {
+                                Text("Enter a valid GitHub URL (e.g. https://github.com/owner/repo)")
+                            } else if (previewUrl.isNotBlank()) {
+                                Text("Resolved link: $previewUrl", fontFamily = MonoFontFamily)
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("admin_update_source_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = isValidSource,
+                    onClick = {
+                        onUpdateGlobalSource(previewUrl)
+                        showAdminUpdateSourceDialog = false
+                    },
+                    modifier = Modifier.testTag("save_admin_update_source_button")
+                ) {
+                    Text("Save & Check")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAdminUpdateSourceDialog = false }) {
                     Text("Cancel", color = MaterialTheme.colorScheme.primary)
                 }
             }
@@ -863,6 +950,82 @@ fun SettingsScreen(
                     FullHairline()
                 }
 
+                // Section: Admin Controls (Global Update Source via Firebase RTDB)
+                if (isAdmin) {
+                    item {
+                        SectionLabel("ADMIN")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    adminUpdateSourceInput = effectiveUpdateUrl
+                                    showAdminUpdateSourceDialog = true
+                                }
+                                .padding(horizontal = 20.dp, vertical = 14.dp)
+                                .testTag("admin_update_source_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Public,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Current Update Source",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = RoundedCornerShape(50)
+                                    ) {
+                                        Text(
+                                            text = "Live DB",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = effectiveUpdateUrl.ifBlank { "Tap to set GitHub update source link" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = if (effectiveUpdateUrl.isNotBlank()) MonoFontFamily else null,
+                                    color = if (effectiveUpdateUrl.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = if (remoteUpdateSource != null) {
+                                        "Synced in Realtime Database • Tap to change for all users"
+                                    } else {
+                                        "Tap to publish update source link to Realtime Database"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Filled.Edit,
+                                contentDescription = "Edit global update source",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        FullHairline()
+                    }
+                }
+
                 // Section: App Updates (GitHub Releases)
                 item {
                     SectionLabel("APP UPDATES (GITHUB)")
@@ -870,8 +1033,13 @@ fun SettingsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                repoInput = settings.githubRepoSlug
-                                showGitHubRepoDialog = true
+                                if (isAdmin) {
+                                    adminUpdateSourceInput = effectiveUpdateUrl
+                                    showAdminUpdateSourceDialog = true
+                                } else {
+                                    repoInput = effectiveUpdateRepoSlug
+                                    showGitHubRepoDialog = true
+                                }
                             }
                             .padding(horizontal = 20.dp, vertical = 14.dp)
                             .testTag("link_github_repo_row"),
@@ -886,15 +1054,15 @@ fun SettingsScreen(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Linked GitHub Repository",
+                                text = "Update Source",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = settings.githubRepoSlug.ifBlank { "Tap to link owner/repo (auto-linked on GitHub builds)" },
+                                text = effectiveUpdateUrl.ifBlank { "Tap to link owner/repo (auto-linked on GitHub builds)" },
                                 style = MaterialTheme.typography.bodySmall,
-                                fontFamily = if (settings.githubRepoSlug.isNotBlank()) MonoFontFamily else null,
-                                color = if (settings.githubRepoSlug.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                fontFamily = if (effectiveUpdateUrl.isNotBlank()) MonoFontFamily else null,
+                                color = if (effectiveUpdateUrl.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Icon(
@@ -1011,8 +1179,8 @@ fun SettingsScreen(
 
                 // Section: About & Admin Credit
                 item {
-                    val resolvedRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
-                    val githubUrl = if (resolvedRepoSlug.isNotBlank()) "https://github.com/$resolvedRepoSlug" else ""
+                    val resolvedRepoSlug = effectiveUpdateRepoSlug
+                    val githubUrl = effectiveUpdateUrl
 
                     SectionLabel("ABOUT")
                     Row(
@@ -1027,6 +1195,9 @@ fun SettingsScreen(
                                             }
                                         )
                                     }
+                                } else if (isAdmin) {
+                                    adminUpdateSourceInput = effectiveUpdateUrl
+                                    showAdminUpdateSourceDialog = true
                                 } else {
                                     repoInput = settings.githubRepoSlug
                                     showGitHubRepoDialog = true

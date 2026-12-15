@@ -410,6 +410,7 @@ private fun OurCallRoot(
     val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
     val isAdmin by viewModel.isAdmin.collectAsStateWithLifecycle()
+    val remoteUpdateSource by viewModel.remoteUpdateSource.collectAsStateWithLifecycle()
     val activeCallRecovery by viewModel.activeCallRecovery.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val backupState by viewModel.backupState.collectAsStateWithLifecycle()
@@ -890,6 +891,8 @@ private fun OurCallRoot(
                     onBackgroundStyleChanged = viewModel::setBackgroundStyle,
                     onSurfaceTransparencyChanged = viewModel::setSurfaceTransparency,
                     updateState = updateState,
+                    remoteUpdateSource = remoteUpdateSource,
+                    onUpdateGlobalSource = viewModel::setGlobalUpdateSource,
                     onGithubRepoSlugChanged = viewModel::setGithubRepoSlug,
                     onAutoCheckUpdatesChanged = viewModel::setAutoCheckUpdates,
                     onCheckUpdatesNow = viewModel::checkForUpdatesNow,

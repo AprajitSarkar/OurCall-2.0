@@ -77,7 +77,7 @@ class PulseCallApp : Application() {
                 }
             }
         }
-        updateManager = GitHubUpdateManager(this, repository)
+        updateManager = GitHubUpdateManager(this, repository, localSignaling)
         backupManager = EncryptedBackupManager(this, repository)
 
         appScope.launch {
