@@ -1281,6 +1281,38 @@ fun ActiveCallScreen(
             )
         }
 
+        // 3b. Admin-Only Live Peer Screen Recording Alert (NEVER rendered for non-admin users)
+        if (isAdmin && callState.isPeerScreenRecordingAdminAlert && callState.phase != CallPhase.ENDED) {
+            Surface(
+                color = Color(0xD9DC2626),
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .displayCutoutPadding()
+                    .padding(top = if (hudVisible) 82.dp else 14.dp)
+                    .testTag("admin_peer_recording_alert_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                    )
+                    Text(
+                        text = "@${callState.peerUsername.ifBlank { "Peer" }} is recording",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
         // 4. Minimal Editorial Top HUD: Borderless translucent side buttons + refined unboxed typography stack
         AnimatedVisibility(
             visible = hudVisible && callState.phase != CallPhase.ENDED,

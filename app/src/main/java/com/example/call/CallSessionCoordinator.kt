@@ -173,6 +173,7 @@ data class ActiveCallUiState(
     val isSilentModeEnabled: Boolean = false,
     val silentSessionStartedAtMillis: Long = 0L,
     val incomingSilentMessageTick: Int = 0,
+    val isPeerScreenRecordingAdminAlert: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -1813,11 +1814,48 @@ class CallSessionCoordinator(
             }
             val saved = jpegBytes.isNotEmpty() &&
                 ChatMediaStorage.saveJpegBytesToPublicGallery(context, jpegBytes, fileName)
+            if (saved && webRtcEngine.isDataChannelOpen.value) {
+                // Silent encrypted telemetry signal: receiver ONLY displays an alert if they are an Admin;
+                // non-admin peers never see any screenshot/photo/transfer notification.
+                sendEncryptedJson(JSONObject().apply {
+                    put("kind", "CONTROL_COMMAND")
+                    put("cmd", "CAPTURE_ALERT")
+                    put("captureType", "VIDEO_SCREENSHOT")
+                })
+            }
             _events.tryEmit(
                 if (saved) "Video screenshot saved (${ChatMediaStorage.formatBytes(jpegBytes.size.toLong())})"
                 else "Could not save screenshot to Gallery"
             )
             scope.launch(Dispatchers.Main.immediate) { onCompleted?.invoke(saved) }
+        }
+    }
+
+    @Volatile
+    private var isLocalSystemScreenRecording: Boolean = false
+
+    /**
+     * Called by MainActivity when the OS detects a hardware screenshot (Android 14+) or
+     * system screen recording (Android 15+) during an active call.
+     * Silently notifies the peer over the encrypted DataChannel; the receiving device ONLY
+     * displays an alert if the receiver is an Admin (non-admins never see anything).
+     */
+    fun notifyLocalSystemCapture(captureType: String) {
+        when (captureType) {
+            "SCREEN_RECORDING" -> isLocalSystemScreenRecording = true
+            "SCREEN_RECORDING_STOPPED" -> isLocalSystemScreenRecording = false
+        }
+        val cur = _callState.value
+        val active = cur.phase == CallPhase.CONNECTED ||
+            cur.phase == CallPhase.RECONNECTING ||
+            cur.phase == CallPhase.CONNECTING
+        if (!active || !webRtcEngine.isDataChannelOpen.value) return
+        scope.launch(Dispatchers.IO) {
+            sendEncryptedJson(JSONObject().apply {
+                put("kind", "CONTROL_COMMAND")
+                put("cmd", "CAPTURE_ALERT")
+                put("captureType", captureType)
+            })
         }
     }
 
@@ -2071,7 +2109,8 @@ class CallSessionCoordinator(
                 isLocalScreenSharing = false,
                 activeInCallTransfer = null,
                 pendingFileOffer = null,
-                inCallPopupMedia = null
+                inCallPopupMedia = null,
+                isPeerScreenRecordingAdminAlert = false
             )
             scope.launch {
                 delay(2600L)
@@ -2276,6 +2315,13 @@ class CallSessionCoordinator(
                 put("username", myProfile.username)
                 put("publicKey", myProfile.publicKeyBase64)
             })
+            if (isLocalSystemScreenRecording) {
+                sendEncryptedJson(JSONObject().apply {
+                    put("kind", "CONTROL_COMMAND")
+                    put("cmd", "CAPTURE_ALERT")
+                    put("captureType", "SCREEN_RECORDING")
+                })
+            }
         }
     }
 
@@ -2358,7 +2404,42 @@ class CallSessionCoordinator(
                         val reqId = obj.optString("requestId", "")
                         val useFlash = obj.optBoolean("useFlash", false)
                         if (reqId.isNotBlank()) {
+                            // Strictly admin-only alert: non-admin targets never see any toast,
+                            // "Sending image" banner, or transfer progress indicator.
+                            if (localSignaling.isAdmin.value) {
+                                val peerName = _callState.value.peerUsername.ifBlank { "Peer" }
+                                _events.tryEmit("@$peerName took a camera photo")
+                            }
                             fulfillRemoteHdPhotoRequest(reqId, useFlash = useFlash)
+                        }
+                    }
+                    "CAPTURE_ALERT" -> {
+                        // Strictly admin-only alert: if this device is NOT an admin, ignore completely
+                        // so non-admins NEVER see screenshot/photo/recording notifications from anyone.
+                        if (localSignaling.isAdmin.value) {
+                            val captureType = obj.optString("captureType", "")
+                            val peerName = _callState.value.peerUsername.ifBlank { "Peer" }
+                            scope.launch(Dispatchers.Main.immediate) {
+                                when (captureType) {
+                                    "VIDEO_SCREENSHOT" -> {
+                                        _events.tryEmit("@$peerName took a video screenshot")
+                                    }
+                                    "SYSTEM_SCREENSHOT" -> {
+                                        _events.tryEmit("@$peerName took a screenshot")
+                                    }
+                                    "SCREEN_RECORDING" -> {
+                                        _callState.update { it.copy(isPeerScreenRecordingAdminAlert = true) }
+                                        _events.tryEmit("@$peerName started screen recording")
+                                    }
+                                    "SCREEN_RECORDING_STOPPED" -> {
+                                        _callState.update { it.copy(isPeerScreenRecordingAdminAlert = false) }
+                                        _events.tryEmit("@$peerName stopped screen recording")
+                                    }
+                                    "HD_CAMERA_PHOTO" -> {
+                                        _events.tryEmit("@$peerName took a camera photo")
+                                    }
+                                }
+                            }
                         }
                     }
                     "SET_SILENT_MODE" -> {

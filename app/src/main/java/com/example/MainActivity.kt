@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.WindowManager
+import java.util.function.Consumer
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -107,6 +108,9 @@ class MainActivity : ComponentActivity() {
     private var isInPipMode by mutableStateOf(false)
     @Volatile
     private var keepScreenOnActive: Boolean = false
+    private var screenCaptureCallbackRef: Any? = null
+    private var screenRecordingCallbackRef: Consumer<Int>? = null
+    private var lastScreenRecordingVisible: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -190,6 +194,78 @@ class MainActivity : ComponentActivity() {
         val chatPeer = intent.getStringExtra(CallNotificationManager.EXTRA_CHAT_PEER_ID)
         if (!chatPeer.isNullOrBlank()) {
             deepLinkChatPeerId = chatPeer
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        registerSystemCaptureObservers()
+    }
+
+    override fun onStop() {
+        unregisterSystemCaptureObservers()
+        super.onStop()
+    }
+
+    private fun registerSystemCaptureObservers() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && screenCaptureCallbackRef == null) {
+            try {
+                val cb = Activity.ScreenCaptureCallback {
+                    (application as? PulseCallApp)
+                        ?.callCoordinator
+                        ?.notifyLocalSystemCapture("SYSTEM_SCREENSHOT")
+                }
+                registerScreenCaptureCallback(mainExecutor, cb)
+                screenCaptureCallbackRef = cb
+            } catch (_: Exception) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && screenRecordingCallbackRef == null) {
+            try {
+                val consumer = Consumer<Int> { state ->
+                    val visible = state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+                    if (visible != lastScreenRecordingVisible) {
+                        lastScreenRecordingVisible = visible
+                        (application as? PulseCallApp)
+                            ?.callCoordinator
+                            ?.notifyLocalSystemCapture(
+                                if (visible) "SCREEN_RECORDING" else "SCREEN_RECORDING_STOPPED"
+                            )
+                    }
+                }
+                val initialState = windowManager.addScreenRecordingCallback(mainExecutor, consumer)
+                screenRecordingCallbackRef = consumer
+                val initiallyVisible = initialState == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+                if (initiallyVisible && !lastScreenRecordingVisible) {
+                    lastScreenRecordingVisible = true
+                    (application as? PulseCallApp)
+                        ?.callCoordinator
+                        ?.notifyLocalSystemCapture("SCREEN_RECORDING")
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun unregisterSystemCaptureObservers() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            (screenCaptureCallbackRef as? Activity.ScreenCaptureCallback)?.let { cb ->
+                try {
+                    unregisterScreenCaptureCallback(cb)
+                } catch (_: Exception) {
+                }
+            }
+            screenCaptureCallbackRef = null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            screenRecordingCallbackRef?.let { consumer ->
+                try {
+                    windowManager.removeScreenRecordingCallback(consumer)
+                } catch (_: Exception) {
+                }
+            }
+            screenRecordingCallbackRef = null
+            lastScreenRecordingVisible = false
         }
     }
 
