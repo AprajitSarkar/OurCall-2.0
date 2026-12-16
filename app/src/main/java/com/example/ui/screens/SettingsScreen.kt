@@ -58,10 +58,12 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SyncLock
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -117,6 +119,7 @@ import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.p2p.RemoteUpdateSource
+import com.example.p2p.RtdbPresenceStatus
 import com.example.ui.components.CustomAppStatusRow
 import com.example.ui.components.EncryptedBackupSettingsSection
 import com.example.ui.components.HairlineDivider
@@ -175,7 +178,9 @@ fun SettingsScreen(
     onResetBackupState: () -> Unit = {},
     onOpenBackupFolder: () -> Unit = {},
     onShareBackupZip: (Uri, String) -> Unit = { _, _ -> },
-    onTriggerRecoveryScan: () -> Unit
+    onTriggerRecoveryScan: () -> Unit,
+    rtdbStatus: RtdbPresenceStatus = RtdbPresenceStatus(),
+    onRetryRtdbSync: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val deviceCaps = remember(context) { CameraCapabilityHelper.queryDeviceCapabilities(context) }
@@ -918,22 +923,56 @@ fun SettingsScreen(
                 // Section: Anonymous Firebase Realtime Database Handshake Relay
                 item {
                     SectionLabel(stringResource(R.string.settings_handshake_section))
+                    val isFullySynced = rtdbStatus.isConnected &&
+                        rtdbStatus.isUsernameSynced &&
+                        rtdbStatus.isPairCodeSynced
+                    val hasSyncError = !rtdbStatus.errorMessage.isNullOrBlank() || rtdbStatus.needsRulesPublish
+                    val statusIcon = when {
+                        isFullySynced -> Icons.Filled.CloudDone
+                        hasSyncError -> Icons.Filled.Warning
+                        else -> Icons.Filled.Sync
+                    }
+                    val statusTint = when {
+                        isFullySynced -> OnlinePulseGreen
+                        hasSyncError -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    val activeUserLabel = rtdbStatus.activeUsername
+                        .ifBlank { profile?.username.orEmpty() }
+                        .trim()
+                    val statusHeadline = when {
+                        isFullySynced && activeUserLabel.isNotBlank() && rtdbStatus.activePairCode.isNotBlank() ->
+                            "Online & Synced • @$activeUserLabel • Code ${rtdbStatus.activePairCode}"
+                        isFullySynced ->
+                            "Online & Synced"
+                        rtdbStatus.needsRulesPublish ->
+                            "Sync blocked by Firebase rules — deploy database.rules.json or tap Retry"
+                        !rtdbStatus.errorMessage.isNullOrBlank() ->
+                            rtdbStatus.errorMessage ?: "Sync error"
+                        rtdbStatus.isConnected && !rtdbStatus.isUsernameSynced ->
+                            "Connected • Syncing username & presence..."
+                        rtdbStatus.isConnected && !rtdbStatus.isPairCodeSynced ->
+                            "Connected • Syncing peer code..."
+                        else ->
+                            "Connecting to Firebase Realtime Database..."
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 20.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.CloudDone,
+                            imageVector = statusIcon,
                             contentDescription = null,
-                            tint = OnlinePulseGreen,
+                            tint = statusTint,
                             modifier = Modifier.size(22.dp)
                         )
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
                                 text = "Anonymous Firebase Realtime Handshake",
@@ -941,9 +980,31 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
+                                text = statusHeadline,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = statusTint,
+                                modifier = Modifier.testTag("rtdb_sync_status_text")
+                            )
+                            Text(
                                 text = "No login required • Signals are E2EE and deleted immediately after delivery. All chats & media stay 100% encrypted locally.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onRetryRtdbSync,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier.testTag("retry_rtdb_sync_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "Sync presence now",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (hasSyncError) "Retry" else "Sync",
+                                style = MaterialTheme.typography.labelMedium
                             )
                         }
                     }

@@ -207,6 +207,10 @@ class LocalNetworkSignaling(
     private val internetRelay: InternetSignalingRelay by lazy {
         InternetSignalingRelay(context.applicationContext, scope) { rawLine ->
             processRawEnvelopeLine(rawLine, RELAY_HOST)
+        }.apply {
+            onPairCodeCollisionRotated = { newCode ->
+                _myPairCode.value = newCode
+            }
         }
     }
 
@@ -260,6 +264,11 @@ class LocalNetworkSignaling(
 
     val remoteUpdateSource: StateFlow<RemoteUpdateSource?>
         get() = internetRelay.remoteUpdateSource
+
+    val rtdbStatus: StateFlow<RtdbPresenceStatus>
+        get() = internetRelay.rtdbStatus
+
+    fun retryRtdbSync() = internetRelay.ensureOnlineNow()
 
     suspend fun fetchRemoteUpdateSourceOnce(): RemoteUpdateSource? =
         internetRelay.fetchRemoteUpdateSourceOnce()
@@ -2621,12 +2630,13 @@ class LocalNetworkSignaling(
             p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson, waitForConnectMs = 4_500L) ||
                 internetRelay.publishToDevice(targetDeviceId, envelopeJson)
         } else if (isOfflineCapableChat) {
-            val sentDirect = if (isPeerOnlineNow) {
-                p2pDataTransport.sendDirectOrConnect(targetDeviceId, envelopeJson, waitForConnectMs = 2_500L)
-            } else {
-                false
+            // Do NOT block chat texts/receipts/location for 10-30s inside WebRTC DataChannel ICE negotiation.
+            // Open P2P DataChannel already sent via fast-path above; otherwise warm it asynchronously and
+            // deliver immediately via E2EE RTDB /inbox so messages leave SENDING (clock icon) in <300ms.
+            if (isPeerOnlineNow && logicalType != SignalType.LIVE_LOCATION_UPDATE) {
+                p2pDataTransport.ensureConnectedAsync(targetDeviceId)
             }
-            sentDirect || internetRelay.publishToDevice(
+            internetRelay.publishToDevice(
                 targetDeviceId = targetDeviceId,
                 rawEnvelopeJson = envelopeJson,
                 persistForOffline = (logicalType != SignalType.LIVE_LOCATION_UPDATE)
@@ -3533,8 +3543,18 @@ class LocalNetworkSignaling(
                     if (existingFriend.publicKeyBase64.isNotBlank() &&
                         existingFriend.publicKeyBase64 != senderPublicKey
                     ) {
-                        Log.w(TAG, "Rejected call offer: public key mismatch for ${existingFriend.username}")
-                        return
+                        val verifiedDir = internetRelay.lookupPeerByUsername(existingFriend.username)
+                        if (verifiedDir != null &&
+                            verifiedDir.deviceId == senderDeviceId &&
+                            verifiedDir.publicKeyBase64 == senderPublicKey
+                        ) {
+                            repository.updateFriendPublicKey(senderDeviceId, senderPublicKey)
+                            existingFriend = repository.getFriendByDeviceId(senderDeviceId) ?: existingFriend
+                            pendingRecoveryPeers.add(senderDeviceId)
+                        } else {
+                            Log.w(TAG, "Rejected call offer: public key mismatch for ${existingFriend.username}")
+                            return
+                        }
                     }
                     val callId = payload.getString("callId")
                     val callType = CallType.entries.firstOrNull { it.name == payload.optString("callType") }

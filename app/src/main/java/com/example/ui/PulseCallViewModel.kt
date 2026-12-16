@@ -35,8 +35,10 @@ import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.NetworkConnectivityMonitor
 import com.example.p2p.PairingCodec
 import com.example.p2p.RemoteUpdateSource
+import com.example.p2p.RtdbPresenceStatus
 import com.example.p2p.ServerlessInvitePayload
 import com.example.p2p.UsernameClaimResult
+import com.example.crypto.CryptoManager
 import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.update.ApkInstallResult
 import com.example.update.GitHubReleaseInfo
@@ -124,6 +126,8 @@ class PulseCallViewModel(
     val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
     val isAdmin: StateFlow<Boolean> = localSignaling.isAdmin
     val remoteUpdateSource: StateFlow<RemoteUpdateSource?> = localSignaling.remoteUpdateSource
+    val rtdbStatus: StateFlow<RtdbPresenceStatus> = localSignaling.rtdbStatus
+    fun retryRtdbSync() = localSignaling.retryRtdbSync()
     val currentLocationFix: StateFlow<DeviceLocationFix?> = liveLocationManager.currentLocation
     val isLocationProviderEnabled: StateFlow<Boolean> = liveLocationManager.isLocationProviderEnabled
     val activeLiveLocations: StateFlow<Map<String, ActiveLiveLocationShare>> = liveLocationManager.activeShares
@@ -241,22 +245,28 @@ class PulseCallViewModel(
         }
         viewModelScope.launch {
             try {
-                val deviceId = withContext(Dispatchers.IO) {
-                    repository.getProfileOnce()?.deviceId ?: repository.getPersistentDeviceId()
+                val (deviceId, keyPair) = withContext(Dispatchers.IO) {
+                    val existing = repository.getProfileOnce()
+                    val devId = existing?.deviceId ?: repository.getPersistentDeviceId()
+                    val keys = if (existing != null && existing.publicKeyBase64.isNotBlank()) {
+                        CryptoManager.EncodedKeyPair(existing.publicKeyBase64, existing.privateKeyBase64)
+                    } else {
+                        CryptoManager.generateIdentityKeyPair()
+                    }
+                    devId to keys
                 }
-                when (val claim = withContext(Dispatchers.IO) { localSignaling.claimUsername(trimmed, deviceId) }) {
+                when (
+                    val claim = withContext(Dispatchers.IO) {
+                        localSignaling.claimUsername(
+                            username = trimmed,
+                            deviceId = deviceId,
+                            publicKeyBase64 = keyPair.publicKeyBase64
+                        )
+                    }
+                ) {
                     is UsernameClaimResult.Claimed -> {
-                        val savedProfile = withContext(Dispatchers.IO) {
-                            repository.createOrUpdateProfile(trimmed)
-                        }
                         withContext(Dispatchers.IO) {
-                            runCatching {
-                                localSignaling.claimUsername(
-                                    username = trimmed,
-                                    deviceId = savedProfile.deviceId,
-                                    publicKeyBase64 = savedProfile.publicKeyBase64
-                                )
-                            }
+                            repository.createOrUpdateProfile(trimmed, keyPair)
                         }
                         localSignaling.refreshAdvertising()
                         refreshMyPairQrUri()

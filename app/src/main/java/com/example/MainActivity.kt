@@ -419,6 +419,7 @@ private fun OurCallRoot(
     val connectivityBannerState by viewModel.connectivityBannerState.collectAsStateWithLifecycle()
     val currentLocationFix by viewModel.currentLocationFix.collectAsStateWithLifecycle()
     val isLocationProviderEnabled by viewModel.isLocationProviderEnabled.collectAsStateWithLifecycle()
+    val rtdbStatus by viewModel.rtdbStatus.collectAsStateWithLifecycle()
 
     // Navigate automatically to RoomLobbyScreen when creating or joining a Room
     LaunchedEffect(activeRoom?.roomCode) {
@@ -908,7 +909,9 @@ private fun OurCallRoot(
                     onResetBackupState = viewModel::resetBackupState,
                     onOpenBackupFolder = { viewModel.openBackupFolder(context) },
                     onShareBackupZip = { uri, name -> viewModel.shareBackupZip(context, uri, name) },
-                    onTriggerRecoveryScan = viewModel::triggerRecoveryScan
+                    onTriggerRecoveryScan = viewModel::triggerRecoveryScan,
+                    rtdbStatus = rtdbStatus,
+                    onRetryRtdbSync = viewModel::retryRtdbSync
                 )
             }
 

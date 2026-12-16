@@ -89,14 +89,20 @@ class PulseCallRepository(
 
     suspend fun getProfileOnce(): LocalProfileEntity? = dao.getProfileOnce()
 
-    suspend fun createOrUpdateProfile(username: String): LocalProfileEntity {
+    suspend fun createOrUpdateProfile(
+        username: String,
+        preGeneratedKeys: CryptoManager.EncodedKeyPair? = null
+    ): LocalProfileEntity {
         val trimmed = username.trim()
         val existing = dao.getProfileOnce()
         val deviceId = existing?.deviceId ?: getPersistentDeviceId()
-        val keys = if (existing != null && existing.publicKeyBase64.isNotBlank()) {
-            CryptoManager.EncodedKeyPair(existing.publicKeyBase64, existing.privateKeyBase64)
-        } else {
-            CryptoManager.generateIdentityKeyPair()
+        val keys = when {
+            existing != null && existing.publicKeyBase64.isNotBlank() ->
+                CryptoManager.EncodedKeyPair(existing.publicKeyBase64, existing.privateKeyBase64)
+            preGeneratedKeys != null && preGeneratedKeys.publicKeyBase64.isNotBlank() ->
+                preGeneratedKeys
+            else ->
+                CryptoManager.generateIdentityKeyPair()
         }
         val entity = LocalProfileEntity(
             id = 1,
