@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -69,6 +70,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.QrCode2
@@ -130,6 +132,7 @@ import com.example.data.local.LocalProfileEntity
 import com.example.data.local.UserSettings
 import com.example.p2p.DiscoveredPeer
 import com.example.p2p.IncomingFriendRequest
+import com.example.p2p.RtdbPresenceStatus
 import com.example.ui.InviteSessionUiState
 import com.example.ui.components.CustomAppStatusRow
 import com.example.ui.components.FullscreenAvatarViewerDialog
@@ -167,6 +170,8 @@ fun HomeScreen(
     myPairQrUri: String,
     settings: UserSettings,
     inviteState: InviteSessionUiState,
+    rtdbStatus: RtdbPresenceStatus = RtdbPresenceStatus(),
+    onRetryRtdbSync: () -> Unit = {},
     snackbarHostState: SnackbarHostState,
     onOpenSettings: () -> Unit,
     onOpenChat: (FriendEntity) -> Unit,
@@ -550,10 +555,21 @@ fun HomeScreen(
                 }
 
                 // Swipeable HorizontalPager synchronized with Bottom Navigation / Rail
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier.weight(1f)
-                ) { page ->
+                Column(modifier = Modifier.weight(1f)) {
+                    val showRtdbBanner = profile != null &&
+                        (!rtdbStatus.errorMessage.isNullOrBlank() || rtdbStatus.needsRulesPublish)
+                    if (showRtdbBanner) {
+                        RtdbSyncWarningBanner(
+                            rtdbStatus = rtdbStatus,
+                            onRetry = onRetryRtdbSync,
+                            onOpenSettings = onOpenSettings
+                        )
+                    }
+
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.weight(1f)
+                    ) { page ->
                     when (page) {
                         0 -> WhatsAppFriendsPane(
                             searchQuery = searchQuery,
@@ -603,6 +619,87 @@ fun HomeScreen(
                             onCopyFeedback = onShowMessage
                         )
                     }
+                }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RtdbSyncWarningBanner(
+    rtdbStatus: RtdbPresenceStatus,
+    onRetry: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val messageText = when {
+        rtdbStatus.needsRulesPublish ->
+            "Online status blocked by Firebase Rules. Publish database.rules.json in Firebase Console, then tap Retry."
+        !rtdbStatus.errorMessage.isNullOrBlank() ->
+            rtdbStatus.errorMessage
+        else ->
+            "Unable to publish online status right now."
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .widthIn(max = 680.dp)
+                .fillMaxWidth()
+                .testTag("home_rtdb_error_banner")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Warning,
+                    contentDescription = "Online sync warning",
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (rtdbStatus.needsRulesPublish) "Database Rules Blocked Sync" else "Online Sync Issue",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = messageText,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                TextButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("home_rtdb_settings_button")
+                ) {
+                    Text("Details")
+                }
+                FilledTonalButton(
+                    onClick = onRetry,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("home_rtdb_retry_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Retry")
                 }
             }
         }

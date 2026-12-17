@@ -81,10 +81,12 @@ class PulseCallApp : Application() {
         backupManager = EncryptedBackupManager(this, repository)
 
         appScope.launch {
-            runCatching { repository.syncBuildGitHubRepoIfChanged() }
-            runCatching { repository.migrateLegacyPlaintextStorageToEncryptedVault() }
             runCatching { localSignaling.prewarmFirebaseAuth() }
             runCatching { localSignaling.startIfReady() }
+        }
+        appScope.launch {
+            runCatching { repository.syncBuildGitHubRepoIfChanged() }
+            runCatching { repository.migrateLegacyPlaintextStorageToEncryptedVault() }
         }
         OurCallInboxJobService.schedulePeriodic(this)
         updateManager.startBackgroundMonitoring()

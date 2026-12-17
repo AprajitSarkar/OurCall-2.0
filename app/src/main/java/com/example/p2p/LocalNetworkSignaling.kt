@@ -487,7 +487,6 @@ class LocalNetworkSignaling(
                         startServerAndDiscovery(profile, settings.publicDiscoverable)
                     }
                 }
-                return@launch
             }
             syncIdentityNow(profile)
             runCatching { internetRelay.ensureOnlineNow() }

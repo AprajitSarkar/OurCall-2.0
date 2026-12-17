@@ -200,6 +200,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         registerSystemCaptureObservers()
+        (application as? PulseCallApp)?.localSignaling?.onAppForegrounded()
     }
 
     override fun onStop() {
@@ -727,6 +728,8 @@ private fun OurCallRoot(
                     myPairQrUri = myPairQrUri,
                     settings = settings,
                     inviteState = inviteState,
+                    rtdbStatus = rtdbStatus,
+                    onRetryRtdbSync = viewModel::retryRtdbSync,
                     snackbarHostState = snackbarHostState,
                     onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
                     onOpenChat = { friend -> navController.navigate("chat/${friend.friendDeviceId}") },
