@@ -204,6 +204,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        (application as? PulseCallApp)?.localSignaling?.onAppBackgrounded()
         unregisterSystemCaptureObservers()
         super.onStop()
     }
@@ -714,6 +715,22 @@ private fun OurCallRoot(
             }
 
             composable(ROUTE_HOME) {
+                val notificationPermLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { _ -> }
+                LaunchedEffect(profile?.deviceId) {
+                    if (profile != null) {
+                        com.example.p2p.OurCallSyncService.startIfPossible(context)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                }
                 HomeScreen(
                     profile = profile,
                     friends = friends,

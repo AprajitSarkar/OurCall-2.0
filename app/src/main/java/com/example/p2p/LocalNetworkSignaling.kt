@@ -337,6 +337,9 @@ class LocalNetworkSignaling(
     @Volatile
     var activeOpenChatPeerId: String? = null
 
+    @Volatile
+    var isAppInForeground: Boolean = false
+
     fun regeneratePairCode() {
         val nextCode = PairingCodec.generateFiveDigitCode("${System.nanoTime()}-${UUID.randomUUID()}")
         _myPairCode.value = nextCode
@@ -477,9 +480,17 @@ class LocalNetworkSignaling(
      * Called when MainActivity resumes so real-time database presence immediately flips back
      * to online=true and any pending offline pairings, recoveries, or queued messages flush now.
      */
+    fun onAppBackgrounded() {
+        isAppInForeground = false
+        OurCallInboxJobService.scheduleAll(context)
+        OurCallSyncService.startIfPossible(context)
+    }
+
     fun onAppForegrounded() {
+        isAppInForeground = true
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
+            OurCallSyncService.startIfPossible(context)
             if (!isRunning) {
                 val settings = repository.settingsFlow.first()
                 startMutex.withLock {
@@ -2620,7 +2631,17 @@ class LocalNetworkSignaling(
             rtdbOnlinePeers[targetDeviceId] == true
 
         val crossNetworkSent = if (logicalType in HANDSHAKE_RELAY_TYPES) {
-            internetRelay.publishToDevice(targetDeviceId, envelopeJson)
+            if (logicalType == SignalType.CALL_OFFER) {
+                internetRelay.publishToDevice(
+                    targetDeviceId = targetDeviceId,
+                    rawEnvelopeJson = envelopeJson,
+                    persistForOffline = false,
+                    customTtlMs = 45_000L,
+                    attachOnDisconnectRemove = false
+                )
+            } else {
+                internetRelay.publishToDevice(targetDeviceId, envelopeJson)
+            }
         } else if (logicalType == SignalType.TYPING_STATUS) {
             p2pDataTransport.sendIfAlreadyOpen(targetDeviceId, envelopeJson)
         } else if (logicalType == SignalType.HELLO || logicalType == SignalType.HELLO_ACK) {
@@ -3183,7 +3204,7 @@ class LocalNetworkSignaling(
                     val msgId = payload.getString("messageId")
                     val text = payload.getString("text")
                     val createdAt = payload.optLong("createdAt", System.currentTimeMillis())
-                    val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                    val isChatCurrentlyOpen = isAppInForeground && activeOpenChatPeerId == senderDeviceId
                     val alreadyExists = repository.getChatMessageById(msgId) != null
                     if (!alreadyExists) {
                         val entity = ChatMessageEntity(
@@ -3240,7 +3261,7 @@ class LocalNetworkSignaling(
                     } else {
                         ChatMessageType.LOCATION.name
                     }
-                    val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                    val isChatCurrentlyOpen = isAppInForeground && activeOpenChatPeerId == senderDeviceId
                     val existing = repository.getChatMessageById(msgId)
                     if (existing == null) {
                         val entity = ChatMessageEntity(
@@ -3306,7 +3327,7 @@ class LocalNetworkSignaling(
                     val alreadyExists = repository.getChatMessageById(logId) != null
                     if (!alreadyExists) {
                         val peerName = existingFriend?.username ?: senderUsername
-                        val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                        val isChatCurrentlyOpen = isAppInForeground && activeOpenChatPeerId == senderDeviceId
                         repository.recordCall(
                             callId = callId,
                             friendDeviceId = senderDeviceId,
@@ -3403,7 +3424,7 @@ class LocalNetworkSignaling(
                             ChatMediaStorage.saveFileToPublicGallery(context, savedFile, buffer.mime)
                         }
 
-                        val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                        val isChatCurrentlyOpen = isAppInForeground && activeOpenChatPeerId == senderDeviceId
                         val entity = ChatMessageEntity(
                             messageId = msgId,
                             peerDeviceId = senderDeviceId,

@@ -32,8 +32,22 @@ class OurCallInboxJobService : JobService() {
             try {
                 val delivered = app.localSignaling.pollBackgroundInboxOnce()
                 Log.d(TAG, "Background inbox sync finished (delivered=$delivered)")
-                // Allow brief window for any incoming envelope handlers & notifications to settle
-                delay(2_500L)
+                // Allow brief window for any incoming envelope handlers & notifications to settle;
+                // if an incoming call starts ringing, keep the job alive up to 40s so the OS won't
+                // kill the process mid-ring before the user answers!
+                var waitedMs = 0L
+                val settleMs = 4_000L
+                while (waitedMs < settleMs) {
+                    delay(500L)
+                    waitedMs += 500L
+                }
+                var callWaitMs = 0L
+                while (app.callCoordinator.callState.value.phase == com.example.call.CallPhase.INCOMING_RINGING &&
+                    callWaitMs < 40_000L
+                ) {
+                    delay(500L)
+                    callWaitMs += 500L
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Background inbox sync warning: ${t.message}")
             } finally {

@@ -1011,6 +1011,194 @@ fun SettingsScreen(
                     FullHairline()
                 }
 
+                // Section: Background Delivery (Calls & Messages when Closed / After Reboot)
+                item {
+                    SectionLabel("BACKGROUND DELIVERY")
+                    val pm = remember(context) {
+                        context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+                    }
+                    val isBatteryUnrestricted = remember(context) {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                            pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                        } else {
+                            true
+                        }
+                    }
+                    val notificationsEnabled = remember(context) {
+                        com.example.call.CallNotificationManager.areNotificationsEnabledCompat(context)
+                    }
+                    val fullScreenAllowed = remember(context) {
+                        com.example.call.CallNotificationManager.canUseFullScreenIntentCompat(context)
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val opened = runCatching {
+                                    context.startActivity(
+                                        Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }.isSuccess
+                                if (!opened) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.parse("package:${context.packageName}")
+                                            ).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("settings_battery_optimization_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Sync,
+                            contentDescription = null,
+                            tint = if (isBatteryUnrestricted) OnlinePulseGreen else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Background Keep-Alive & Battery",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (isBatteryUnrestricted) {
+                                    "Unrestricted • Ready for calls & messages even when closed or after restart."
+                                } else {
+                                    "Battery optimized • Tap and set OurCall to Unrestricted (and enable Autostart on Xiaomi/MIUI)."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isBatteryUnrestricted) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Open battery optimization settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    HairlineDivider(startIndent = 58.dp)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                runCatching {
+                                    val intent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                        Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                            putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    } else {
+                                        Intent(
+                                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:${context.packageName}")
+                                        ).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    }
+                                    context.startActivity(intent)
+                                }
+                            }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("settings_notifications_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.OpenInNew,
+                            contentDescription = null,
+                            tint = if (notificationsEnabled) OnlinePulseGreen else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Call & Message Notifications",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (notificationsEnabled) {
+                                    "Enabled • You can hide \"Background Connection\" channel without muting calls."
+                                } else {
+                                    "Blocked • Tap to allow notifications so calls and messages alert you."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (notificationsEnabled) OnlinePulseGreen else MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Open notification settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        HairlineDivider(startIndent = 58.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                                Uri.parse("package:${context.packageName}")
+                                            ).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 20.dp, vertical = 14.dp)
+                                .testTag("settings_fullscreen_call_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Videocam,
+                                contentDescription = null,
+                                tint = if (fullScreenAllowed) OnlinePulseGreen else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Full-Screen Incoming Calls",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (fullScreenAllowed) {
+                                        "Allowed • Incoming calls wake the lock screen automatically."
+                                    } else {
+                                        "Disabled • Tap to let incoming calls pop up over your lock screen."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (fullScreenAllowed) OnlinePulseGreen else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Filled.ChevronRight,
+                                contentDescription = "Open full-screen intent settings",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    FullHairline()
+                }
+
                 // Section: Admin Controls (Global Update Source via Firebase RTDB)
                 if (isAdmin) {
                     item {

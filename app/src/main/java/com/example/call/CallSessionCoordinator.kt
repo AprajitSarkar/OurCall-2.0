@@ -407,6 +407,7 @@ class CallSessionCoordinator(
                     screenshotCaptureMode = settings.screenshotCaptureMode,
                     screenshotFlashEnabled = settings.screenshotFlashEnabled
                 )
+                CallNotificationManager.acquireWakeLockBriefly(context, 15_000L)
                 audioRouteManager.startIncomingRinging()
                 CallNotificationManager.showIncomingNotification(context, offer.callerUsername, offer.callType)
             }

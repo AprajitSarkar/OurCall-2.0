@@ -9,7 +9,9 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import com.example.MainActivity
 import com.example.R
@@ -27,9 +29,11 @@ object CallNotificationManager {
     const val CHANNEL_INCOMING = "ourcall_incoming_channel"
     const val CHANNEL_ONGOING = "ourcall_ongoing_live_channel"
     const val CHANNEL_CHAT = "ourcall_chat_channel"
+    const val CHANNEL_BACKGROUND_SYNC = "ourcall_background_sync_channel"
 
     const val NOTIFICATION_ID_INCOMING = 4101
     const val NOTIFICATION_ID_ONGOING = 4102
+    const val NOTIFICATION_ID_BACKGROUND_SYNC = 4103
 
     const val ACTION_ACCEPT_CALL = "com.example.pulsecall.ACTION_ACCEPT_CALL"
     const val ACTION_DECLINE_CALL = "com.example.pulsecall.ACTION_DECLINE_CALL"
@@ -87,9 +91,85 @@ object CallNotificationManager {
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
+        val syncChannel = NotificationChannel(
+            CHANNEL_BACKGROUND_SYNC,
+            "OurCall Background Connection",
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            description = "Keeps OurCall ready to receive incoming calls and messages while closed"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_SECRET
+        }
+
         manager.createNotificationChannel(incomingChannel)
         manager.createNotificationChannel(ongoingChannel)
         manager.createNotificationChannel(chatChannel)
+        manager.createNotificationChannel(syncChannel)
+    }
+
+    fun buildBackgroundSyncNotification(context: Context): Notification {
+        ensureChannels(context)
+        val openIntent = openCallPendingIntent(context, 300).let {
+            val appIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            PendingIntent.getActivity(
+                context,
+                300,
+                appIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+        return NotificationCompat.Builder(context, CHANNEL_BACKGROUND_SYNC)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setContentTitle("OurCall")
+            .setContentText("Ready for incoming calls & messages")
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    fun cancelBackgroundSyncNotification(context: Context) {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(NOTIFICATION_ID_BACKGROUND_SYNC)
+    }
+
+    fun acquireWakeLockBriefly(context: Context, timeoutMs: Long = 10_000L) {
+        try {
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ourcall:incoming_alert")
+            wl.setReferenceCounted(false)
+            wl.acquire(timeoutMs.coerceIn(1_000L, 30_000L))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun areNotificationsEnabledCompat(context: Context): Boolean {
+        return try {
+            NotificationManagerCompat.from(context.applicationContext).areNotificationsEnabled()
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun canUseFullScreenIntentCompat(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.canUseFullScreenIntent()
+            } catch (_: Exception) {
+                true
+            }
+        } else {
+            true
+        }
     }
 
     fun buildIncomingCallNotification(
@@ -259,6 +339,7 @@ object CallNotificationManager {
         previewText: String
     ) {
         ensureChannels(context)
+        acquireWakeLockBriefly(context, 4_000L)
         val notifId = 5000 + (peerDeviceId.hashCode() and 0x0FFF)
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP

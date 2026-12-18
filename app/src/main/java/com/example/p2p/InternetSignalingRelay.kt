@@ -116,8 +116,8 @@ class InternetSignalingRelay(
         private const val CLAIM_TIMEOUT_MS = 10_000L
         private const val LOOKUP_TIMEOUT_MS = 8_000L
         private const val ROOM_SIGNAL_TTL_MS = 12_000L
-        private const val HANDSHAKE_SIGNAL_TTL_MS = 12_000L
-        private const val INBOX_STALE_DROP_MS = 45_000L
+        private const val HANDSHAKE_SIGNAL_TTL_MS = 15_000L
+        private const val INBOX_STALE_DROP_MS = 60_000L
         private const val FALLBACK_RTDB_URL =
             "https://ourcall20-default-rtdb.asia-southeast1.firebasedatabase.app"
         private val USERNAME_KEY_REGEX = Regex("^[a-z0-9_]{3,24}$")
@@ -2177,7 +2177,9 @@ class InternetSignalingRelay(
     fun publishToDevice(
         targetDeviceId: String,
         rawEnvelopeJson: String,
-        persistForOffline: Boolean = false
+        persistForOffline: Boolean = false,
+        customTtlMs: Long? = null,
+        attachOnDisconnectRemove: Boolean = !persistForOffline
     ): Boolean {
         if (targetDeviceId.isBlank()) return false
         val body = encodeWirePayload(rawEnvelopeJson)
@@ -2201,14 +2203,15 @@ class InternetSignalingRelay(
                 }
                 try {
                     val envRef = db.reference.child(NODE_INBOX).child(topic).child(envId)
-                    if (!persistForOffline) {
+                    if (!persistForOffline && attachOnDisconnectRemove) {
                         envRef.onDisconnect().removeValue()
                     }
                     Tasks.await(envRef.setValue(payload), OP_TIMEOUT_SEC, TimeUnit.SECONDS)
                     if (!persistForOffline) {
-                        // Auto-delete ephemeral handshake after short TTL if recipient was offline
+                        val ttlMs = (customTtlMs ?: HANDSHAKE_SIGNAL_TTL_MS).coerceIn(5_000L, 120_000L)
+                        // Auto-delete ephemeral handshake after TTL if recipient stayed offline
                         scope.launch(Dispatchers.IO) {
-                            delay(HANDSHAKE_SIGNAL_TTL_MS)
+                            delay(ttlMs)
                             runCatching { envRef.removeValue() }
                         }
                     }

@@ -83,6 +83,11 @@ class PulseCallApp : Application() {
         appScope.launch {
             runCatching { localSignaling.prewarmFirebaseAuth() }
             runCatching { localSignaling.startIfReady() }
+            runCatching {
+                if (repository.getProfileOnce() != null) {
+                    com.example.p2p.OurCallSyncService.startIfPossible(this@PulseCallApp)
+                }
+            }
         }
         appScope.launch {
             runCatching { repository.syncBuildGitHubRepoIfChanged() }
