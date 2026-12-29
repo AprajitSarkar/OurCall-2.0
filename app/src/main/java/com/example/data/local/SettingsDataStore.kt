@@ -89,7 +89,7 @@ data class UserSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val themePreset: AppThemePreset = AppThemePreset.OBSIDIAN_EMERALD,
     val backgroundStyle: AppBackgroundStyle = AppBackgroundStyle.WHATSAPP_DOODLES,
-    val surfaceTransparency: Float = 0.94f,
+    val surfaceTransparency: Float = 1.0f,
     val videoQualityPreset: VideoQualityPreset = VideoQualityPreset.AUTO_MAX,
     val cameraResolution: ResolutionOption = ResolutionOption.AUTO,
     val cameraFps: FpsOption = FpsOption.FPS_60,
@@ -154,7 +154,7 @@ class SettingsDataStore(private val context: Context) {
             backgroundStyle = prefs[Keys.BACKGROUND_STYLE]?.let { raw ->
                 AppBackgroundStyle.entries.firstOrNull { it.name == raw }
             } ?: AppBackgroundStyle.WHATSAPP_DOODLES,
-            surfaceTransparency = (prefs[Keys.SURFACE_TRANSPARENCY] ?: 0.94f).coerceIn(0.70f, 1.0f),
+            surfaceTransparency = (prefs[Keys.SURFACE_TRANSPARENCY] ?: 1.0f).coerceIn(0.70f, 1.0f),
             videoQualityPreset = prefs[Keys.VIDEO_QUALITY]?.let { raw ->
                 VideoQualityPreset.entries.firstOrNull { it.name == raw }
             } ?: VideoQualityPreset.AUTO_MAX,

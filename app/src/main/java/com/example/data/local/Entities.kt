@@ -37,6 +37,7 @@ enum class ChatDeliveryStatus {
     SENDING,
     SENT,
     DELIVERED,
+    READ,
     FAILED
 }
 
@@ -114,7 +115,11 @@ data class ChatMessageEntity(
     val callType: String? = null,
     val callEndAt: Long = 0L,
     val isVoiceNote: Boolean = false,
-    val viewOnceDurationSeconds: Long = 0L
+    val viewOnceDurationSeconds: Long = 0L,
+    val replyToMessageId: String? = null,
+    val replyToSender: String? = null,
+    val replyToPreview: String? = null,
+    val reactionsJson: String? = null
 )
 
 data class PeerUnreadCount(

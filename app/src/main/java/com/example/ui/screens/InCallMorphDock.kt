@@ -157,6 +157,7 @@ fun MorphingCallDock(
     onRemoteFlipCamera: () -> Unit,
     onRemoteToggleCameraPower: () -> Unit,
     onRemoteToggleBackFlash: (Boolean) -> Unit,
+    onOpenPeerFlashControls: () -> Unit = {},
     onEndCall: () -> Unit,
     onDockVerticalDragDelta: (Float) -> Unit,
     onDockVerticalDragEnd: () -> Unit,
@@ -400,11 +401,16 @@ fun MorphingCallDock(
                 }
 
                 DockMorphMode.VIDEO -> {
+                    val peerFlashActive = if (callState.peerTelemetry.isFrontCamera) {
+                        callState.peerTelemetry.frontFlashStyle != com.example.call.FrontFlashStyle.OFF
+                    } else {
+                        callState.peerTelemetry.isTorchEnabled
+                    }
                     VideoControlsMorphBar(
                         isLocalCamOn = callState.isVideoEnabled,
                         isPeerCamOn = callState.peerTelemetry.isCameraEnabled,
                         isPeerBackCamera = !callState.peerTelemetry.isFrontCamera,
-                        isPeerTorchOn = callState.peerTelemetry.isTorchEnabled,
+                        isPeerTorchOn = peerFlashActive,
                         onToggleLocalCam = {
                             interactionTick++
                             onUserActivity()
@@ -426,7 +432,12 @@ fun MorphingCallDock(
                         onTogglePeerFlash = {
                             interactionTick++
                             onUserActivity()
-                            onRemoteToggleBackFlash(!callState.peerTelemetry.isTorchEnabled)
+                            if (!callState.peerTelemetry.isFrontCamera) {
+                                onRemoteToggleBackFlash(!callState.peerTelemetry.isTorchEnabled)
+                            } else {
+                                onMorphModeChange(DockMorphMode.NONE)
+                                onOpenPeerFlashControls()
+                            }
                         }
                     )
                 }
@@ -870,24 +881,22 @@ private fun VideoControlsMorphBar(
                 onClick = onTogglePeerCam
             )
         }
-        if (isPeerBackCamera) {
-            WaveEntranceItem(
-                delayMs = 84L,
-                direction = WaveDirection.LEFT_TO_RIGHT,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-            ) {
-                MorphControlChip(
-                    icon = if (isPeerTorchOn) Icons.Filled.FlashOn else Icons.Filled.FlashOff,
-                    label = if (isPeerTorchOn) "Flash On" else "Flash",
-                    highlighted = isPeerTorchOn,
-                    highlightColor = Color(0xFFF59E0B),
-                    highlightContent = Color.Black,
-                    testTag = "dock_video_peer_flash",
-                    onClick = onTogglePeerFlash
-                )
-            }
+        WaveEntranceItem(
+            delayMs = 84L,
+            direction = WaveDirection.LEFT_TO_RIGHT,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+        ) {
+            MorphControlChip(
+                icon = if (isPeerTorchOn) Icons.Filled.FlashOn else Icons.Filled.FlashOff,
+                label = if (isPeerTorchOn) "Flash On" else "Flash",
+                highlighted = isPeerTorchOn,
+                highlightColor = Color(0xFFF59E0B),
+                highlightContent = Color.Black,
+                testTag = "dock_video_peer_flash",
+                onClick = onTogglePeerFlash
+            )
         }
     }
 }

@@ -95,6 +95,8 @@ class LocalNetworkSignaling(
             SignalType.TYPING_STATUS,
             SignalType.CHAT_TEXT,
             SignalType.CHAT_DELIVERED,
+            SignalType.CHAT_READ,
+            SignalType.CHAT_REACTION,
             SignalType.CHAT_MEDIA_START,
             SignalType.CHAT_MEDIA_CHUNK,
             SignalType.CHAT_MEDIA_END,
@@ -128,7 +130,9 @@ class LocalNetworkSignaling(
             SignalType.AVATAR_REQUEST,
             SignalType.AVATAR_SYNC_START,
             SignalType.AVATAR_SYNC_CHUNK,
-            SignalType.AVATAR_SYNC_END
+            SignalType.AVATAR_SYNC_END,
+            SignalType.RECOVERY_PROBE,
+            SignalType.RECOVERY_BUNDLE
         )
     }
 
@@ -173,6 +177,9 @@ class LocalNetworkSignaling(
 
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+
+    private val _incomingChatBanners = MutableSharedFlow<IncomingChatBanner>(extraBufferCapacity = 16)
+    val incomingChatBanners: SharedFlow<IncomingChatBanner> = _incomingChatBanners.asSharedFlow()
 
     private val _incomingCallOffers = MutableSharedFlow<IncomingLanCallOffer>(extraBufferCapacity = 8)
     val incomingCallOffers: SharedFlow<IncomingLanCallOffer> = _incomingCallOffers.asSharedFlow()
@@ -318,6 +325,9 @@ class LocalNetworkSignaling(
         val isViewOnce: Boolean,
         val viewOnceDurationSeconds: Long = 0L,
         val isVoiceNote: Boolean,
+        val replyToMessageId: String? = null,
+        val replyToSender: String? = null,
+        val replyToPreview: String? = null,
         val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
     )
 
@@ -373,6 +383,12 @@ class LocalNetworkSignaling(
                 publicKeyBase64 = profile.publicKeyBase64,
                 pairCode = _myPairCode.value
             )
+        }
+    }
+
+    fun onFcmTokenUpdated(token: String) {
+        runCatching {
+            internetRelay.updateFcmToken(token)
         }
     }
 
@@ -482,15 +498,25 @@ class LocalNetworkSignaling(
      */
     fun onAppBackgrounded() {
         isAppInForeground = false
+        internetRelay.setForegroundPresence(false)
         OurCallInboxJobService.scheduleAll(context)
-        OurCallSyncService.startIfPossible(context)
+        OurCallSyncService.stop(context)
     }
 
     fun onAppForegrounded() {
         isAppInForeground = true
+        internetRelay.setForegroundPresence(true)
         scope.launch {
+            val openPeer = activeOpenChatPeerId
+            if (!openPeer.isNullOrBlank()) {
+                val cleared = repository.markPeerMessagesRead(openPeer)
+                if (cleared > 0) {
+                    sendChatReadReceipt(openPeer)
+                }
+            }
             val profile = repository.getProfileOnce() ?: return@launch
-            OurCallSyncService.startIfPossible(context)
+            OurCallSyncService.stop(context)
+            OurCallInboxJobService.schedulePeriodic(context)
             if (!isRunning) {
                 val settings = repository.settingsFlow.first()
                 startMutex.withLock {
@@ -565,6 +591,19 @@ class LocalNetworkSignaling(
             if (multicastLock?.isHeld == true) multicastLock?.release()
         } catch (_: Exception) {
         }
+    }
+
+    suspend fun markOfflineAndStop(username: String, deviceId: String) {
+        runCatching { internetRelay.markCurrentUserOfflineNow(username, deviceId) }
+        stop()
+        _discoveredPeers.value = emptyMap()
+    }
+
+    suspend fun deleteAccountAndStop(username: String, deviceId: String) {
+        runCatching { internetRelay.deleteAccountFromRtdbNow(username, deviceId) }
+        stop()
+        _discoveredPeers.value = emptyMap()
+        _typingPeers.value = emptySet()
     }
 
     private fun startServerAndDiscovery(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
@@ -762,24 +801,51 @@ class LocalNetworkSignaling(
     }
 
     private suspend fun handleFriendDirectoryPresence(record: DirectoryPeerRecord) {
-        val existingFriend = repository.getFriendByDeviceId(record.deviceId) ?: return
+        val matchedById = repository.getFriendByDeviceId(record.deviceId)
+        val matchedByUsername = if (matchedById == null && record.username.isNotBlank()) {
+            repository.getFriendByUsername(record.username)
+        } else {
+            null
+        }
+        val deviceIdChanged = matchedByUsername != null && matchedByUsername.friendDeviceId != record.deviceId
+        val existingFriend = if (deviceIdChanged) {
+            val oldId = matchedByUsername!!.friendDeviceId
+            val migrated = repository.migrateFriendDeviceId(
+                oldFriend = matchedByUsername,
+                newDeviceId = record.deviceId,
+                newUsername = record.username,
+                newPublicKeyBase64 = record.publicKeyBase64,
+                pairingSource = PENDING_RECOVERY_PAIR_SOURCE
+            )
+            pendingRecoveryPeers.remove(oldId)
+            pendingRecoveryPeers.add(record.deviceId)
+            rtdbOnlinePeers.remove(oldId)
+            _discoveredPeers.update { it - oldId }
+            p2pDataTransport.closePeer(oldId)
+            p2pDataTransport.closePeer(record.deviceId)
+            migrated
+        } else {
+            matchedById ?: return
+        }
         if (record.lastSeen > 0L) {
             repository.updateFriendLastSeen(record.deviceId, record.lastSeen)
         }
 
-        // Detect when an existing friend reinstalled on the SAME deviceId (new identity keypair):
-        // update pinned key automatically and schedule mutual re-pair + encrypted P2P recovery bundle.
-        val keyChanged = record.publicKeyBase64.isNotBlank() &&
-            existingFriend.publicKeyBase64.isNotBlank() &&
-            record.publicKeyBase64 != existingFriend.publicKeyBase64
-        if (keyChanged) {
+        // Detect when an existing friend reinstalled on the SAME or a NEW deviceId (new identity keypair):
+        // update pinned key automatically and schedule mutual re-pair + encrypted recovery bundle.
+        val keyChanged = deviceIdChanged || (
+            record.publicKeyBase64.isNotBlank() &&
+                existingFriend.publicKeyBase64.isNotBlank() &&
+                record.publicKeyBase64 != existingFriend.publicKeyBase64
+            )
+        if (keyChanged && !deviceIdChanged) {
             repository.updateFriendPublicKey(record.deviceId, record.publicKeyBase64)
             repository.updateFriendPairingSource(record.deviceId, PENDING_RECOVERY_PAIR_SOURCE)
             pendingRecoveryPeers.add(record.deviceId)
             p2pDataTransport.closePeer(record.deviceId)
         }
 
-        val updatedFriend = if (keyChanged) {
+        val updatedFriend = if (keyChanged && !deviceIdChanged) {
             repository.getFriendByDeviceId(record.deviceId) ?: existingFriend
         } else {
             existingFriend
@@ -792,7 +858,8 @@ class LocalNetworkSignaling(
             val staleLanRoute = current != null &&
                 current.hostAddress != RELAY_HOST &&
                 (System.currentTimeMillis() - current.lastSeenAt) > 15_000L
-            if (current == null || current.hostAddress == RELAY_HOST || staleLanRoute || keyChanged) {
+            val presenceChanged = current != null && current.presenceState != record.presenceState
+            if (current == null || current.hostAddress == RELAY_HOST || staleLanRoute || keyChanged || presenceChanged) {
                 recordDiscoveredPeer(
                     deviceId = record.deviceId,
                     username = updatedFriend.username.ifBlank { record.username },
@@ -800,7 +867,8 @@ class LocalNetworkSignaling(
                     host = if (staleLanRoute || current == null) RELAY_HOST else current.hostAddress,
                     port = if (staleLanRoute || current == null) 0 else current.port,
                     publicDiscoverable = true,
-                    pairCode = record.pairCode
+                    pairCode = record.pairCode,
+                    presenceState = record.presenceState
                 )
             } else {
                 syncMyAvatarToPeer(record.deviceId)
@@ -1680,50 +1748,129 @@ class LocalNetworkSignaling(
         }
     }
 
-    fun sendChatText(peerDeviceId: String, text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+    fun sendChatReadReceipt(peerDeviceId: String, upToCreatedAt: Long = System.currentTimeMillis()) {
+        scope.launch {
+            sendChatReadReceiptNow(peerDeviceId, upToCreatedAt)
+        }
+    }
+
+    suspend fun sendChatReadReceiptNow(peerDeviceId: String, upToCreatedAt: Long = System.currentTimeMillis()) {
+        val profile = repository.getProfileOnce() ?: return
+        val resolved = resolvePeerTarget(peerDeviceId)
+        val peerPubKey = resolved?.third ?: repository.getFriendByDeviceId(peerDeviceId)?.publicKeyBase64.orEmpty()
+        if (peerPubKey.isBlank()) return
+        sendPrivateOrSigned(
+            host = resolved?.first ?: RELAY_HOST,
+            port = resolved?.second ?: 0,
+            targetDeviceId = peerDeviceId,
+            targetPublicKey = peerPubKey,
+            type = SignalType.CHAT_READ,
+            profile = profile,
+            extra = JSONObject().apply { put("upToCreatedAt", upToCreatedAt) }
+        )
+    }
+
+    fun sendMessageReaction(peerDeviceId: String, messageId: String, emoji: String) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            val msgId = UUID.randomUUID().toString()
-            val createdAt = System.currentTimeMillis()
-            val entity = ChatMessageEntity(
-                messageId = msgId,
-                peerDeviceId = peerDeviceId,
-                senderDeviceId = profile.deviceId,
-                isOutgoing = true,
-                messageType = ChatMessageType.TEXT.name,
-                textContent = trimmed,
-                deliveryStatus = ChatDeliveryStatus.SENDING.name,
-                isUnread = false,
-                createdAt = createdAt
-            )
-            repository.saveChatMessage(entity)
-
             val resolved = resolvePeerTarget(peerDeviceId)
-            val friendKey = resolved?.third ?: repository.getFriendByDeviceId(peerDeviceId)?.publicKeyBase64.orEmpty()
-            val targetHost = resolved?.first ?: RELAY_HOST
-            val targetPort = resolved?.second ?: 0
-
-            val sent = sendPrivateOrSigned(
-                host = targetHost,
-                port = targetPort,
+            val peerPubKey = resolved?.third ?: repository.getFriendByDeviceId(peerDeviceId)?.publicKeyBase64.orEmpty()
+            if (peerPubKey.isBlank()) return@launch
+            sendPrivateOrSigned(
+                host = resolved?.first ?: RELAY_HOST,
+                port = resolved?.second ?: 0,
                 targetDeviceId = peerDeviceId,
-                targetPublicKey = friendKey,
-                type = SignalType.CHAT_TEXT,
+                targetPublicKey = peerPubKey,
+                type = SignalType.CHAT_REACTION,
                 profile = profile,
                 extra = JSONObject().apply {
-                    put("messageId", msgId)
-                    put("text", trimmed)
-                    put("createdAt", createdAt)
-                    put("listenPort", localPort)
+                    put("messageId", messageId)
+                    put("emoji", emoji)
                 }
             )
-            repository.updateChatDeliveryStatus(
-                msgId,
-                if (sent) ChatDeliveryStatus.SENT else ChatDeliveryStatus.WAITING_FOR_ONLINE
+        }
+    }
+
+    fun sendChatText(
+        peerDeviceId: String,
+        text: String,
+        replyToMessageId: String? = null,
+        replyToSender: String? = null,
+        replyToPreview: String? = null
+    ) {
+        if (text.trim().isEmpty()) return
+        scope.launch {
+            sendChatTextNow(
+                peerDeviceId = peerDeviceId,
+                text = text,
+                replyToMessageId = replyToMessageId,
+                replyToSender = replyToSender,
+                replyToPreview = replyToPreview
             )
         }
+    }
+
+    suspend fun sendChatTextNow(
+        peerDeviceId: String,
+        text: String,
+        replyToMessageId: String? = null,
+        replyToSender: String? = null,
+        replyToPreview: String? = null
+    ): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val profile = repository.getProfileOnce() ?: return false
+        val msgId = UUID.randomUUID().toString()
+        val createdAt = System.currentTimeMillis()
+        val safeReplyId = replyToMessageId?.takeIf { it.isNotBlank() }
+        val safeReplySender = if (safeReplyId != null) replyToSender?.takeIf { it.isNotBlank() } else null
+        val safeReplyPreview = if (safeReplyId != null) replyToPreview?.takeIf { it.isNotBlank() } else null
+        val entity = ChatMessageEntity(
+            messageId = msgId,
+            peerDeviceId = peerDeviceId,
+            senderDeviceId = profile.deviceId,
+            isOutgoing = true,
+            messageType = ChatMessageType.TEXT.name,
+            textContent = trimmed,
+            deliveryStatus = ChatDeliveryStatus.SENDING.name,
+            isUnread = false,
+            createdAt = createdAt,
+            replyToMessageId = safeReplyId,
+            replyToSender = safeReplySender,
+            replyToPreview = safeReplyPreview
+        )
+        repository.saveChatMessage(entity)
+
+        val resolved = resolvePeerTarget(peerDeviceId)
+        val friendKey = resolved?.third ?: repository.getFriendByDeviceId(peerDeviceId)?.publicKeyBase64.orEmpty()
+        val targetHost = resolved?.first ?: RELAY_HOST
+        val targetPort = resolved?.second ?: 0
+
+        val sent = sendPrivateOrSigned(
+            host = targetHost,
+            port = targetPort,
+            targetDeviceId = peerDeviceId,
+            targetPublicKey = friendKey,
+            type = SignalType.CHAT_TEXT,
+            profile = profile,
+            extra = JSONObject().apply {
+                put("messageId", msgId)
+                put("text", trimmed)
+                put("createdAt", createdAt)
+                put("listenPort", localPort)
+                if (safeReplyId != null) {
+                    val wireSender = if (safeReplySender == "You") profile.username else safeReplySender.orEmpty()
+                    put("replyToMessageId", safeReplyId)
+                    put("replyToSender", wireSender)
+                    put("replyToPreview", safeReplyPreview.orEmpty())
+                }
+            }
+        )
+        repository.updateChatDeliveryStatus(
+            msgId,
+            if (sent) ChatDeliveryStatus.SENT else ChatDeliveryStatus.WAITING_FOR_ONLINE
+        )
+        return sent
     }
 
     fun sendChatLocation(
@@ -1994,6 +2141,12 @@ class LocalNetworkSignaling(
                                     put("text", msg.textContent)
                                     put("createdAt", msg.createdAt)
                                     put("listenPort", localPort)
+                                    if (!msg.replyToMessageId.isNullOrBlank()) {
+                                        val wireSender = if (msg.replyToSender == "You") profile.username else msg.replyToSender.orEmpty()
+                                        put("replyToMessageId", msg.replyToMessageId)
+                                        put("replyToSender", wireSender)
+                                        put("replyToPreview", msg.replyToPreview.orEmpty())
+                                    }
                                 }
                             )
                             if (ok) {
@@ -2625,6 +2778,8 @@ class LocalNetworkSignaling(
         //      immediately in the background or the instant they come online, and it auto-deletes from Firebase!
         val isOfflineCapableChat = logicalType == SignalType.CHAT_TEXT ||
             logicalType == SignalType.CHAT_DELIVERED ||
+            logicalType == SignalType.CHAT_READ ||
+            logicalType == SignalType.CHAT_REACTION ||
             logicalType == SignalType.CHAT_LOCATION ||
             logicalType == SignalType.LIVE_LOCATION_UPDATE
         val isPeerOnlineNow = _discoveredPeers.value.containsKey(targetDeviceId) ||
@@ -2909,10 +3064,33 @@ class LocalNetworkSignaling(
                 }
 
                 SignalType.PAIR_HANDSHAKE -> {
-                    val alreadyPaired = existingFriend != null
-                    val peerReinstalled = alreadyPaired &&
-                        existingFriend!!.publicKeyBase64.isNotBlank() &&
-                        existingFriend.publicKeyBase64 != senderPublicKey
+                    val existingByUsername = if (existingFriend == null) {
+                        repository.getFriendByUsername(senderUsername)
+                    } else {
+                        null
+                    }
+                    val deviceIdMigrated = existingByUsername != null &&
+                        existingByUsername.friendDeviceId != senderDeviceId
+                    val alreadyPaired = existingFriend != null || existingByUsername != null
+                    val peerReinstalled = deviceIdMigrated || (
+                        existingFriend != null &&
+                            existingFriend.publicKeyBase64.isNotBlank() &&
+                            existingFriend.publicKeyBase64 != senderPublicKey
+                        )
+                    if (deviceIdMigrated) {
+                        val oldId = existingByUsername!!.friendDeviceId
+                        repository.migrateFriendDeviceId(
+                            oldFriend = existingByUsername,
+                            newDeviceId = senderDeviceId,
+                            newUsername = senderUsername,
+                            newPublicKeyBase64 = senderPublicKey,
+                            pairingSource = PENDING_RECOVERY_PAIR_SOURCE
+                        )
+                        pendingRecoveryPeers.remove(oldId)
+                        rtdbOnlinePeers.remove(oldId)
+                        _discoveredPeers.update { it - oldId }
+                        p2pDataTransport.closePeer(oldId)
+                    }
                     val peerAppVersion = payload.optString("appVersion", "")
                     val peerAppVersionCode = payload.optInt("appVersionCode", 0)
                     val peerGithubRepo = payload.optString("githubRepo", "")
@@ -3204,6 +3382,14 @@ class LocalNetworkSignaling(
                     val msgId = payload.getString("messageId")
                     val text = payload.getString("text")
                     val createdAt = payload.optLong("createdAt", System.currentTimeMillis())
+                    val replyId = payload.optString("replyToMessageId", "").takeIf { it.isNotBlank() }
+                    val rawReplySender = if (replyId != null) payload.optString("replyToSender", "").takeIf { it.isNotBlank() } else null
+                    val replySender = when {
+                        rawReplySender == null -> null
+                        rawReplySender.equals(myProfile.username, ignoreCase = true) -> "You"
+                        else -> rawReplySender
+                    }
+                    val replyPreview = if (replyId != null) payload.optString("replyToPreview", "").takeIf { it.isNotBlank() } else null
                     val isChatCurrentlyOpen = isAppInForeground && activeOpenChatPeerId == senderDeviceId
                     val alreadyExists = repository.getChatMessageById(msgId) != null
                     if (!alreadyExists) {
@@ -3216,7 +3402,10 @@ class LocalNetworkSignaling(
                             textContent = text,
                             deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
                             isUnread = !isChatCurrentlyOpen,
-                            createdAt = createdAt
+                            createdAt = createdAt,
+                            replyToMessageId = replyId,
+                            replyToSender = replySender,
+                            replyToPreview = replyPreview
                         )
                         repository.saveChatMessage(entity)
                     }
@@ -3232,13 +3421,32 @@ class LocalNetworkSignaling(
                             profile = myProfile,
                             extra = JSONObject().apply { put("messageId", msgId) }
                         )
+                        if (isChatCurrentlyOpen) {
+                            sendPrivateOrSigned(
+                                host = remoteHost,
+                                port = effectivePort,
+                                targetDeviceId = senderDeviceId,
+                                targetPublicKey = senderPublicKey,
+                                type = SignalType.CHAT_READ,
+                                profile = myProfile,
+                                extra = JSONObject().apply { put("upToCreatedAt", maxOf(createdAt, System.currentTimeMillis())) }
+                            )
+                        }
                     }
                     if (!alreadyExists && !isChatCurrentlyOpen) {
+                        val peerName = existingFriend?.username ?: senderUsername
                         CallNotificationManager.showChatMessageNotification(
                             context = context,
                             peerDeviceId = senderDeviceId,
-                            peerUsername = existingFriend?.username ?: senderUsername,
+                            peerUsername = peerName,
                             previewText = text
+                        )
+                        _incomingChatBanners.tryEmit(
+                            IncomingChatBanner(
+                                peerDeviceId = senderDeviceId,
+                                peerUsername = peerName,
+                                previewText = text
+                            )
                         )
                     }
                 }
@@ -3246,7 +3454,22 @@ class LocalNetworkSignaling(
                 SignalType.CHAT_DELIVERED -> {
                     val msgId = payload.optString("messageId", "")
                     if (msgId.isNotBlank()) {
-                        repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.DELIVERED)
+                        repository.markChatDeliveredIfNotRead(msgId)
+                    }
+                }
+
+                SignalType.CHAT_READ -> {
+                    val upToCreatedAt = payload.optLong("upToCreatedAt", System.currentTimeMillis())
+                    if (upToCreatedAt > 0L) {
+                        repository.markOutgoingMessagesReadUpTo(senderDeviceId, upToCreatedAt)
+                    }
+                }
+
+                SignalType.CHAT_REACTION -> {
+                    val msgId = payload.optString("messageId", "")
+                    val emoji = payload.optString("emoji", "")
+                    if (msgId.isNotBlank()) {
+                        repository.applyPeerReaction(msgId, senderDeviceId, emoji)
                     }
                 }
 
@@ -3297,13 +3520,33 @@ class LocalNetworkSignaling(
                             profile = myProfile,
                             extra = JSONObject().apply { put("messageId", msgId) }
                         )
+                        if (isChatCurrentlyOpen) {
+                            sendPrivateOrSigned(
+                                host = remoteHost,
+                                port = effectivePort,
+                                targetDeviceId = senderDeviceId,
+                                targetPublicKey = senderPublicKey,
+                                type = SignalType.CHAT_READ,
+                                profile = myProfile,
+                                extra = JSONObject().apply { put("upToCreatedAt", maxOf(createdAt, System.currentTimeMillis())) }
+                            )
+                        }
                     }
                     if (existing == null && !isChatCurrentlyOpen) {
+                        val peerName = existingFriend?.username ?: senderUsername
+                        val preview = if (msgType == ChatMessageType.LIVE_LOCATION.name) "Shared live location" else "Shared a location"
                         CallNotificationManager.showChatMessageNotification(
                             context = context,
                             peerDeviceId = senderDeviceId,
-                            peerUsername = existingFriend?.username ?: senderUsername,
-                            previewText = if (msgType == ChatMessageType.LIVE_LOCATION.name) "Shared live location" else "Shared a location"
+                            peerUsername = peerName,
+                            previewText = preview
+                        )
+                        _incomingChatBanners.tryEmit(
+                            IncomingChatBanner(
+                                peerDeviceId = senderDeviceId,
+                                peerUsername = peerName,
+                                previewText = preview
+                            )
                         )
                     }
                     if (msgType == ChatMessageType.LIVE_LOCATION.name) {
@@ -3341,11 +3584,19 @@ class LocalNetworkSignaling(
                             isUnreadLog = !isChatCurrentlyOpen
                         )
                         if (!isChatCurrentlyOpen) {
+                            val preview = if (callType == CallType.VIDEO) "Missed video call" else "Missed voice call"
                             CallNotificationManager.showChatMessageNotification(
                                 context = context,
                                 peerDeviceId = senderDeviceId,
                                 peerUsername = peerName,
-                                previewText = if (callType == CallType.VIDEO) "Missed video call" else "Missed voice call"
+                                previewText = preview
+                            )
+                            _incomingChatBanners.tryEmit(
+                                IncomingChatBanner(
+                                    peerDeviceId = senderDeviceId,
+                                    peerUsername = peerName,
+                                    previewText = preview
+                                )
                             )
                         }
                     }
@@ -3367,7 +3618,10 @@ class LocalNetworkSignaling(
                         durationSeconds = payload.optLong("durationSeconds", 0L),
                         isViewOnce = payload.optBoolean("isViewOnce", false),
                         viewOnceDurationSeconds = payload.optLong("viewOnceDurationSeconds", 0L),
-                        isVoiceNote = payload.optBoolean("isVoiceNote", mType == ChatMessageType.VOICE_NOTE)
+                        isVoiceNote = payload.optBoolean("isVoiceNote", mType == ChatMessageType.VOICE_NOTE),
+                        replyToMessageId = payload.optString("replyToMessageId", "").takeIf { it.isNotBlank() },
+                        replyToSender = payload.optString("replyToSender", "").takeIf { it.isNotBlank() },
+                        replyToPreview = payload.optString("replyToPreview", "").takeIf { it.isNotBlank() }
                     )
                     _transferProgress.update { it + (msgId to 0.05f) }
                 }
@@ -3442,7 +3696,10 @@ class LocalNetworkSignaling(
                             isUnread = !isChatCurrentlyOpen,
                             createdAt = System.currentTimeMillis(),
                             isVoiceNote = buffer.isVoiceNote,
-                            viewOnceDurationSeconds = buffer.viewOnceDurationSeconds
+                            viewOnceDurationSeconds = buffer.viewOnceDurationSeconds,
+                            replyToMessageId = buffer.replyToMessageId,
+                            replyToSender = buffer.replyToSender,
+                            replyToPreview = buffer.replyToPreview
                         )
                         repository.saveChatMessage(entity)
 
@@ -3463,6 +3720,13 @@ class LocalNetworkSignaling(
                                 peerUsername = buffer.senderUsername,
                                 previewText = label
                             )
+                            _incomingChatBanners.tryEmit(
+                                IncomingChatBanner(
+                                    peerDeviceId = senderDeviceId,
+                                    peerUsername = buffer.senderUsername,
+                                    previewText = label
+                                )
+                            )
                         }
                     }
 
@@ -3476,6 +3740,17 @@ class LocalNetworkSignaling(
                             profile = myProfile,
                             extra = JSONObject().apply { put("messageId", msgId) }
                         )
+                        if (isAppInForeground && activeOpenChatPeerId == senderDeviceId) {
+                            sendPrivateOrSigned(
+                                host = remoteHost,
+                                port = effectivePort,
+                                targetDeviceId = senderDeviceId,
+                                targetPublicKey = senderPublicKey,
+                                type = SignalType.CHAT_READ,
+                                profile = myProfile,
+                                extra = JSONObject().apply { put("upToCreatedAt", System.currentTimeMillis()) }
+                            )
+                        }
                     }
                 }
 
@@ -3492,7 +3767,7 @@ class LocalNetworkSignaling(
                             plaintext = rawBundle,
                             aad = "pulsecall-recovery"
                         )
-                        sendSignedEnvelope(
+                        val sent = sendSignedEnvelope(
                             host = remoteHost,
                             port = effectivePort,
                             type = SignalType.RECOVERY_BUNDLE,
@@ -3504,6 +3779,9 @@ class LocalNetworkSignaling(
                             targetDeviceId = senderDeviceId,
                             preferRelayAlso = false
                         )
+                        if (sent) {
+                            syncMyAvatarToPeer(senderDeviceId, force = true)
+                        }
                     }
                 }
 
@@ -3516,9 +3794,11 @@ class LocalNetworkSignaling(
                         encodedCiphertext = ciphertext,
                         aad = "pulsecall-recovery"
                     ) ?: return
-                    val restored = repository.ingestRecoveryBundle(plaintext, remoteHost, effectivePort)
+                    val restored = repository.ingestRecoveryBundleDetailed(plaintext, remoteHost, effectivePort)
                     if (restored != null) {
-                        val (friendName, callCount, msgCount) = restored
+                        val friendName = restored.friendUsername
+                        val callCount = restored.newCallCount
+                        val msgCount = restored.newMsgCount
                         rtdbOnlinePeers[senderDeviceId] = true
                         recordDiscoveredPeer(
                             deviceId = senderDeviceId,
@@ -3528,17 +3808,27 @@ class LocalNetworkSignaling(
                             port = effectivePort,
                             publicDiscoverable = true
                         )
-                        val summary = when {
-                            msgCount > 0 && callCount > 0 ->
-                                "Restored @$friendName ($msgCount messages, $callCount calls)"
-                            msgCount > 0 ->
-                                "Restored @$friendName ($msgCount messages)"
-                            callCount > 0 ->
-                                "Restored @$friendName ($callCount calls)"
-                            else ->
-                                "Restored friendship with @$friendName"
+                        // Pull the friend's profile photo AND push our restored/current avatar back
+                        if (senderPort > 0 || remoteHost == RELAY_HOST) {
+                            sendPrivateOrSigned(
+                                host = remoteHost,
+                                port = effectivePort,
+                                targetDeviceId = senderDeviceId,
+                                targetPublicKey = senderPublicKey,
+                                type = SignalType.AVATAR_REQUEST,
+                                profile = myProfile,
+                                extra = JSONObject().apply { put("listenPort", localPort) }
+                            )
                         }
-                        _toastEvents.tryEmit(summary)
+                        syncMyAvatarToPeer(senderDeviceId, force = true)
+                        val avatarRestored = restored.myAvatarBytes != null && restored.myAvatarBytes.isNotEmpty()
+                        if (msgCount > 0 || callCount > 0 || avatarRestored) {
+                            val parts = mutableListOf<String>()
+                            if (msgCount > 0) parts.add("$msgCount messages")
+                            if (callCount > 0) parts.add("$callCount calls")
+                            if (avatarRestored) parts.add("profile photo")
+                            _toastEvents.tryEmit("Restored @$friendName (${parts.joinToString(", ")})")
+                        }
                     }
                 }
 
@@ -3725,7 +4015,8 @@ class LocalNetworkSignaling(
         pairCode: String = "",
         appVersion: String = "",
         appVersionCode: Int = 0,
-        githubRepoSlug: String = ""
+        githubRepoSlug: String = "",
+        presenceState: PeerPresenceState? = null
     ) {
         val isRelay = host == RELAY_HOST
         if (!isRelay && port <= 0) return
@@ -3747,7 +4038,8 @@ class LocalNetworkSignaling(
                 lastSeenAt = now,
                 appVersion = appVersion.ifBlank { prev?.appVersion.orEmpty() },
                 appVersionCode = if (appVersionCode > 0) appVersionCode else (prev?.appVersionCode ?: 0),
-                githubRepoSlug = githubRepoSlug.ifBlank { prev?.githubRepoSlug.orEmpty() }
+                githubRepoSlug = githubRepoSlug.ifBlank { prev?.githubRepoSlug.orEmpty() },
+                presenceState = presenceState ?: prev?.presenceState ?: PeerPresenceState.ONLINE
             ))
         }
         // Immediately flush any queued offline messages, media/files, missed calls, and profile photo to this peer!

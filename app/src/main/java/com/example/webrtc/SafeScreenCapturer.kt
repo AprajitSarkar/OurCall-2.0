@@ -55,6 +55,10 @@ class SafeScreenCapturer(
     private var isDisposed = false
     private var width = 0
     private var height = 0
+    @Volatile
+    private var targetFps = 30
+    @Volatile
+    private var lastForwardedNs = 0L
 
     private val internalCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -108,6 +112,8 @@ class SafeScreenCapturer(
 
         this.width = width.coerceAtLeast(320)
         this.height = height.coerceAtLeast(320)
+        this.targetFps = framerate.coerceIn(15, 120)
+        this.lastForwardedNs = 0L
 
         // Obtain MediaProjection strictly ONCE (Android 14+ forbids reusing the consent Intent)
         val projection = activeMediaProjection ?: run {
@@ -184,6 +190,8 @@ class SafeScreenCapturer(
         val newH = height.coerceAtLeast(320)
         this.width = newW
         this.height = newH
+        this.targetFps = framerate.coerceIn(15, 120)
+        this.lastForwardedNs = 0L
         ThreadUtils.invokeAtFrontUninterruptibly(helper.handler) {
             if (isDisposed) return@invokeAtFrontUninterruptibly
             try {
@@ -239,6 +247,16 @@ class SafeScreenCapturer(
     override fun isScreencast(): Boolean = true
 
     override fun onFrame(frame: VideoFrame) {
+        val fps = targetFps.coerceIn(15, 120)
+        if (fps <= 60) {
+            val minIntervalNs = (1_000_000_000L / fps) * 72L / 100L
+            val nowNs = System.nanoTime()
+            val lastNs = lastForwardedNs
+            if (lastNs != 0L && (nowNs - lastNs) < minIntervalNs) {
+                return
+            }
+            lastForwardedNs = nowNs
+        }
         capturerObserver?.onFrameCaptured(frame)
     }
 

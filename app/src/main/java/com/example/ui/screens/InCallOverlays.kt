@@ -327,6 +327,7 @@ fun InCallMoreOptionsContent(
     onRemoteFlipCamera: () -> Unit,
     onRemoteToggleCameraPower: () -> Unit,
     onRemoteToggleBackFlash: (Boolean) -> Unit,
+    onOpenFlashControls: (Boolean) -> Unit = {},
     onRequestScreenShare: () -> Unit,
     onStopScreenShare: () -> Unit,
     onTogglePrivacyShield: () -> Unit,
@@ -374,17 +375,26 @@ fun InCallMoreOptionsContent(
                 modifier = Modifier.weight(1f),
                 onClick = onRemoteToggleCameraPower
             )
-            if (!callState.peerTelemetry.isFrontCamera) {
-                QuickCameraActionTile(
-                    icon = if (callState.peerTelemetry.isTorchEnabled) Icons.Filled.FlashOn else Icons.Filled.FlashOff,
-                    label = if (callState.peerTelemetry.isTorchEnabled) "Flash On" else "Peer Flash",
-                    active = callState.peerTelemetry.isTorchEnabled,
-                    activeAccent = Color(0xFFF59E0B),
-                    testTag = "quick_peer_back_flash",
-                    modifier = Modifier.weight(1f),
-                    onClick = { onRemoteToggleBackFlash(!callState.peerTelemetry.isTorchEnabled) }
-                )
+            val peerFlashOn = if (callState.peerTelemetry.isFrontCamera) {
+                callState.peerTelemetry.frontFlashStyle != com.example.call.FrontFlashStyle.OFF
+            } else {
+                callState.peerTelemetry.isTorchEnabled
             }
+            QuickCameraActionTile(
+                icon = if (peerFlashOn) Icons.Filled.FlashOn else Icons.Filled.FlashOff,
+                label = if (peerFlashOn) "Flash On" else "Peer Flash",
+                active = peerFlashOn,
+                activeAccent = Color(0xFFF59E0B),
+                testTag = "quick_peer_back_flash",
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    if (!callState.peerTelemetry.isFrontCamera) {
+                        onRemoteToggleBackFlash(!callState.peerTelemetry.isTorchEnabled)
+                    } else {
+                        onOpenFlashControls(true)
+                    }
+                }
+            )
             QuickCameraActionTile(
                 icon = Icons.Filled.FlipCameraAndroid,
                 label = "Flip Mine",

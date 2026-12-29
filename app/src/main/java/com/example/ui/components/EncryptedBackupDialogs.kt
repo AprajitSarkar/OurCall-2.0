@@ -478,7 +478,9 @@ private fun RestoredStatPill(label: String) {
 }
 
 @Composable
-private fun CreateEncryptedBackupDialog(
+fun CreateEncryptedBackupDialog(
+    title: String = "Create Encrypted Backup",
+    description: String = "Set a password to encrypt all chats, friends, call history, media, avatars, and settings into an AES-256-GCM protected ZIP inside Downloads/${EncryptedBackupManager.BACKUP_FOLDER_NAME}.",
     onDismiss: () -> Unit,
     onConfirm: (password: String, lockToThisDevice: Boolean) -> Unit
 ) {
@@ -515,14 +517,14 @@ private fun CreateEncryptedBackupDialog(
         },
         title = {
             Text(
-                text = "Create Encrypted Backup",
+                text = title,
                 style = MaterialTheme.typography.titleLarge
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Set a password to encrypt all chats, friends, call history, media, avatars, and settings into an AES-256-GCM protected ZIP inside Downloads/${EncryptedBackupManager.BACKUP_FOLDER_NAME}.",
+                    text = description,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -640,8 +642,10 @@ private fun CreateEncryptedBackupDialog(
 }
 
 @Composable
-private fun RestoreEncryptedBackupDialog(
+fun RestoreEncryptedBackupDialog(
     header: InspectedBackupHeader,
+    title: String = "Restore Encrypted Backup",
+    description: String = "Enter the backup password to verify, unzip, decrypt, and restore all chats, friends, call history, media, and settings into your current account.",
     onDismiss: () -> Unit,
     onConfirm: (password: String) -> Unit
 ) {
@@ -674,7 +678,7 @@ private fun RestoreEncryptedBackupDialog(
         },
         title = {
             Text(
-                text = "Restore Encrypted Backup",
+                text = title,
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -709,6 +713,9 @@ private fun RestoreEncryptedBackupDialog(
                                         append(ChatMediaStorage.formatBytes(header.sizeBytes))
                                         append(" • ")
                                     }
+                                    if (header.backupScope == "PEER_CHAT" && header.peerUsername.isNotBlank()) {
+                                        append("Chat: @${header.peerUsername} • ")
+                                    }
                                     append(if (header.isDeviceLocked) "Device-Locked Vault" else "Portable Encrypted Vault")
                                 },
                                 style = MaterialTheme.typography.labelSmall,
@@ -726,7 +733,7 @@ private fun RestoreEncryptedBackupDialog(
                     )
                 } else {
                     Text(
-                        text = "Enter the backup password to verify, unzip, decrypt, and restore all chats, friends, call history, media, and settings into your current account.",
+                        text = description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -773,3 +780,165 @@ private fun RestoreEncryptedBackupDialog(
         }
     )
 }
+
+/**
+ * Compact modal dialog displaying real-time progress, completion (with Open Folder / Share ZIP),
+ * or errors during individual chat backup & restore inside ChatScreen.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PeerChatBackupProgressDialog(
+    peerUsername: String,
+    backupState: BackupUiState,
+    onCancelOperation: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenBackupFolder: () -> Unit,
+    onShareBackupZip: (Uri, String) -> Unit
+) {
+    val animatedProgress by animateFloatAsState(
+        targetValue = backupState.progress.coerceIn(0f, 1f),
+        animationSpec = tween(220),
+        label = "peer_backup_progress"
+    )
+    val isRestore = backupState.mode == BackupMode.RESTORE
+    val isError = backupState.phase == BackupOperationPhase.ERROR
+    val isDone = backupState.phase == BackupOperationPhase.COMPLETED
+
+    AlertDialog(
+        onDismissRequest = { if (!backupState.isRunning) onDismiss() },
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        icon = {
+            Icon(
+                imageVector = when {
+                    isError -> Icons.Filled.ErrorOutline
+                    isDone -> Icons.Filled.CheckCircle
+                    isRestore -> Icons.Filled.Restore
+                    else -> Icons.Filled.Backup
+                },
+                contentDescription = null,
+                tint = when {
+                    isError -> MaterialTheme.colorScheme.error
+                    isDone -> OnlinePulseGreen
+                    else -> MaterialTheme.colorScheme.primary
+                }
+            )
+        },
+        title = {
+            Text(
+                text = when {
+                    isError -> if (isRestore) "Chat Restore Failed" else "Chat Backup Failed"
+                    isDone -> if (isRestore) "Chat Restored!" else "Chat Backup Ready!"
+                    isRestore -> "Restoring @$peerUsername…"
+                    else -> "Backing Up @$peerUsername…"
+                },
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (backupState.isRunning) {
+                    LinearProgressIndicator(
+                        progress = { animatedProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        strokeCap = StrokeCap.Round
+                    )
+                    Text(
+                        text = "${backupState.statusText} (${(animatedProgress * 100f).toInt()}%)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (backupState.detailText.isNotBlank()) {
+                        Text(
+                            text = backupState.detailText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = MonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else if (isDone) {
+                    LinearProgressIndicator(
+                        progress = { 1f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = OnlinePulseGreen,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        strokeCap = StrokeCap.Round
+                    )
+                    if (!isRestore && backupState.savedFileName != null) {
+                        Text(
+                            text = "Saved inside ${backupState.savedFolderLabel ?: EncryptedBackupManager.BACKUP_FOLDER_NAME}:\n${backupState.savedFileName} (${ChatMediaStorage.formatBytes(backupState.savedSizeBytes)})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = MonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onOpenBackupFolder,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Folder", maxLines = 1)
+                            }
+                            val savedUri = backupState.savedUri
+                            if (savedUri != null) {
+                                FilledTonalButton(
+                                    onClick = { onShareBackupZip(savedUri, backupState.savedFileName) },
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share", maxLines = 1)
+                                }
+                            }
+                        }
+                    } else if (isRestore && backupState.restoredSummary != null) {
+                        val s = backupState.restoredSummary
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            RestoredStatPill("${s.messagesRestored} Messages")
+                            RestoredStatPill("${s.mediaFilesRestored} Media")
+                            if (s.avatarsRestored > 0) {
+                                RestoredStatPill("${s.avatarsRestored} Avatar")
+                            }
+                        }
+                    }
+                } else if (isError) {
+                    Text(
+                        text = backupState.errorMessage ?: "An unexpected error occurred.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (backupState.isRunning) {
+                TextButton(onClick = onCancelOperation) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.error)
+                }
+            } else {
+                Button(onClick = onDismiss) {
+                    Text("Done")
+                }
+            }
+        }
+    )
+}
+

@@ -2,6 +2,12 @@ package com.example.p2p
 
 import com.example.data.local.CallType
 
+enum class PeerPresenceState {
+    ONLINE,
+    AWAY,
+    OFFLINE
+}
+
 data class DiscoveredPeer(
     val deviceId: String,
     val username: String,
@@ -13,7 +19,8 @@ data class DiscoveredPeer(
     val lastSeenAt: Long = System.currentTimeMillis(),
     val appVersion: String = "",
     val appVersionCode: Int = 0,
-    val githubRepoSlug: String = ""
+    val githubRepoSlug: String = "",
+    val presenceState: PeerPresenceState = PeerPresenceState.ONLINE
 )
 
 data class IncomingFriendRequest(
@@ -23,6 +30,13 @@ data class IncomingFriendRequest(
     val hostAddress: String,
     val port: Int,
     val receivedAt: Long = System.currentTimeMillis()
+)
+
+data class IncomingChatBanner(
+    val id: Long = System.nanoTime(),
+    val peerDeviceId: String,
+    val peerUsername: String,
+    val previewText: String
 )
 
 data class RoomParticipant(
@@ -67,6 +81,8 @@ enum class SignalType {
     TYPING_STATUS,
     CHAT_TEXT,
     CHAT_DELIVERED,
+    CHAT_READ,
+    CHAT_REACTION,
     CHAT_MEDIA_START,
     CHAT_MEDIA_CHUNK,
     CHAT_MEDIA_END,

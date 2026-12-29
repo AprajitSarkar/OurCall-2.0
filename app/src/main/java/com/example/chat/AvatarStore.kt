@@ -3,6 +3,8 @@ package com.example.chat
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import com.example.crypto.LocalVaultCrypto
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -91,6 +93,26 @@ object AvatarStore {
         return LocalVaultCrypto.readDecryptedLocalBytes(context, file)
     }
 
+    fun getPeerAvatarBytes(context: Context, peerDeviceId: String): ByteArray? {
+        if (peerDeviceId.isBlank()) return null
+        val file = getPeerAvatarFile(context, peerDeviceId)
+        if (!file.exists() || file.length() <= 0L) return null
+        return LocalVaultCrypto.readDecryptedLocalBytes(context, file)
+    }
+
+    fun copyPeerAvatar(context: Context, oldPeerDeviceId: String, newPeerDeviceId: String): Boolean {
+        if (oldPeerDeviceId.isBlank() || newPeerDeviceId.isBlank() || oldPeerDeviceId == newPeerDeviceId) {
+            return false
+        }
+        val bytes = getPeerAvatarBytes(context, oldPeerDeviceId) ?: return false
+        val hash = getPeerAvatarHash(context, oldPeerDeviceId)
+        val saved = savePeerAvatarBytes(context, newPeerDeviceId, hash, bytes)
+        if (saved) {
+            clearPeerAvatar(context, oldPeerDeviceId)
+        }
+        return saved
+    }
+
     fun loadCachedBitmap(file: File, versionStamp: Long): Bitmap? {
         if (!file.exists() || file.length() <= 0L) return null
         val key = file.absolutePath
@@ -146,6 +168,92 @@ object AvatarStore {
                 cropped
             }
 
+            saveMyAvatarFromBitmap(context, scaled).also {
+                if (scaled !== cropped) scaled.recycle()
+                if (cropped !== raw) cropped.recycle()
+                raw.recycle()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Decodes a camera or gallery photo Uri into an orientation-corrected Bitmap capped at ~1600px
+     * so the interactive circular profile cropper stays responsive and low-memory.
+     */
+    fun decodeUriForCropper(context: Context, uri: Uri, maxDimensionPx: Int = 1600): Bitmap? {
+        return try {
+            val resolver = context.applicationContext.contentResolver
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sampleSize = 1
+            while ((bounds.outWidth / sampleSize) > maxDimensionPx &&
+                (bounds.outHeight / sampleSize) > maxDimensionPx
+            ) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = resolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: return null
+
+            val orientation = runCatching {
+                resolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.preScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.preScale(-1f, 1f)
+                }
+                else -> return decoded
+            }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Compresses an already-cropped Bitmap to a square 512x512 JPEG for fast P2P sync,
+     * encrypts locally with LocalVaultCrypto, updates cache/version, and returns the short hash.
+     */
+    fun saveMyAvatarFromBitmap(context: Context, bitmap: Bitmap): String? {
+        return try {
+            val minSide = minOf(bitmap.width, bitmap.height).coerceAtLeast(1)
+            val square = if (bitmap.width != bitmap.height) {
+                val x = ((bitmap.width - minSide) / 2).coerceAtLeast(0)
+                val y = ((bitmap.height - minSide) / 2).coerceAtLeast(0)
+                Bitmap.createBitmap(bitmap, x, y, minSide, minSide)
+            } else {
+                bitmap
+            }
+            val scaled = if (square.width != TARGET_SIZE_PX || square.height != TARGET_SIZE_PX) {
+                Bitmap.createScaledBitmap(square, TARGET_SIZE_PX, TARGET_SIZE_PX, true)
+            } else {
+                square
+            }
+
             val baos = ByteArrayOutputStream()
             var quality = JPEG_QUALITY
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
@@ -156,9 +264,8 @@ object AvatarStore {
             }
             val bytes = baos.toByteArray()
 
-            if (scaled !== cropped) scaled.recycle()
-            if (cropped !== raw) cropped.recycle()
-            raw.recycle()
+            if (scaled !== square) scaled.recycle()
+            if (square !== bitmap) square.recycle()
 
             if (bytes.isEmpty()) return null
             val hash = sha256Short(bytes)
@@ -206,6 +313,19 @@ object AvatarStore {
         bitmapMemoryCache.remove(f.absolutePath)
         val now = System.currentTimeMillis()
         _peerAvatarVersions.update { it + (peerDeviceId to now) }
+    }
+
+    fun clearAllPeerAvatars(context: Context) {
+        runCatching {
+            dir(context).listFiles()?.forEach { file ->
+                if (file.name.startsWith("peer_")) {
+                    file.delete()
+                }
+            }
+        }
+        bitmapMemoryCache.clear()
+        usernameToDeviceId.clear()
+        _peerAvatarVersions.value = emptyMap()
     }
 
     fun savePeerAvatarBytes(

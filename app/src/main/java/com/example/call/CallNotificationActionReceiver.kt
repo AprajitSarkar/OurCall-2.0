@@ -3,12 +3,17 @@ package com.example.call
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import androidx.core.app.RemoteInput
 import com.example.MainActivity
 import com.example.PulseCallApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
- * Handles interactive Mute, Speaker, Accept, Decline, and Hang Up actions
- * directly from Android's CallStyle notifications.
+ * Handles interactive Mute, Speaker, Accept, Decline, Hang Up, inline chat Reply,
+ * and Mark as Read actions directly from Android notifications.
  */
 class CallNotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -35,6 +40,57 @@ class CallNotificationActionReceiver : BroadcastReceiver() {
                     putExtra(CallNotificationManager.EXTRA_OPEN_CALL, true)
                 }
                 context.startActivity(launch)
+            }
+            CallNotificationManager.ACTION_REPLY_CHAT -> {
+                val peerDeviceId = intent.getStringExtra(CallNotificationManager.EXTRA_CHAT_PEER_ID).orEmpty()
+                val peerUsername = intent.getStringExtra(CallNotificationManager.EXTRA_CHAT_PEER_USERNAME).orEmpty()
+                val replyText = RemoteInput.getResultsFromIntent(intent)
+                    ?.getCharSequence(CallNotificationManager.EXTRA_REPLY_TEXT_KEY)
+                    ?.toString()
+                    ?.trim()
+                    .orEmpty()
+                if (peerDeviceId.isBlank() || replyText.isEmpty()) return
+
+                // Immediately show the sent reply inside the notification thread so the spinner clears
+                val resolvedName = peerUsername.ifBlank { "Friend" }
+                CallNotificationManager.appendSentReplyToNotification(
+                    context = app,
+                    peerDeviceId = peerDeviceId,
+                    peerUsername = resolvedName,
+                    replyText = replyText
+                )
+
+                val pendingResult = goAsync()
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    try {
+                        val cleared = app.repository.markPeerMessagesRead(peerDeviceId)
+                        if (cleared > 0) {
+                            app.localSignaling.sendChatReadReceiptNow(peerDeviceId)
+                        }
+                        app.localSignaling.sendChatTextNow(peerDeviceId, replyText)
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingResult.finish()
+                    }
+                }
+            }
+            CallNotificationManager.ACTION_MARK_READ_CHAT -> {
+                val peerDeviceId = intent.getStringExtra(CallNotificationManager.EXTRA_CHAT_PEER_ID).orEmpty()
+                if (peerDeviceId.isBlank()) return
+                CallNotificationManager.cancelChatNotification(app, peerDeviceId)
+
+                val pendingResult = goAsync()
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    try {
+                        val cleared = app.repository.markPeerMessagesRead(peerDeviceId)
+                        if (cleared > 0) {
+                            app.localSignaling.sendChatReadReceiptNow(peerDeviceId)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingResult.finish()
+                    }
+                }
             }
         }
     }

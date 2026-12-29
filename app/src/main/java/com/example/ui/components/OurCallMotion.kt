@@ -46,8 +46,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.chat.AvatarStore
+import com.example.p2p.PeerPresenceState
 import com.example.ui.theme.OnlinePulseGreen
 import com.example.ui.theme.PeerAvatarPalettes
+import com.example.ui.theme.PresenceAwayAmber
 import kotlin.math.abs
 
 /**
@@ -74,11 +76,17 @@ object HighRefreshRateHelper {
                 ?: display.supportedModes.maxByOrNull { it.refreshRate }
                 ?: currentMode
 
-            val lp = activity.window.attributes
-            if (lp.preferredDisplayModeId != bestMode.modeId && bestMode.modeId != currentMode.modeId) {
-                lp.preferredDisplayModeId = bestMode.modeId
-                lp.preferredRefreshRate = bestMode.refreshRate
-                activity.window.attributes = lp
+            val applyMode = {
+                val lp = activity.window.attributes
+                if (lp.preferredDisplayModeId != bestMode.modeId || lp.preferredRefreshRate != bestMode.refreshRate) {
+                    lp.preferredDisplayModeId = bestMode.modeId
+                    lp.preferredRefreshRate = bestMode.refreshRate
+                    activity.window.attributes = lp
+                }
+            }
+            applyMode()
+            activity.window.decorView.post {
+                runCatching { applyMode() }
             }
             bestMode.refreshRate
         } catch (_: Exception) {
@@ -129,7 +137,8 @@ fun OurCallAvatar(
     size: Dp = 50.dp,
     modifier: Modifier = Modifier,
     deviceId: String? = null,
-    isSelf: Boolean = false
+    isSelf: Boolean = false,
+    presenceState: PeerPresenceState? = null
 ) {
     val context = LocalContext.current
     val myAvatarVer by AvatarStore.myAvatarVersion.collectAsState()
@@ -152,6 +161,10 @@ fun OurCallAvatar(
         if (file != null) AvatarStore.loadCachedBitmap(file, relevantVersion) else null
     }
 
+    val avatarImageBitmap = remember(avatarBitmap) {
+        avatarBitmap?.asImageBitmap()
+    }
+
     val initials = remember(username) {
         val cleaned = username.trim()
         if (cleaned.isEmpty()) "O"
@@ -166,9 +179,9 @@ fun OurCallAvatar(
     }
 
     Box(modifier = modifier.size(size)) {
-        if (avatarBitmap != null) {
+        if (avatarImageBitmap != null) {
             Image(
-                bitmap = avatarBitmap.asImageBitmap(),
+                bitmap = avatarImageBitmap,
                 contentDescription = "$username profile photo",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -196,13 +209,15 @@ fun OurCallAvatar(
                 )
             }
         }
-        if (isOnline) {
+        val effectivePresence = presenceState ?: if (isOnline) PeerPresenceState.ONLINE else PeerPresenceState.OFFLINE
+        if (effectivePresence != PeerPresenceState.OFFLINE) {
+            val dotColor = if (effectivePresence == PeerPresenceState.AWAY) PresenceAwayAmber else OnlinePulseGreen
             Box(
                 modifier = Modifier
                     .size((size.value * 0.28f).dp.coerceAtLeast(13.dp))
                     .align(Alignment.BottomEnd)
                     .clip(CircleShape)
-                    .background(OnlinePulseGreen)
+                    .background(dotColor)
                     .border(2.2.dp, MaterialTheme.colorScheme.background, CircleShape)
             )
         }

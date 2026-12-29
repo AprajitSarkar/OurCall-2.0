@@ -1,10 +1,9 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -43,14 +42,18 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
@@ -88,8 +91,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -124,6 +129,7 @@ import com.example.ui.components.CustomAppStatusRow
 import com.example.ui.components.EncryptedBackupSettingsSection
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
+import com.example.ui.components.ProfilePhotoPickerHost
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.OnlinePulseGreen
 import com.example.ui.theme.OurCallWallpaperCanvas
@@ -169,6 +175,7 @@ fun SettingsScreen(
     onOpenUpdateScreen: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
     onProfilePhotoSelected: (Uri) -> Unit = {},
+    onProfilePhotoBitmapSelected: (Bitmap) -> Unit = {},
     onRemoveProfilePhoto: () -> Unit = {},
     backupState: BackupUiState = BackupUiState(),
     onInspectBackupZip: suspend (Uri) -> Result<InspectedBackupHeader> = { Result.failure(IllegalStateException()) },
@@ -180,7 +187,10 @@ fun SettingsScreen(
     onShareBackupZip: (Uri, String) -> Unit = { _, _ -> },
     onTriggerRecoveryScan: () -> Unit,
     rtdbStatus: RtdbPresenceStatus = RtdbPresenceStatus(),
-    onRetryRtdbSync: () -> Unit = {}
+    onRetryRtdbSync: () -> Unit = {},
+    onDeleteAllMessages: () -> Unit = {},
+    onLogout: () -> Unit = {},
+    onDeleteAccount: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val deviceCaps = remember(context) { CameraCapabilityHelper.queryDeviceCapabilities(context) }
@@ -199,16 +209,22 @@ fun SettingsScreen(
     var adminUpdateSourceInput by remember(effectiveUpdateUrl) { mutableStateOf(effectiveUpdateUrl) }
     var cameraQualityExpanded by remember { mutableStateOf(false) }
     var screenShareQualityExpanded by remember { mutableStateOf(false) }
+    var showDeleteMessagesDialog by remember { mutableStateOf(false) }
+    var showLogoutDialog by remember { mutableStateOf(false) }
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
     val myAvatarVer by AvatarStore.myAvatarVersion.collectAsState()
     val hasMyAvatar = remember(myAvatarVer) { AvatarStore.getMyAvatarHash(context).isNotBlank() }
 
-    val profilePhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            onProfilePhotoSelected(uri)
-        }
-    }
+    var showProfilePhotoSourceSheet by remember { mutableStateOf(false) }
+
+    ProfilePhotoPickerHost(
+        showSourceDialog = showProfilePhotoSourceSheet,
+        hasExistingAvatar = hasMyAvatar,
+        onDismissSourceDialog = { showProfilePhotoSourceSheet = false },
+        onCroppedBitmap = onProfilePhotoBitmapSelected,
+        onRemoveAvatar = onRemoveProfilePhoto,
+        onMessage = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+    )
 
     if (showGitHubRepoDialog) {
         val normalized = GitHubUpdateManager.normalizeRepoSlug(repoInput)
@@ -431,9 +447,7 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .size(68.dp)
                                     .clickable {
-                                        profilePhotoPicker.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
+                                        showProfilePhotoSourceSheet = true
                                     }
                                     .testTag("profile_avatar_upload_button")
                             ) {
@@ -511,14 +525,12 @@ fun SettingsScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    profilePhotoPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
+                                    showProfilePhotoSourceSheet = true
                                 },
                                 shape = RoundedCornerShape(50),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(42.dp)
+                                    .height(48.dp)
                                     .testTag("upload_profile_photo_button")
                             ) {
                                 Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1014,20 +1026,34 @@ fun SettingsScreen(
                 // Section: Background Delivery (Calls & Messages when Closed / After Reboot)
                 item {
                     SectionLabel("BACKGROUND DELIVERY")
+                    var refreshTick by remember { mutableIntStateOf(0) }
+                    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                    DisposableEffect(lifecycleOwner) {
+                        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                                refreshTick++
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
+                        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                    }
                     val pm = remember(context) {
                         context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
                     }
-                    val isBatteryUnrestricted = remember(context) {
+                    val isBatteryUnrestricted = remember(context, refreshTick) {
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                             pm?.isIgnoringBatteryOptimizations(context.packageName) == true
                         } else {
                             true
                         }
                     }
-                    val notificationsEnabled = remember(context) {
+                    val notificationsEnabled = remember(context, refreshTick) {
                         com.example.call.CallNotificationManager.areNotificationsEnabledCompat(context)
                     }
-                    val fullScreenAllowed = remember(context) {
+                    val chatHeadsUpEnabled = remember(context, refreshTick) {
+                        com.example.call.CallNotificationManager.isChatHeadsUpEnabled(context)
+                    }
+                    val fullScreenAllowed = remember(context, refreshTick) {
                         com.example.call.CallNotificationManager.canUseFullScreenIntentCompat(context)
                     }
 
@@ -1129,13 +1155,13 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = if (notificationsEnabled) {
-                                    "Enabled • You can hide \"Background Connection\" channel without muting calls."
-                                } else {
-                                    "Blocked • Tap to allow notifications so calls and messages alert you."
+                                text = when {
+                                    !notificationsEnabled -> "Blocked • Tap to allow notifications so calls and messages alert you."
+                                    !chatHeadsUpEnabled -> "Pop-ups muted • Tap → OurCall Messages → turn on Pop on screen / Banners."
+                                    else -> "Enabled • Pop-up banners active."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (notificationsEnabled) OnlinePulseGreen else MaterialTheme.colorScheme.error
+                                color = if (notificationsEnabled && chatHeadsUpEnabled) OnlinePulseGreen else MaterialTheme.colorScheme.error
                             )
                         }
                         Icon(
@@ -1195,6 +1221,47 @@ fun SettingsScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+                    HairlineDivider(startIndent = 58.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                com.example.call.CallNotificationManager.showChatMessageNotification(
+                                    context = context,
+                                    peerDeviceId = "ourcall_test_popup",
+                                    peerUsername = "OurCall",
+                                    previewText = "Pop-up notifications are working!"
+                                )
+                            }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("settings_test_popup_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.NotificationsActive,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Send Test Pop-up Notification",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Fires a real high-priority heads-up banner on this phone to verify pop-ups.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Send test pop-up",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     FullHairline()
                 }
@@ -1426,6 +1493,114 @@ fun SettingsScreen(
                     FullHairline()
                 }
 
+                // Section: Account Management (Delete All Messages / Log Out / Delete Account)
+                item {
+                    SectionLabel("ACCOUNT")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showDeleteMessagesDialog = true }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("settings_delete_all_messages_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteSweep,
+                            contentDescription = null,
+                            tint = Color(0xFFD97706),
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Delete All Messages",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Clears all chats and private media on this device. Keeps friends and account.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Delete all messages",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    HairlineDivider(startIndent = 58.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showLogoutDialog = true }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("settings_logout_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Log Out",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Returns to the sign-in screen. Your username stays reserved on this device.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Log out",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    HairlineDivider(startIndent = 58.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showDeleteAccountDialog = true }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("settings_delete_account_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteForever,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Delete Account",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Text(
+                                text = "Permanently deletes your account, username reservation, friends, chats, media, and call logs.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Delete account",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    FullHairline()
+                }
+
                 // Section: About & Admin Credit
                 item {
                     val resolvedRepoSlug = effectiveUpdateRepoSlug
@@ -1539,6 +1714,105 @@ fun SettingsScreen(
             }
         }
         }
+    }
+
+    if (showDeleteMessagesDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteMessagesDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Filled.DeleteSweep,
+                    contentDescription = null,
+                    tint = Color(0xFFD97706)
+                )
+            },
+            title = { Text("Delete all messages?") },
+            text = {
+                Text("This permanently wipes every chat message and private media file on this device. Your account, friends, and call logs stay intact.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteMessagesDialog = false
+                        onDeleteAllMessages()
+                    },
+                    modifier = Modifier.testTag("confirm_delete_all_messages_button")
+                ) {
+                    Text("Delete All", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteMessagesDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showLogoutDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogoutDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Logout,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Log out?") },
+            text = {
+                Text("You will return to the welcome screen and appear offline to friends. You can sign back in with your username anytime on this phone.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLogoutDialog = false
+                        onLogout()
+                    },
+                    modifier = Modifier.testTag("confirm_logout_button")
+                ) {
+                    Text("Log Out")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showDeleteAccountDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAccountDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Filled.DeleteForever,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Delete account permanently?") },
+            text = {
+                Text("This permanently removes your @${profile?.username.orEmpty().ifBlank { "account" }} username from the server and wipes all friends, chat messages, media, call logs, and profile photos on this device. This cannot be undone.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteAccountDialog = false
+                        onDeleteAccount()
+                    },
+                    modifier = Modifier.testTag("confirm_delete_account_button")
+                ) {
+                    Text("Delete Forever", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAccountDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

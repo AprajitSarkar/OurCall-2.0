@@ -27,12 +27,24 @@ import com.example.data.local.SettingsDataStore
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.data.local.VideoQualityPreset
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+
+data class RestoredBundleResult(
+    val friendDeviceId: String,
+    val friendUsername: String,
+    val newCallCount: Int,
+    val newMsgCount: Int,
+    val myAvatarBytes: ByteArray? = null,
+    val myAvatarHash: String = ""
+)
 
 /**
  * Single source of truth for strictly on-device user identity, pinned-key friends,
@@ -52,16 +64,20 @@ class PulseCallRepository(
     val latestChatByPeerFlow: Flow<Map<String, ChatMessageEntity>> =
         dao.observeLatestMessagesByPeer().map { list ->
             list.map { decryptMessageFromDisk(it) }.associateBy { it.peerDeviceId }
-        }
+        }.flowOn(Dispatchers.Default)
 
     val unreadCountsFlow: Flow<Map<String, Int>> =
         dao.observeUnreadCounts().map { list -> list.associate { it.peerDeviceId to it.unreadCount } }
 
     fun observeChatMessages(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
-        dao.observeChatMessages(peerDeviceId).map { list -> list.map { decryptMessageFromDisk(it) } }
+        dao.observeChatMessages(peerDeviceId)
+            .map { list -> list.map { decryptMessageFromDisk(it) } }
+            .flowOn(Dispatchers.Default)
 
     fun observeSharedMedia(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
-        dao.observeSharedMedia(peerDeviceId).map { list -> list.map { decryptMessageFromDisk(it) } }
+        dao.observeSharedMedia(peerDeviceId)
+            .map { list -> list.map { decryptMessageFromDisk(it) } }
+            .flowOn(Dispatchers.Default)
 
     private fun encryptMessageForDisk(message: ChatMessageEntity): ChatMessageEntity {
         return message.copy(
@@ -148,6 +164,49 @@ class PulseCallRepository(
     }
 
     suspend fun getFriendByDeviceId(deviceId: String): FriendEntity? = dao.getFriendByDeviceId(deviceId)
+
+    suspend fun getFriendByUsername(username: String): FriendEntity? {
+        if (username.isBlank()) return null
+        return dao.getFriendByUsername(username.trim())
+    }
+
+    suspend fun migrateFriendDeviceId(
+        oldFriend: FriendEntity,
+        newDeviceId: String,
+        newUsername: String,
+        newPublicKeyBase64: String,
+        pairingSource: String = "Pending recovery"
+    ): FriendEntity {
+        if (oldFriend.friendDeviceId == newDeviceId) {
+            if (newPublicKeyBase64.isNotBlank() && newPublicKeyBase64 != oldFriend.publicKeyBase64) {
+                updateFriendPublicKey(newDeviceId, newPublicKeyBase64)
+            }
+            return dao.getFriendByDeviceId(newDeviceId) ?: oldFriend
+        }
+        val myProfile = dao.getProfileOnce()
+        val effectivePubKey = newPublicKeyBase64.ifBlank { oldFriend.publicKeyBase64 }
+        val safetyCode = if (myProfile != null && effectivePubKey.isNotBlank()) {
+            CryptoManager.computeSafetyCode(myProfile.publicKeyBase64, effectivePubKey)
+        } else {
+            oldFriend.safetyCode
+        }
+        val migrated = oldFriend.copy(
+            friendDeviceId = newDeviceId,
+            username = newUsername.ifBlank { oldFriend.username },
+            publicKeyBase64 = effectivePubKey,
+            safetyCode = safetyCode,
+            lastSeenAt = System.currentTimeMillis(),
+            pairingSource = pairingSource.ifBlank { oldFriend.pairingSource }
+        )
+        dao.upsertFriend(migrated)
+        dao.rebindCallRecordsFriend(oldFriend.friendDeviceId, newDeviceId, migrated.username)
+        dao.rebindChatMessagesPeer(oldFriend.friendDeviceId, newDeviceId)
+        dao.rebindChatMessagesSender(oldFriend.friendDeviceId, newDeviceId)
+        dao.deleteFriend(oldFriend.friendDeviceId)
+        AvatarStore.copyPeerAvatar(context, oldFriend.friendDeviceId, newDeviceId)
+        AvatarStore.registerPeerUsername(newDeviceId, migrated.username)
+        return migrated
+    }
 
     suspend fun getFriendsOnce(): List<FriendEntity> = dao.getFriendsOnce()
 
@@ -301,8 +360,57 @@ class PulseCallRepository(
         dao.updateChatDeliveryStatus(messageId, status.name)
     }
 
-    suspend fun markPeerMessagesRead(peerDeviceId: String) {
+    suspend fun markChatDeliveredIfNotRead(messageId: String) {
+        dao.markChatDeliveredIfNotRead(messageId)
+    }
+
+    suspend fun markOutgoingMessagesReadUpTo(peerDeviceId: String, upToCreatedAt: Long): Int =
+        dao.markOutgoingMessagesReadUpTo(peerDeviceId, upToCreatedAt)
+
+    suspend fun markPeerMessagesRead(peerDeviceId: String): Int =
         dao.markPeerMessagesRead(peerDeviceId)
+
+    /**
+     * Toggles the current user's emoji reaction on a message and returns the new emoji
+     * (empty string when removed) so signaling can sync the exact change to the peer.
+     */
+    suspend fun toggleMessageReaction(messageId: String, reactorId: String, emoji: String): String {
+        val msg = dao.getChatMessageById(messageId) ?: return ""
+        val map = try {
+            val raw = msg.reactionsJson
+            if (!raw.isNullOrBlank()) JSONObject(raw) else JSONObject()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        val cleanEmoji = emoji.trim()
+        val previous = map.optString(reactorId, "")
+        val nextEmoji = if (cleanEmoji.isEmpty() || previous == cleanEmoji) "" else cleanEmoji
+        if (nextEmoji.isEmpty()) {
+            map.remove(reactorId)
+        } else {
+            map.put(reactorId, nextEmoji)
+        }
+        val updated = if (map.length() == 0) null else map.toString()
+        dao.updateChatReactions(messageId, updated)
+        return nextEmoji
+    }
+
+    suspend fun applyPeerReaction(messageId: String, reactorId: String, emoji: String) {
+        val msg = dao.getChatMessageById(messageId) ?: return
+        val map = try {
+            val raw = msg.reactionsJson
+            if (!raw.isNullOrBlank()) JSONObject(raw) else JSONObject()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        val cleanEmoji = emoji.trim()
+        if (cleanEmoji.isEmpty()) {
+            map.remove(reactorId)
+        } else {
+            map.put(reactorId, cleanEmoji)
+        }
+        val updated = if (map.length() == 0) null else map.toString()
+        dao.updateChatReactions(messageId, updated)
     }
 
     suspend fun consumeViewOnceMessage(messageId: String) {
@@ -349,8 +457,8 @@ class PulseCallRepository(
     }
 
     /**
-     * Checks if a reconnecting/reinstalled peer matches an existing local friend by BOTH
-     * deviceId and username (case-insensitive).
+     * Checks if a reconnecting/reinstalled peer matches an existing local friend by deviceId
+     * OR by username (case-insensitive) when they deleted and recreated their account with a new deviceId.
      */
     suspend fun buildRecoveryBundleIfMatched(
         probeDeviceId: String,
@@ -358,23 +466,38 @@ class PulseCallRepository(
         probeNewPublicKey: String
     ): String? {
         val myProfile = dao.getProfileOnce() ?: return null
-        val friend = dao.getFriendByDeviceId(probeDeviceId) ?: return null
-        if (!friend.username.equals(probeUsername, ignoreCase = true)) return null
+        val matchedById = dao.getFriendByDeviceId(probeDeviceId)
+        val matchedFriend = when {
+            matchedById != null && matchedById.username.equals(probeUsername, ignoreCase = true) -> matchedById
+            matchedById == null -> dao.getFriendByUsername(probeUsername)
+            else -> null
+        } ?: return null
 
-        if (probeNewPublicKey.isNotBlank() && probeNewPublicKey != friend.publicKeyBase64) {
-            val updatedSafety = CryptoManager.computeSafetyCode(
-                myProfile.publicKeyBase64,
-                probeNewPublicKey
+        val friend = if (matchedFriend.friendDeviceId != probeDeviceId) {
+            migrateFriendDeviceId(
+                oldFriend = matchedFriend,
+                newDeviceId = probeDeviceId,
+                newUsername = probeUsername,
+                newPublicKeyBase64 = probeNewPublicKey,
+                pairingSource = "Recovered automatically"
             )
-            dao.updateFriendKey(
-                deviceId = friend.friendDeviceId,
-                publicKey = probeNewPublicKey,
-                safetyCode = updatedSafety,
-                seenAt = System.currentTimeMillis()
-            )
+        } else {
+            if (probeNewPublicKey.isNotBlank() && probeNewPublicKey != matchedFriend.publicKeyBase64) {
+                val updatedSafety = CryptoManager.computeSafetyCode(
+                    myProfile.publicKeyBase64,
+                    probeNewPublicKey
+                )
+                dao.updateFriendKey(
+                    deviceId = matchedFriend.friendDeviceId,
+                    publicKey = probeNewPublicKey,
+                    safetyCode = updatedSafety,
+                    seenAt = System.currentTimeMillis()
+                )
+            }
+            dao.getFriendByDeviceId(probeDeviceId) ?: matchedFriend
         }
 
-        val calls = dao.getCallHistoryForFriend(probeDeviceId).take(120)
+        val calls = dao.getCallHistoryForFriend(friend.friendDeviceId).take(120)
         val callsArray = JSONArray()
         calls.forEach { call ->
             val peerDirection = if (call.direction == CallDirection.OUTGOING.name) {
@@ -395,8 +518,8 @@ class PulseCallRepository(
         }
 
         // Bundle recent text & call-log messages so the reinstalled peer automatically restores
-        // their conversation history directly phone-to-phone (capped safely under WebRTC DC limit).
-        val allMessages = dao.getChatMessagesForPeerOnce(probeDeviceId)
+        // their conversation history directly phone-to-phone (capped safely under RTDB / DC limit).
+        val allMessages = dao.getChatMessagesForPeerOnce(friend.friendDeviceId)
             .map { decryptMessageFromDisk(it) }
             .filter {
                 it.messageType == ChatMessageType.TEXT.name ||
@@ -430,6 +553,14 @@ class PulseCallRepository(
             )
         }
 
+        val peerCachedAvatar = AvatarStore.getPeerAvatarBytes(context, friend.friendDeviceId)
+            ?.takeIf { it.isNotEmpty() && it.size <= 55 * 1024 }
+        val peerCachedAvatarHash = if (peerCachedAvatar != null) {
+            AvatarStore.getPeerAvatarHash(context, friend.friendDeviceId)
+        } else {
+            ""
+        }
+
         return JSONObject().apply {
             put("senderDeviceId", myProfile.deviceId)
             put("senderUsername", myProfile.username)
@@ -437,6 +568,10 @@ class PulseCallRepository(
             put("addedAt", friend.addedAt)
             put("calls", callsArray)
             put("messages", messagesArray)
+            if (peerCachedAvatar != null) {
+                put("yourAvatarBase64", Base64.encodeToString(peerCachedAvatar, Base64.NO_WRAP))
+                put("yourAvatarHash", peerCachedAvatarHash)
+            }
         }.toString()
     }
 
@@ -445,11 +580,30 @@ class PulseCallRepository(
         hostAddress: String? = null,
         port: Int = 0
     ): Triple<String, Int, Int>? {
+        val detailed = ingestRecoveryBundleDetailed(bundleJson, hostAddress, port) ?: return null
+        return Triple(detailed.friendUsername, detailed.newCallCount, detailed.newMsgCount)
+    }
+
+    suspend fun ingestRecoveryBundleDetailed(
+        bundleJson: String,
+        hostAddress: String? = null,
+        port: Int = 0
+    ): RestoredBundleResult? {
         return try {
             val obj = JSONObject(bundleJson)
             val senderDeviceId = obj.getString("senderDeviceId")
             val senderUsername = obj.getString("senderUsername")
             val senderPublicKey = obj.optString("senderPublicKey", "")
+            val existingByUsername = dao.getFriendByUsername(senderUsername)
+            if (existingByUsername != null && existingByUsername.friendDeviceId != senderDeviceId) {
+                migrateFriendDeviceId(
+                    oldFriend = existingByUsername,
+                    newDeviceId = senderDeviceId,
+                    newUsername = senderUsername,
+                    newPublicKeyBase64 = senderPublicKey,
+                    pairingSource = "Recovered automatically"
+                )
+            }
             upsertFriend(
                 friendDeviceId = senderDeviceId,
                 username = senderUsername,
@@ -475,8 +629,10 @@ class PulseCallRepository(
                     )
                 )
             }
-            if (records.isNotEmpty()) {
-                dao.insertCallRecords(records)
+            val newCallCount = if (records.isNotEmpty()) {
+                dao.insertCallRecords(records).count { it != -1L }
+            } else {
+                0
             }
 
             val messagesArray = obj.optJSONArray("messages") ?: JSONArray()
@@ -501,13 +657,55 @@ class PulseCallRepository(
                 )
                 restoredMessages.add(encryptMessageForDisk(entity))
             }
-            if (restoredMessages.isNotEmpty()) {
-                dao.insertChatMessagesIfAbsent(restoredMessages)
+            val newMsgCount = if (restoredMessages.isNotEmpty()) {
+                dao.insertChatMessagesIfAbsent(restoredMessages).count { it != -1L }
+            } else {
+                0
             }
-            Triple(senderUsername, records.size, restoredMessages.size)
+            val myAvatarB64 = obj.optString("yourAvatarBase64", "")
+            val myAvatarHash = obj.optString("yourAvatarHash", "")
+            val myAvatarBytes = if (myAvatarB64.isNotBlank()) {
+                runCatching { Base64.decode(myAvatarB64, Base64.NO_WRAP) }.getOrNull()
+            } else {
+                null
+            }
+            if (myAvatarBytes != null && myAvatarBytes.isNotEmpty() &&
+                AvatarStore.getMyAvatarBytes(context) == null
+            ) {
+                AvatarStore.restoreMyAvatarBytes(context, myAvatarBytes, myAvatarHash)
+            }
+            RestoredBundleResult(
+                friendDeviceId = senderDeviceId,
+                friendUsername = senderUsername,
+                newCallCount = newCallCount,
+                newMsgCount = newMsgCount,
+                myAvatarBytes = myAvatarBytes,
+                myAvatarHash = myAvatarHash
+            )
         } catch (_: Exception) {
             null
         }
+    }
+
+    suspend fun deleteAllMessages() {
+        ChatMediaStorage.deleteAllMedia(context)
+        dao.deleteAllChatMessages()
+    }
+
+    suspend fun deleteProfileOnly() {
+        dao.deleteProfile()
+        settingsStore.clearActiveCallRecovery()
+    }
+
+    suspend fun wipeAllAccountData() {
+        ChatMediaStorage.deleteAllMedia(context)
+        AvatarStore.clearMyAvatar(context)
+        AvatarStore.clearAllPeerAvatars(context)
+        dao.deleteAllChatMessages()
+        dao.deleteAllCallRecords()
+        dao.deleteAllFriends()
+        dao.deleteProfile()
+        settingsStore.clearActiveCallRecovery()
     }
 
     // --- Settings delegates ---

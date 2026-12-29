@@ -39,6 +39,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,6 +115,7 @@ fun CustomAppStatusRow(
             )
             AnimatedContent(
                 targetState = secPart,
+                modifier = Modifier.graphicsLayer { },
                 transitionSpec = {
                     (slideInVertically(tween(200)) { -it / 2 } + fadeIn(tween(180))) togetherWith
                         (slideOutVertically(tween(200)) { it / 2 } + fadeOut(tween(140)))

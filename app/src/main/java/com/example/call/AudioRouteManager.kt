@@ -81,6 +81,85 @@ class AudioRouteManager(context: Context) {
     private var lastSelectedEndpointType: AudioEndpointType? = null
     private var lastManualSelectionAtMs: Long = 0L
 
+    @Volatile
+    private var isCallActive: Boolean = false
+
+    @Volatile
+    private var userMicMuted: Boolean = false
+
+    @Volatile
+    var onAudioFocusRestored: (() -> Unit)? = null
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (!isCallActive) return@OnAudioFocusChangeListener
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN,
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK -> {
+                mainHandler.post {
+                    if (!isCallActive) return@post
+                    ensureActiveRoute()
+                    onAudioFocusRestored?.invoke()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // Screen share / app switch / notification briefly stole focus; reclaim gently if call is still live
+                mainHandler.postDelayed({
+                    if (!isCallActive) return@postDelayed
+                    if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                        requestVoiceAudioFocus()
+                        ensureActiveRoute()
+                        onAudioFocusRestored?.invoke()
+                    }
+                }, 1_100L)
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                mainHandler.postDelayed({
+                    if (!isCallActive) return@postDelayed
+                    requestVoiceAudioFocus()
+                    ensureActiveRoute()
+                    onAudioFocusRestored?.invoke()
+                }, 1_600L)
+            }
+        }
+    }
+
+    fun setUserMicMuted(muted: Boolean) {
+        userMicMuted = muted
+    }
+
+    /**
+     * Returns the best matching non-earpiece AudioDeviceInfo for `USAGE_MEDIA` screen-share
+     * audio so it follows Bluetooth / Wired Headset / USB / Speaker cleanly.
+     */
+    fun getPreferredMediaOutputDevice(): AudioDeviceInfo? {
+        return try {
+            val activeType = _state.value.activeEndpoint?.type ?: return null
+            if (activeType == AudioEndpointType.EARPIECE) return null
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            when (activeType) {
+                AudioEndpointType.BLUETOOTH -> outputs.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                }
+                AudioEndpointType.WIRED_HEADSET -> outputs.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                }
+                AudioEndpointType.USB_HEADSET -> outputs.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+                }
+                AudioEndpointType.SPEAKER -> outputs.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+                AudioEndpointType.EARPIECE -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun requestVoiceAudioFocus() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -90,15 +169,15 @@ class AudioRouteManager(context: Context) {
                     .build()
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(attrs)
-                    .setAcceptsDelayedFocusGain(false)
-                    .setOnAudioFocusChangeListener { }
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
                     .build()
                 audioFocusRequest = req
                 audioManager.requestAudioFocus(req)
             } else {
                 @Suppress("DEPRECATION")
                 audioManager.requestAudioFocus(
-                    null,
+                    focusChangeListener,
                     AudioManager.STREAM_VOICE_CALL,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
                 )
@@ -116,7 +195,7 @@ class AudioRouteManager(context: Context) {
                 audioFocusRequest = null
             } else {
                 @Suppress("DEPRECATION")
-                audioManager.abandonAudioFocus(null)
+                audioManager.abandonAudioFocus(focusChangeListener)
             }
         } catch (_: Exception) {
         }
@@ -160,6 +239,25 @@ class AudioRouteManager(context: Context) {
                     }
                 }
             }
+        }
+    }
+
+    fun startIncomingVibrationOnly() {
+        synchronized(ringerLock) {
+            val notifManager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (notifManager?.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_NONE) {
+                return
+            }
+            val ringerMode = try {
+                audioManager.ringerMode
+            } catch (_: Exception) {
+                AudioManager.RINGER_MODE_NORMAL
+            }
+            if (ringerMode == AudioManager.RINGER_MODE_SILENT) {
+                return
+            }
+            isIncomingRinging = true
+            startIncomingVibrationLocked()
         }
     }
 
@@ -299,6 +397,8 @@ class AudioRouteManager(context: Context) {
         preferredOutputType: AudioEndpointType? = null
     ) {
         stopIncomingRinging()
+        isCallActive = true
+        userMicMuted = false
         preferSpeakerForCurrentCall = defaultToSpeaker
         preferredOutputTypeForCall = preferredOutputType
         lastSelectedEndpointId = null
@@ -335,14 +435,35 @@ class AudioRouteManager(context: Context) {
      * once WebRTC transitions to CONNECTED so OEM audio policies never drop call audio.
      */
     fun ensureActiveRoute() {
-        try {
-            if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
-            audioManager.isMicrophoneMute = false
+        if (!isCallActive) return
+        val modeNeedsFix = try {
+            audioManager.mode != AudioManager.MODE_IN_COMMUNICATION
         } catch (_: Exception) {
+            false
         }
         val targetId = lastSelectedEndpointId
+        val deviceNeedsFix = if (targetId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                audioManager.communicationDevice?.id != targetId
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            targetId == null
+        }
+
+        try {
+            if (modeNeedsFix) {
+                requestVoiceAudioFocus()
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
+            if (!userMicMuted && audioManager.isMicrophoneMute) {
+                audioManager.isMicrophoneMute = false
+            }
+        } catch (_: Exception) {
+        }
+
+        if (!deviceNeedsFix && !modeNeedsFix) return
         if (targetId != null) {
             selectEndpoint(targetId)
         } else {
@@ -378,6 +499,8 @@ class AudioRouteManager(context: Context) {
     }
 
     fun stopAfterCall() {
+        isCallActive = false
+        userMicMuted = false
         stopIncomingRinging()
         if (isMonitoring) {
             isMonitoring = false

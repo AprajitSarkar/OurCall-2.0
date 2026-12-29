@@ -89,6 +89,7 @@ private class TextureEglHolder(
 
     private val eglRenderer = EglRenderer("OurCallTextureView_${System.identityHashCode(this)}")
     private val released = AtomicBoolean(false)
+    private val initialized = AtomicBoolean(false)
 
     @Volatile
     private var fitInside: Boolean = initialFitInside
@@ -106,10 +107,15 @@ private class TextureEglHolder(
     private var frameHeight: Int = 0
 
     init {
-        eglRenderer.init(eglBase.eglBaseContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
-        eglRenderer.setMirror(initialMirror)
+        try {
+            eglRenderer.init(eglBase.eglBaseContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
+            eglRenderer.setMirror(initialMirror)
+            initialized.set(true)
+        } catch (_: Throwable) {
+            initialized.set(false)
+        }
         textureView.surfaceTextureListener = this
-        if (textureView.isAvailable) {
+        if (initialized.get() && textureView.isAvailable) {
             val st = textureView.surfaceTexture
             if (st != null) {
                 onSurfaceTextureAvailable(st, textureView.width, textureView.height)
@@ -122,9 +128,12 @@ private class TextureEglHolder(
         fitInside: Boolean,
         onVideoAspectRatioChanged: ((Float) -> Unit)?
     ) {
-        if (released.get()) return
+        if (released.get() || !initialized.get()) return
         this.onVideoAspectRatioChanged = onVideoAspectRatioChanged
-        eglRenderer.setMirror(mirror)
+        try {
+            eglRenderer.setMirror(mirror)
+        } catch (_: Throwable) {
+        }
         if (this.fitInside != fitInside) {
             this.fitInside = fitInside
             applyAspectLayout()
@@ -132,7 +141,7 @@ private class TextureEglHolder(
     }
 
     override fun onFrame(frame: VideoFrame) {
-        if (released.get()) return
+        if (released.get() || !initialized.get()) return
         val rw = frame.rotatedWidth
         val rh = frame.rotatedHeight
         if (rw > 0 && rh > 0 && (rw != frameWidth || rh != frameHeight)) {
@@ -146,30 +155,37 @@ private class TextureEglHolder(
             }
             applyAspectLayout()
         }
-        eglRenderer.onFrame(frame)
+        try {
+            eglRenderer.onFrame(frame)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-        if (released.get()) return
+        if (released.get() || !initialized.get()) return
         viewWidth = width
         viewHeight = height
-        eglRenderer.createEglSurface(surface)
-        applyAspectLayout()
+        try {
+            eglRenderer.createEglSurface(surface)
+            applyAspectLayout()
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-        if (released.get()) return
+        if (released.get() || !initialized.get()) return
         viewWidth = width
         viewHeight = height
         applyAspectLayout()
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        if (!initialized.get()) return true
         val latch = CountDownLatch(1)
         try {
             eglRenderer.releaseEglSurface { latch.countDown() }
             latch.await(500L, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         return true
     }
@@ -179,59 +195,63 @@ private class TextureEglHolder(
     private fun applyAspectLayout() {
         val vw = viewWidth
         val vh = viewHeight
-        if (vw <= 0 || vh <= 0 || released.get()) return
+        if (vw <= 0 || vh <= 0 || released.get() || !initialized.get()) return
 
         val viewAspect = vw.toFloat() / vh.toFloat()
-        if (!fitInside) {
-            // Center-crop inside EGL to match the TextureView aspect ratio with zero distortion.
-            eglRenderer.setLayoutAspectRatio(viewAspect)
-            textureView.post {
-                if (!released.get()) {
-                    textureView.setTransform(Matrix())
-                }
-            }
-        } else {
-            // Preserve the entire remote frame without cropping (ideal for screen sharing).
-            val fw = frameWidth
-            val fh = frameHeight
-            if (fw <= 0 || fh <= 0) {
+        try {
+            if (!fitInside) {
+                // Center-crop inside EGL to match the TextureView aspect ratio with zero distortion.
                 eglRenderer.setLayoutAspectRatio(viewAspect)
-                return
-            }
-            val videoAspect = fw.toFloat() / fh.toFloat()
-            eglRenderer.setLayoutAspectRatio(videoAspect)
-            val scaleX: Float
-            val scaleY: Float
-            if (videoAspect > viewAspect) {
-                scaleX = 1f
-                scaleY = viewAspect / videoAspect
-            } else {
-                scaleX = videoAspect / viewAspect
-                scaleY = 1f
-            }
-            textureView.post {
-                if (!released.get()) {
-                    val matrix = Matrix().apply {
-                        setScale(scaleX, scaleY, vw / 2f, vh / 2f)
+                textureView.post {
+                    if (!released.get()) {
+                        textureView.setTransform(Matrix())
                     }
-                    textureView.setTransform(matrix)
+                }
+            } else {
+                // Preserve the entire remote frame without cropping (ideal for screen sharing).
+                val fw = frameWidth
+                val fh = frameHeight
+                if (fw <= 0 || fh <= 0) {
+                    eglRenderer.setLayoutAspectRatio(viewAspect)
+                    return
+                }
+                val videoAspect = fw.toFloat() / fh.toFloat()
+                eglRenderer.setLayoutAspectRatio(videoAspect)
+                val scaleX: Float
+                val scaleY: Float
+                if (videoAspect > viewAspect) {
+                    scaleX = 1f
+                    scaleY = viewAspect / videoAspect
+                } else {
+                    scaleX = videoAspect / viewAspect
+                    scaleY = 1f
+                }
+                textureView.post {
+                    if (!released.get()) {
+                        val matrix = Matrix().apply {
+                            setScale(scaleX, scaleY, vw / 2f, vh / 2f)
+                        }
+                        textureView.setTransform(matrix)
+                    }
                 }
             }
+        } catch (_: Throwable) {
         }
     }
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
         textureView.surfaceTextureListener = null
+        if (!initialized.getAndSet(false)) return
         val latch = CountDownLatch(1)
         try {
             eglRenderer.releaseEglSurface { latch.countDown() }
             latch.await(400L, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         try {
             eglRenderer.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 }

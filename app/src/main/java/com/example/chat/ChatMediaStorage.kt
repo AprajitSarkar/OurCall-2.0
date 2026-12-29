@@ -385,4 +385,14 @@ object ChatMediaStorage {
             else -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
         }
     }
+
+    fun deleteAllMedia(context: Context) {
+        try {
+            val root = File(context.applicationContext.filesDir, MEDIA_DIR)
+            if (root.exists()) {
+                root.deleteRecursively()
+            }
+        } catch (_: Exception) {
+        }
+    }
 }

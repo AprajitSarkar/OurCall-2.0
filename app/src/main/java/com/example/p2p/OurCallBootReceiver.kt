@@ -29,7 +29,7 @@ class OurCallBootReceiver : BroadcastReceiver() {
 
         val appCtx = context.applicationContext
         OurCallInboxJobService.scheduleAll(appCtx)
-        OurCallSyncService.startIfPossible(appCtx)
+        OurCallSyncService.stop(appCtx)
     }
 
     companion object {

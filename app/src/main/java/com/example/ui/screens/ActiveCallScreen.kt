@@ -23,9 +23,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -70,20 +72,26 @@ import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.ZoomOutMap
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatMessageType
+import com.example.filters.FaceFilterId
+import com.example.filters.VoiceFilterId
 import com.example.location.DeviceLocationFix
 import com.example.location.LocationGeoUtils
 import com.example.location.LocationMessagePayload
 import com.example.location.rememberDeviceCompassHeading
+import com.example.ui.components.MediaFilterStudioPanel
+import com.example.ui.components.MediaFilterTab
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -119,8 +127,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -131,19 +141,25 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import com.example.R
 import com.example.call.ActiveCallUiState
 import com.example.call.AudioEndpoint
 import com.example.call.AudioEndpointType
 import com.example.call.CallPhase
+import com.example.call.FrontFlashStyle
 import com.example.call.InCallMediaKind
 import com.example.data.local.CallType
 import com.example.data.local.FpsOption
 import com.example.data.local.ResolutionOption
 import com.example.data.local.ScreenshotCaptureMode
+import com.example.ui.components.FrontScreenFlashOverlay
 import com.example.ui.components.HairlineDivider
+import com.example.ui.components.InCallFlashControlPanel
 import com.example.ui.components.OurCallAvatar
+import com.example.ui.components.ProfessionalCallEndedOverlay
+import com.example.ui.components.ProfessionalIncomingCallOverlay
 import com.example.ui.components.WebRtcTextureView
 import com.example.ui.components.springPressScale
 import com.example.ui.theme.CallAcceptGreen
@@ -195,6 +211,8 @@ fun ActiveCallScreen(
     onToggleMute: () -> Unit,
     onToggleVideo: () -> Unit,
     onSwitchCamera: () -> Unit,
+    onSelectFaceFilter: (FaceFilterId) -> Unit = {},
+    onSelectVoiceFilter: (VoiceFilterId) -> Unit = {},
     onSelectAudioEndpoint: (Int) -> Unit,
     onCallAudioVolumeChange: (Float) -> Unit,
     onScreenShareAudioVolumeChange: (Float) -> Unit,
@@ -208,6 +226,9 @@ fun ActiveCallScreen(
     onRemoteToggleCameraPower: () -> Unit,
     onRemoteToggleMic: () -> Unit = {},
     onRemoteToggleBackFlash: (Boolean) -> Unit = {},
+    onToggleLocalBackTorch: () -> Unit = {},
+    onSetLocalFrontFlash: (FrontFlashStyle, Float, Float) -> Unit = { _, _, _ -> },
+    onRemoteSetFrontFlash: (FrontFlashStyle, Float, Float) -> Unit = { _, _, _ -> },
     onTogglePrivacyShield: () -> Unit,
     onSelectScreenshotCaptureMode: (ScreenshotCaptureMode) -> Unit,
     onEnterPipMode: () -> Unit,
@@ -234,7 +255,8 @@ fun ActiveCallScreen(
     onStartLiveLocation: (durationMinutes: Int, lat: Double, lng: Double, accuracy: Float, caption: String) -> Unit = { _, _, _, _, _ -> },
     onStopLiveLocation: (messageId: String) -> Unit = {},
     onMinimize: () -> Unit,
-    onEndCall: () -> Unit
+    onEndCall: () -> Unit,
+    onDismissCallEnded: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val hostView = LocalView.current
@@ -254,7 +276,13 @@ fun ActiveCallScreen(
         }
     }
 
-    BackHandler(enabled = !isInPipMode) { onMinimize() }
+    BackHandler(enabled = !isInPipMode) {
+        if (callState.phase == CallPhase.ENDED) {
+            onDismissCallEnded()
+        } else {
+            onMinimize()
+        }
+    }
 
     // Strict System PiP mode: ALWAYS render ONLY the remote peer's face/camera (never black, even while screen-sharing!)
     if (isInPipMode) {
@@ -287,6 +315,23 @@ fun ActiveCallScreen(
         return
     }
 
+    if (callState.phase == CallPhase.INCOMING_RINGING) {
+        ProfessionalIncomingCallOverlay(
+            callState = callState,
+            onDecline = onDeclineIncoming,
+            onAccept = onAcceptIncoming
+        )
+        return
+    }
+
+    if (callState.phase == CallPhase.ENDED) {
+        ProfessionalCallEndedOverlay(
+            callState = callState,
+            onDismiss = onDismissCallEnded
+        )
+        return
+    }
+
     val uiScope = rememberCoroutineScope()
     var showAudioSheet by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
@@ -309,6 +354,13 @@ fun ActiveCallScreen(
     var isPickingSilentMedia by remember(callState.callId) { mutableStateOf(false) }
     var showInCallLocationPicker by remember(callState.callId) { mutableStateOf(false) }
     var viewingInCallLocationMessageId by remember(callState.callId) { mutableStateOf<String?>(null) }
+    var showFlashControlPanel by remember(callState.callId) { mutableStateOf(false) }
+    var flashPanelTargetIsPeer by remember(callState.callId) { mutableStateOf(false) }
+    var showFaceFilterPanel by remember(callState.callId) { mutableStateOf(false) }
+    val flashHaptic = LocalHapticFeedback.current
+    BackHandler(enabled = !isInPipMode && showFaceFilterPanel) {
+        showFaceFilterPanel = false
+    }
 
     val hasLocationPermission = remember(context, showInCallLocationPicker, viewingInCallLocationMessageId) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
@@ -483,7 +535,7 @@ fun ActiveCallScreen(
         callState.phase == CallPhase.CONNECTED
 
     val hasHudModalOpen = showAudioSheet || isControlsSheetOpen || showShareSheet ||
-        showSafetyDialog || dockMorphMode != DockMorphMode.NONE
+        showSafetyDialog || showFaceFilterPanel || dockMorphMode != DockMorphMode.NONE
 
     val hasSilentModalOpen = isSilentAttachMenuOpen ||
         showInCallLocationPicker ||
@@ -1059,7 +1111,11 @@ fun ActiveCallScreen(
                         append(callState.telemetry.captureLabel)
                         if (callState.isSystemAudioActive) append(" • System Audio")
                     },
-                    isPulsing = true
+                    isPulsing = true,
+                    actionLabel = "Stop Sharing",
+                    actionIcon = Icons.Filled.StopScreenShare,
+                    actionTestTag = "stop_screen_share_center_button",
+                    onActionClick = onStopScreenShare
                 )
             } else if (isRemoteScreenSharing && callState.hasRemoteScreenVideo) {
                 val showRemoteFaceFull = isPreviewSwapped && callState.hasRemoteVideo && callState.peerTelemetry.isCameraEnabled
@@ -1342,6 +1398,21 @@ fun ActiveCallScreen(
             }
         }
 
+        // 3b. Front Camera Glowing Screen Flash Overlay (Border / Circle / Softbox)
+        if (callState.callType == CallType.VIDEO &&
+            callState.isFrontCamera &&
+            callState.localFrontFlashStyle != FrontFlashStyle.OFF &&
+            callState.phase != CallPhase.INCOMING_RINGING &&
+            callState.phase != CallPhase.ENDED
+        ) {
+            FrontScreenFlashOverlay(
+                style = callState.localFrontFlashStyle,
+                widthDp = callState.localFrontFlashWidthDp,
+                brightness = callState.localFrontFlashBrightness,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         // 4. Minimal Editorial Top HUD: Borderless translucent side buttons + refined unboxed typography stack
         AnimatedVisibility(
             visible = hudVisible && callState.phase != CallPhase.ENDED,
@@ -1478,39 +1549,139 @@ fun ActiveCallScreen(
                     }
                 }
 
-                // Top-right: Switch Camera button (48dp touch target, matching 40dp borderless circle)
-                if (callState.phase != CallPhase.INCOMING_RINGING &&
-                    callState.callType == CallType.VIDEO &&
-                    !callState.isLocalScreenSharing
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .size(48.dp)
-                            .springPressScale(pressedScale = 0.88f) {
-                                hudInteractionTick++
-                                onSwitchCamera()
-                            }
-                            .semantics {
-                                role = Role.Button
-                                contentDescription = "Switch camera"
-                            }
-                            .testTag("switch_camera_button"),
-                        contentAlignment = Alignment.Center
+                // Top-right: Dual Visual/Audio Filters + Switch Camera buttons
+                if (callState.phase != CallPhase.INCOMING_RINGING && callState.phase != CallPhase.ENDED) {
+                    val showCameraControls = callState.callType == CallType.VIDEO && !callState.isLocalScreenSharing
+                    val isAnyLocalFlashOn = if (callState.isFrontCamera) {
+                        callState.localFrontFlashStyle != FrontFlashStyle.OFF
+                    } else {
+                        callState.isLocalTorchEnabled
+                    }
+                    val hasActiveFace = showCameraControls && callState.activeFaceFilter != FaceFilterId.NONE
+                    val hasActiveVoice = callState.activeVoiceFilter != VoiceFilterId.NONE
+                    val hasActiveFilter = hasActiveFace || hasActiveVoice
+                    val badgeAccent = when {
+                        hasActiveFace -> callState.activeFaceFilter.accentColor
+                        hasActiveVoice -> callState.activeVoiceFilter.accentColor
+                        else -> Color.Transparent
+                    }
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        // 1-tap Visual + Audio Filters toggle (available on BOTH video & voice calls)
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.30f)),
+                                .clickable {
+                                    hudInteractionTick++
+                                    showFlashControlPanel = false
+                                    showFaceFilterPanel = !showFaceFilterPanel
+                                }
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = if (showCameraControls) "Visual and audio filters" else "Voice changer filters"
+                                }
+                                .testTag("call_face_filters_button"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                Icons.Filled.Cameraswitch,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            showFaceFilterPanel -> MaterialTheme.colorScheme.primary
+                                            hasActiveFilter -> badgeAccent.copy(alpha = 0.85f)
+                                            else -> Color.Black.copy(alpha = 0.30f)
+                                        }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (hasActiveFilter) {
+                                    Text(
+                                        text = if (hasActiveFace) callState.activeFaceFilter.emoji else callState.activeVoiceFilter.emoji,
+                                        fontSize = 18.sp
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Filled.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            if (hasActiveFace && hasActiveVoice) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 6.dp, end = 6.dp)
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(callState.activeVoiceFilter.accentColor)
+                                        .border(1.dp, Color.White, CircleShape)
+                                )
+                            }
+                        }
+
+                        if (showCameraControls) {
+                        @OptIn(ExperimentalFoundationApi::class)
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .combinedClickable(
+                                    onClick = {
+                                        hudInteractionTick++
+                                        onSwitchCamera()
+                                    },
+                                    onLongClick = {
+                                        flashHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        hudInteractionTick++
+                                        flashPanelTargetIsPeer = false
+                                        showFaceFilterPanel = false
+                                        showFlashControlPanel = true
+                                    }
+                                )
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "Switch camera. Long press for flash controls"
+                                }
+                                .testTag("switch_camera_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isAnyLocalFlashOn) Color(0xFFF59E0B).copy(alpha = 0.85f)
+                                        else Color.Black.copy(alpha = 0.30f)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Filled.Cameraswitch,
+                                    contentDescription = null,
+                                    tint = if (isAnyLocalFlashOn) Color(0xFF14120C) else Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            if (isAnyLocalFlashOn) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 6.dp, end = 6.dp)
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White)
+                                        .border(1.dp, Color(0xFFF59E0B), CircleShape)
+                                )
+                            }
+                        }
                         }
                     }
                 }
@@ -1675,6 +1846,11 @@ fun ActiveCallScreen(
                             onRemoteFlipCamera = onRemoteFlipCamera,
                             onRemoteToggleCameraPower = onRemoteToggleCameraPower,
                             onRemoteToggleBackFlash = onRemoteToggleBackFlash,
+                            onOpenPeerFlashControls = {
+                                hudInteractionTick++
+                                flashPanelTargetIsPeer = true
+                                showFlashControlPanel = true
+                            },
                             onEndCall = onEndCall,
                             onDockVerticalDragDelta = { deltaY ->
                                 if (canSwipeUpForMore) {
@@ -1695,6 +1871,57 @@ fun ActiveCallScreen(
                         )
                     }
                 }
+            }
+
+            // 5a. Floating Front/Back Flash Control Panel (Me & @Peer live controls)
+            AnimatedVisibility(
+                visible = showFlashControlPanel && callState.callType == CallType.VIDEO && callState.phase != CallPhase.ENDED,
+                enter = fadeIn(tween(180)) + slideInVertically(tween(220, easing = FastOutSlowInEasing)) { it / 2 },
+                exit = fadeOut(tween(160)) + slideOutVertically(tween(180, easing = FastOutSlowInEasing)) { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 110.dp)
+            ) {
+                InCallFlashControlPanel(
+                    callState = callState,
+                    initialTargetIsPeer = flashPanelTargetIsPeer,
+                    onSetLocalFrontFlash = onSetLocalFrontFlash,
+                    onToggleLocalBackTorch = onToggleLocalBackTorch,
+                    onSetRemoteFrontFlash = onRemoteSetFrontFlash,
+                    onSetRemoteBackFlash = onRemoteToggleBackFlash,
+                    onDismiss = { showFlashControlPanel = false }
+                )
+            }
+
+            // 5a-2. Floating Dual Visual + Audio Filters Studio (Visual face filters + Voice changer)
+            val canShowVisualTab = callState.callType == CallType.VIDEO && !callState.isLocalScreenSharing
+            AnimatedVisibility(
+                visible = showFaceFilterPanel && callState.phase != CallPhase.ENDED && callState.phase != CallPhase.INCOMING_RINGING,
+                enter = fadeIn(tween(180)) + slideInVertically(tween(220, easing = FastOutSlowInEasing)) { it / 2 },
+                exit = fadeOut(tween(160)) + slideOutVertically(tween(180, easing = FastOutSlowInEasing)) { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 104.dp)
+            ) {
+                MediaFilterStudioPanel(
+                    selectedFaceFilter = callState.activeFaceFilter,
+                    onSelectFaceFilter = { filter ->
+                        hudInteractionTick++
+                        onSelectFaceFilter(filter)
+                    },
+                    selectedVoiceFilter = callState.activeVoiceFilter,
+                    onSelectVoiceFilter = { voice ->
+                        hudInteractionTick++
+                        onSelectVoiceFilter(voice)
+                    },
+                    showVisualTab = canShowVisualTab,
+                    showAudioTab = true,
+                    initialTab = if (canShowVisualTab) MediaFilterTab.VISUAL else MediaFilterTab.AUDIO,
+                    isInsideLiveCall = true,
+                    showBackdrop = true
+                )
             }
 
             // 5b. Layer 3: Transparent In-Call Silent Mode Chat (100% clear video, current session messages only, auto-hides every 5s)
@@ -1808,6 +2035,11 @@ fun ActiveCallScreen(
                     onRemoteFlipCamera = onRemoteFlipCamera,
                     onRemoteToggleCameraPower = onRemoteToggleCameraPower,
                     onRemoteToggleBackFlash = onRemoteToggleBackFlash,
+                    onOpenFlashControls = { isPeer ->
+                        closeControlsSheet()
+                        flashPanelTargetIsPeer = isPeer
+                        showFlashControlPanel = true
+                    },
                     onRequestScreenShare = onRequestScreenShare,
                     onStopScreenShare = onStopScreenShare,
                     onTogglePrivacyShield = onTogglePrivacyShield,
@@ -2194,7 +2426,11 @@ private fun AtmosphericPeerCenter(
     username: String,
     subtitle: String,
     isPulsing: Boolean,
-    isEndedError: Boolean = false
+    isEndedError: Boolean = false,
+    actionLabel: String? = null,
+    actionIcon: ImageVector? = null,
+    actionTestTag: String? = null,
+    onActionClick: (() -> Unit)? = null
 ) {
     val infinite = rememberInfiniteTransition(label = "call_aura")
     val phase by infinite.animateFloat(
@@ -2243,6 +2479,40 @@ private fun AtmosphericPeerCenter(
                 fontFamily = MonoFontFamily,
                 color = if (isEndedError) CallCrimsonDark else OnlinePulseGreen
             )
+            if (actionLabel != null && onActionClick != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(CallCrimsonDark)
+                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(50))
+                        .springPressScale(pressedScale = 0.94f, onClick = onActionClick)
+                        .padding(horizontal = 24.dp, vertical = 14.dp)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = actionLabel
+                        }
+                        .let { mod ->
+                            if (actionTestTag != null) mod.testTag(actionTestTag) else mod
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (actionIcon != null) {
+                        Icon(
+                            imageVector = actionIcon,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White
+                    )
+                }
+            }
         }
     }
 }

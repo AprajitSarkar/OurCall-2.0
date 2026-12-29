@@ -60,7 +60,8 @@ data class DirectoryPeerRecord(
     val publicKeyBase64: String,
     val online: Boolean,
     val lastSeen: Long,
-    val pairCode: String = ""
+    val pairCode: String = "",
+    val presenceState: PeerPresenceState = if (online) PeerPresenceState.ONLINE else PeerPresenceState.OFFLINE
 )
 
 data class RemoteUpdateSource(
@@ -229,6 +230,8 @@ class InternetSignalingRelay(
     @Volatile
     private var activePairCode: String = ""
     @Volatile
+    private var activeFcmToken: String = ""
+    @Volatile
     private var lastPublishedPairCode: String? = null
     @Volatile
     private var isVerifiedUsernameOwner: Boolean = false
@@ -241,6 +244,8 @@ class InternetSignalingRelay(
     @Volatile
     private var isRtdbConnected: Boolean = false
     @Volatile
+    private var isForegroundPresence: Boolean = false
+    @Volatile
     private var lastDisconnectedAtMs: Long = 0L
     @Volatile
     private var lastEnsureOnlineCycleAtMs: Long = 0L
@@ -248,6 +253,9 @@ class InternetSignalingRelay(
     private var presenceSyncInFlight: Boolean = false
     @Volatile
     private var pendingPresenceResync: Boolean = false
+
+    private fun currentPresenceWireValue(): String =
+        if (isForegroundPresence) "online" else "away"
 
     @Volatile
     private var inboxRef: DatabaseReference? = null
@@ -904,6 +912,78 @@ class InternetSignalingRelay(
         pairCodePublishJob = null
     }
 
+    suspend fun markCurrentUserOfflineNow(username: String, deviceId: String) {
+        val key = normalizeUsername(username)
+        val db = getDatabaseOrNull() ?: return
+        runCatching {
+            val code = activePairCode
+            if (code.isNotBlank()) {
+                withTimeout(4_000L) {
+                    db.reference.child(NODE_PAIR_CODES).child(code).removeValue().await()
+                }
+            }
+        }
+        if (USERNAME_KEY_REGEX.matches(key)) {
+            runCatching {
+                val uRef = db.reference.child(NODE_USERNAMES).child(key)
+                withTimeout(4_000L) {
+                    uRef.updateChildren(
+                        mapOf(
+                            "online" to false,
+                            "presenceState" to "offline",
+                            "lastSeen" to ServerValue.TIMESTAMP
+                        )
+                    ).await()
+                }
+            }
+        }
+        if (deviceId.isNotBlank()) {
+            activePairCode = ""
+        }
+    }
+
+    suspend fun deleteAccountFromRtdbNow(username: String, deviceId: String) {
+        val key = normalizeUsername(username)
+        val uid = ensureAnonymousUid().orEmpty()
+        val db = getDatabaseOrNull() ?: return
+        val code = activePairCode
+        if (code.isNotBlank()) {
+            runCatching {
+                withTimeout(5_000L) {
+                    db.reference.child(NODE_PAIR_CODES).child(code).removeValue().await()
+                }
+            }
+        }
+        if (USERNAME_KEY_REGEX.matches(key)) {
+            runCatching {
+                val uRef = db.reference.child(NODE_USERNAMES).child(key)
+                val snap = readSnapshotOnce(uRef, 5_000L)
+                if (snap.exists()) {
+                    val ownerUid = snap.child("ownerUid").getValue(String::class.java).orEmpty()
+                    val recDeviceId = snap.child("deviceId").getValue(String::class.java).orEmpty()
+                    val ownsNode = (uid.isNotBlank() && ownerUid == uid) ||
+                        (deviceId.isNotBlank() && recDeviceId == deviceId)
+                    if (ownsNode) {
+                        withTimeout(5_000L) { uRef.removeValue().await() }
+                    }
+                }
+            }
+        }
+        if (deviceId.isNotBlank()) {
+            runCatching {
+                withTimeout(5_000L) {
+                    db.reference.child(NODE_INBOX).child(deviceId).removeValue().await()
+                }
+            }
+        }
+        activePairCode = ""
+        activeDeviceId = ""
+        activeDisplayName = ""
+        isVerifiedUsernameOwner = false
+        hasRemoteOwnershipConflict = false
+        _rtdbStatus.value = RtdbPresenceStatus()
+    }
+
     private fun detachUpdateSourceListener() {
         val ref = updateSourceRef
         val lis = updateSourceListener
@@ -985,6 +1065,7 @@ class InternetSignalingRelay(
                         userRef.onDisconnect().updateChildren(
                             mapOf(
                                 "online" to false,
+                                "presenceState" to "offline",
                                 "lastSeen" to ServerValue.TIMESTAMP
                             )
                         ).await()
@@ -1026,6 +1107,7 @@ class InternetSignalingRelay(
                                         "displayName" to display.take(24),
                                         "pairCode" to effectiveCode,
                                         "online" to true,
+                                        "presenceState" to currentPresenceWireValue(),
                                         "lastSeen" to ServerValue.TIMESTAMP
                                     )
                                 ).await()
@@ -1110,6 +1192,7 @@ class InternetSignalingRelay(
             "displayName" to displayName.take(24),
             "claimedAt" to claimedAt,
             "online" to true,
+            "presenceState" to currentPresenceWireValue(),
             "lastSeen" to ServerValue.TIMESTAMP
         )
         if (publicKeyBase64.isNotBlank()) {
@@ -1118,7 +1201,31 @@ class InternetSignalingRelay(
         if (PAIR_CODE_REGEX.matches(pairCode.trim())) {
             map["pairCode"] = pairCode.trim()
         }
+        if (activeFcmToken.isNotBlank()) {
+            map["fcmToken"] = activeFcmToken.take(512)
+        }
         return map
+    }
+
+    fun updateFcmToken(token: String) {
+        val clean = token.trim().take(512)
+        if (clean.isBlank()) return
+        val changed = clean != activeFcmToken
+        activeFcmToken = clean
+        val key = activeIdentityKey
+        if (changed && !key.isNullOrBlank()) {
+            scope.launch(Dispatchers.IO) {
+                val db = getDatabaseOrNull() ?: return@launch
+                if (ensureAnonymousUid() == null) return@launch
+                if (isVerifiedUsernameOwner && !hasRemoteOwnershipConflict) {
+                    runCatching {
+                        db.reference.child(NODE_USERNAMES).child(key).child("fcmToken").setValue(clean)
+                    }
+                } else {
+                    requestPresenceSync(forceRepublishPairCode = false)
+                }
+            }
+        }
     }
 
     /**
@@ -1236,6 +1343,14 @@ class InternetSignalingRelay(
                 forceRecheckOwnership = forceRecheckOwnership,
                 forceRepublishPairCode = forceRepublishPairCode
             )
+        }
+    }
+
+    fun setForegroundPresence(inForeground: Boolean) {
+        val changed = isForegroundPresence != inForeground
+        isForegroundPresence = inForeground
+        if (changed && !activeIdentityKey.isNullOrBlank()) {
+            requestPresenceSync(forceRepublishPairCode = false)
         }
     }
 
@@ -1443,12 +1558,14 @@ class InternetSignalingRelay(
                 fun buildUpdates(currentUid: String): LinkedHashMap<String, Any> = linkedMapOf<String, Any>(
                     "ownerUid" to currentUid,
                     "online" to true,
+                    "presenceState" to currentPresenceWireValue(),
                     "lastSeen" to ServerValue.TIMESTAMP,
                     "deviceId" to devId.take(128),
                     "displayName" to display.take(24)
                 ).apply {
                     if (pubKey.isNotBlank()) put("publicKeyBase64", pubKey.take(512))
                     if (PAIR_CODE_REGEX.matches(code)) put("pairCode", code)
+                    if (activeFcmToken.isNotBlank()) put("fcmToken", activeFcmToken.take(512))
                 }
 
                 var fastWriteErr: Throwable? = null
@@ -1585,6 +1702,7 @@ class InternetSignalingRelay(
                         userRef.onDisconnect().updateChildren(
                             mapOf(
                                 "online" to false,
+                                "presenceState" to "offline",
                                 "lastSeen" to ServerValue.TIMESTAMP
                             )
                         ).await()
@@ -1898,7 +2016,7 @@ class InternetSignalingRelay(
                 runCatching {
                     val snap = readSnapshotOnce(db.reference.child(NODE_USERNAMES).child(key), LOOKUP_TIMEOUT_MS)
                     val rec = parseUsernameSnapshot(snap, username)
-                    if (rec != null && (rec.deviceId == expectedDeviceId || expectedDeviceId.isBlank())) {
+                    if (rec != null && (rec.deviceId == expectedDeviceId || rec.username.equals(username, ignoreCase = true) || expectedDeviceId.isBlank())) {
                         callback(rec)
                     }
                 }
@@ -1937,7 +2055,7 @@ class InternetSignalingRelay(
                     val listener = object : ValueEventListener {
                         override fun onDataChange(snapshot: DataSnapshot) {
                             val rec = parseUsernameSnapshot(snapshot, fallbackName) ?: return
-                            if (rec.deviceId == expectedDeviceId || expectedDeviceId.isBlank()) {
+                            if (rec.deviceId == expectedDeviceId || rec.username.equals(fallbackName, ignoreCase = true) || expectedDeviceId.isBlank()) {
                                 scope.launch(Dispatchers.IO) {
                                     runCatching { onUpdate(rec) }
                                 }
@@ -1965,6 +2083,12 @@ class InternetSignalingRelay(
             ?.takeIf { it.isNotBlank() } ?: fallbackUsername
         val pubKey = snapshot.child("publicKeyBase64").getValue(String::class.java).orEmpty()
         val online = snapshot.child("online").getValue(Boolean::class.java) == true
+        val rawPresence = snapshot.child("presenceState").getValue(String::class.java).orEmpty().lowercase()
+        val presenceState = when {
+            !online -> PeerPresenceState.OFFLINE
+            rawPresence == "away" -> PeerPresenceState.AWAY
+            else -> PeerPresenceState.ONLINE
+        }
         val lastSeen = snapshot.child("lastSeen").getValue(Long::class.java)
             ?: snapshot.child("claimedAt").getValue(Long::class.java)
             ?: 0L
@@ -1975,7 +2099,8 @@ class InternetSignalingRelay(
             publicKeyBase64 = pubKey,
             online = online,
             lastSeen = lastSeen,
-            pairCode = pairCode
+            pairCode = pairCode,
+            presenceState = presenceState
         )
     }
 
@@ -1992,6 +2117,7 @@ class InternetSignalingRelay(
                     val ownerUid = snapshot.child("ownerUid").getValue(String::class.java).orEmpty()
                     val nodeDeviceId = snapshot.child("deviceId").getValue(String::class.java).orEmpty()
                     val nodeOnline = snapshot.child("online").getValue(Boolean::class.java) == true
+                    val nodePresenceState = snapshot.child("presenceState").getValue(String::class.java).orEmpty().lowercase()
                     val nodePubKey = snapshot.child("publicKeyBase64").getValue(String::class.java).orEmpty()
                     val nodePairCode = snapshot.child("pairCode").getValue(String::class.java).orEmpty()
                     val isSameDevice = currentDevId.isNotBlank() && nodeDeviceId.isNotBlank() && nodeDeviceId == currentDevId
@@ -2010,8 +2136,9 @@ class InternetSignalingRelay(
                         }
                         val keyDrift = activePublicKeyBase64.isNotBlank() && nodePubKey != activePublicKeyBase64
                         val codeDrift = PAIR_CODE_REGEX.matches(activePairCode) && nodePairCode != activePairCode
+                        val presenceDrift = nodeOnline && nodePresenceState != currentPresenceWireValue()
                         // Self-heal if a delayed onDisconnect flipped us to offline or a field drifted
-                        if (!nodeOnline || ownerUid != currentUid || keyDrift || codeDrift) {
+                        if (!nodeOnline || ownerUid != currentUid || keyDrift || codeDrift || presenceDrift) {
                             requestPresenceSync(forceRepublishPairCode = !nodeOnline || codeDrift || keyDrift)
                         }
                         startPresenceHeartbeat(key)

@@ -2,6 +2,7 @@ package com.example.webrtc
 
 import android.annotation.SuppressLint
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
@@ -14,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,22 +116,26 @@ object ScreenAudioCodec {
 /**
  * Android 10+ (API 29+) system playback audio capture & jitter-buffered remote playback engine.
  *
- * Key noise-elimination guarantees:
- * 1. Captures ONLY `USAGE_MEDIA` and `USAGE_GAME` while explicitly excluding OurCall's own UID
- *    (`excludeUid(Process.myUid())`) to prevent call-voice echo/feedback loops.
- * 2. Captures at Android AudioFlinger's native 48 kHz Stereo PCM16 (with Mono fallback) and
- *    cleanly downmixes + anti-alias downsamples in 32-bit Int math to pure 24 kHz PCM16.
- * 3. Uses a 60 ms pre-buffered blocking jitter queue + linear-interpolated 48 kHz `AudioTrack`
- *    with `WRITE_BLOCKING` so Wi-Fi jitter never causes partial-write drops or DMA underrun static.
- * 4. Independent smooth-ramped volume controls for outgoing capture gain and incoming playback gain.
+ * Key stability guarantees (prevents muting screen audio OR the WebRTC voice call):
+ * 1. Remote playback uses `USAGE_MEDIA` (NOT a second competing `USAGE_VOICE_COMMUNICATION` track!)
+ *    so starting, pausing, stopping, or restarting screen share can NEVER stall or tear down
+ *    WebRTC's voice communication hardware path on Samsung/Xiaomi/Oppo/OnePlus/Pixel AudioFlinger.
+ * 2. Follows the active Bluetooth/Wired/USB/Speaker output via `setPreferredDevice(...)`.
+ * 3. Uses a single persistent `AudioTrack` per active share — never spams `pause()/flush()` on every
+ *    brief video pause or SCTP retransmit, and automatically recreates the track on dead-object errors.
+ * 4. Properly handles sequence-number resets whenever the sharer pauses, resumes, or restarts capture.
+ * 5. Separate queue vs track locks prevent DataChannel thread stalls and native write/release races.
  */
 class SystemAudioMixer {
 
     companion object {
         private const val TAG = "SystemAudioMixer"
-        private const val JITTER_QUEUE_CAPACITY = 16
-        private const val PREBUFFER_FRAMES = 3 // 60 ms smooth cushion before play()
-        private const val MAX_LATENCY_FRAMES = 10 // Trim excess lag > 200 ms down to 4 frames
+        private const val JITTER_QUEUE_CAPACITY = 10
+        private const val PREBUFFER_FRAMES = 1 // 20 ms instant start — zero unnecessary prebuffer lag
+        private const val MAX_LATENCY_FRAMES = 4 // Hard cap at 80 ms backlog so audio stays synced with video
+        private const val PACKET_GAP_WAIT_MS = 160L
+        private const val IDLE_PAUSE_AFTER_MS = 3_000L // Avoid hammering pause()/flush() on brief pauses
+        private const val SEQ_RESET_GAP_MS = 1_000L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -140,6 +146,7 @@ class SystemAudioMixer {
     private var playbackJob: Job? = null
     private var playbackTrack: AudioTrack? = null
     private val playbackControlLock = Any()
+    private val playbackTrackLock = Any()
 
     @Volatile
     private var playbackActive = false
@@ -148,10 +155,16 @@ class SystemAudioMixer {
     private var lastQueuedSeq = -1
 
     @Volatile
+    private var lastPacketReceivedAtMs = 0L
+
+    @Volatile
     private var playbackVolume: Float = 1.0f
 
     @Volatile
     private var captureVolume: Float = 1.0f
+
+    @Volatile
+    private var preferredOutputDevice: AudioDeviceInfo? = null
 
     private val _isCapturingSystemAudio = MutableStateFlow(false)
     val isCapturingSystemAudio: StateFlow<Boolean> = _isCapturingSystemAudio.asStateFlow()
@@ -166,6 +179,22 @@ class SystemAudioMixer {
 
     fun getPlaybackVolume(): Float = playbackVolume
     fun getCaptureVolume(): Float = captureVolume
+
+    /**
+     * Routes screen-share `USAGE_MEDIA` playback to match the active call output
+     * (Bluetooth / Wired / USB / Speaker) while leaving earpiece untouched so media stays audible.
+     */
+    fun setPreferredOutputDevice(device: AudioDeviceInfo?) {
+        preferredOutputDevice = device
+        synchronized(playbackTrackLock) {
+            val track = playbackTrack ?: return
+            if (track.state != AudioTrack.STATE_INITIALIZED) return
+            try {
+                track.setPreferredDevice(device)
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     @SuppressLint("MissingPermission")
     fun start(
@@ -191,6 +220,7 @@ class SystemAudioMixer {
                 record = buildCaptureRecord(config, stereo = false)
             }
             if (record == null) {
+                Log.w(TAG, "System audio AudioRecord initialization failed")
                 return false
             }
 
@@ -216,91 +246,91 @@ class SystemAudioMixer {
                 var dcPrevIn = 0f
                 var dcPrevOut = 0f
 
-                while (isActive && _isCapturingSystemAudio.value) {
-                    val readOk = readFullFrame(record, rawBuf, rawChunkSize)
-                    if (!readOk) break
+                try {
+                    while (isActive && _isCapturingSystemAudio.value) {
+                        val readOk = readFullFrame(record, rawBuf, rawChunkSize)
+                        if (!readOk) break
 
-                    val targetGain = captureVolume
-                    if (isStereo) {
-                        // Stereo 48kHz -> clean average mono -> 2-tap anti-alias downsample to 24kHz
-                        var outIdx = 0
-                        var inIdx = 0
-                        while (outIdx < ScreenAudioCodec.WIRE_SAMPLES_PER_FRAME) {
-                            val m0 = (rawBuf[inIdx].toInt() + rawBuf[inIdx + 1].toInt()) / 2
-                            val m1 = (rawBuf[inIdx + 2].toInt() + rawBuf[inIdx + 3].toInt()) / 2
-                            val avg = (m0 + m1) / 2
-                            inIdx += 4
+                        val targetGain = captureVolume
+                        if (isStereo) {
+                            var outIdx = 0
+                            var inIdx = 0
+                            while (outIdx < ScreenAudioCodec.WIRE_SAMPLES_PER_FRAME) {
+                                val m0 = (rawBuf[inIdx].toInt() + rawBuf[inIdx + 1].toInt()) / 2
+                                val m1 = (rawBuf[inIdx + 2].toInt() + rawBuf[inIdx + 3].toInt()) / 2
+                                val avg = (m0 + m1) / 2
+                                inIdx += 4
 
-                            val x = avg.toFloat()
-                            val y = x - dcPrevIn + 0.995f * dcPrevOut
-                            dcPrevIn = x
-                            dcPrevOut = y
+                                val x = avg.toFloat()
+                                val y = x - dcPrevIn + 0.995f * dcPrevOut
+                                dcPrevIn = x
+                                dcPrevOut = y
 
-                            currentGain += (targetGain - currentGain) * 0.02f
-                            pcm24k[outIdx++] = softClipShort(y * currentGain)
+                                currentGain += (targetGain - currentGain) * 0.02f
+                                pcm24k[outIdx++] = softClipShort(y * currentGain)
+                            }
+                        } else {
+                            var outIdx = 0
+                            var inIdx = 0
+                            while (outIdx < ScreenAudioCodec.WIRE_SAMPLES_PER_FRAME) {
+                                val avg = (rawBuf[inIdx].toInt() + rawBuf[inIdx + 1].toInt()) / 2
+                                inIdx += 2
+
+                                val x = avg.toFloat()
+                                val y = x - dcPrevIn + 0.995f * dcPrevOut
+                                dcPrevIn = x
+                                dcPrevOut = y
+
+                                currentGain += (targetGain - currentGain) * 0.02f
+                                pcm24k[outIdx++] = softClipShort(y * currentGain)
+                            }
                         }
-                    } else {
-                        // Mono 48kHz -> 2-tap anti-alias downsample to 24kHz
-                        var outIdx = 0
-                        var inIdx = 0
-                        while (outIdx < ScreenAudioCodec.WIRE_SAMPLES_PER_FRAME) {
-                            val avg = (rawBuf[inIdx].toInt() + rawBuf[inIdx + 1].toInt()) / 2
-                            inIdx += 2
 
-                            val x = avg.toFloat()
-                            val y = x - dcPrevIn + 0.995f * dcPrevOut
-                            dcPrevIn = x
-                            dcPrevOut = y
-
-                            currentGain += (targetGain - currentGain) * 0.02f
-                            pcm24k[outIdx++] = softClipShort(y * currentGain)
+                        val mutedByUser = targetGain <= 0.005f
+                        val silent = mutedByUser || ScreenAudioCodec.isNearSilence(pcm24k, pcm24k.size)
+                        if (silent) {
+                            silenceRun++
+                            if (wasTransmittingAudio && silenceRun == 1) {
+                                val fadeLen = 72.coerceAtMost(pcm24k.size)
+                                for (i in 0 until fadeLen) {
+                                    val factor = 1f - (i.toFloat() / fadeLen.toFloat())
+                                    pcm24k[i] = (pcm24k[i] * factor).roundToInt().toShort()
+                                }
+                                for (i in fadeLen until pcm24k.size) {
+                                    pcm24k[i] = 0
+                                }
+                                onEncodedPacket?.invoke(
+                                    ScreenAudioCodec.encodePcm16(
+                                        pcm24k,
+                                        pcm24k.size,
+                                        seq++,
+                                        ScreenAudioCodec.FLAG_SILENCE_END
+                                    )
+                                )
+                                wasTransmittingAudio = false
+                            }
+                            continue
                         }
-                    }
 
-                    val mutedByUser = targetGain <= 0.005f
-                    val silent = mutedByUser || ScreenAudioCodec.isNearSilence(pcm24k, pcm24k.size)
-                    if (silent) {
-                        silenceRun++
-                        if (wasTransmittingAudio && silenceRun == 1) {
-                            // Smooth 3ms fade-out tail so receiver never clicks on pause
+                        if (!wasTransmittingAudio) {
                             val fadeLen = 72.coerceAtMost(pcm24k.size)
                             for (i in 0 until fadeLen) {
-                                val factor = 1f - (i.toFloat() / fadeLen.toFloat())
+                                val factor = i.toFloat() / fadeLen.toFloat()
                                 pcm24k[i] = (pcm24k[i] * factor).roundToInt().toShort()
                             }
-                            for (i in fadeLen until pcm24k.size) {
-                                pcm24k[i] = 0
-                            }
-                            onEncodedPacket?.invoke(
-                                ScreenAudioCodec.encodePcm16(
-                                    pcm24k,
-                                    pcm24k.size,
-                                    seq++,
-                                    ScreenAudioCodec.FLAG_SILENCE_END
-                                )
-                            )
-                            wasTransmittingAudio = false
+                            wasTransmittingAudio = true
                         }
-                        continue
+                        silenceRun = 0
+                        val encoded = ScreenAudioCodec.encodePcm16(
+                            pcm24k,
+                            pcm24k.size,
+                            seq++,
+                            ScreenAudioCodec.FLAG_AUDIO
+                        )
+                        onEncodedPacket?.invoke(encoded)
                     }
-
-                    if (!wasTransmittingAudio) {
-                        // Smooth 3ms fade-in when playback resumes
-                        val fadeLen = 72.coerceAtMost(pcm24k.size)
-                        for (i in 0 until fadeLen) {
-                            val factor = i.toFloat() / fadeLen.toFloat()
-                            pcm24k[i] = (pcm24k[i] * factor).roundToInt().toShort()
-                        }
-                        wasTransmittingAudio = true
-                    }
-                    silenceRun = 0
-                    val encoded = ScreenAudioCodec.encodePcm16(
-                        pcm24k,
-                        pcm24k.size,
-                        seq++,
-                        ScreenAudioCodec.FLAG_AUDIO
-                    )
-                    onEncodedPacket?.invoke(encoded)
+                } catch (e: Exception) {
+                    Log.w(TAG, "System audio capture loop ended: ${e.message}")
                 }
             }
             true
@@ -331,9 +361,10 @@ class SystemAudioMixer {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(if (stereo) 7680 else 3840)
 
+            val captureBufBytes = (minBuf * 2).coerceAtMost(if (stereo) 15_360 else 7_680)
             val record = AudioRecord.Builder()
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf * 3)
+                .setBufferSizeInBytes(captureBufBytes)
                 .setAudioPlaybackCaptureConfig(config)
                 .build()
 
@@ -349,16 +380,26 @@ class SystemAudioMixer {
         }
     }
 
-    private fun readFullFrame(record: AudioRecord, dest: ShortArray, totalShorts: Int): Boolean {
+    private suspend fun readFullFrame(record: AudioRecord, dest: ShortArray, totalShorts: Int): Boolean {
         var filled = 0
+        var zeroRetries = 0
         while (filled < totalShorts && _isCapturingSystemAudio.value) {
             val n = try {
                 record.read(dest, filled, totalShorts - filled, AudioRecord.READ_BLOCKING)
             } catch (_: Exception) {
                 return false
             }
-            if (n <= 0) return false
-            filled += n
+            if (n > 0) {
+                filled += n
+                zeroRetries = 0
+            } else if (n == 0) {
+                zeroRetries++
+                if (zeroRetries > 10) return false
+                delay(10L)
+            } else {
+                Log.w(TAG, "AudioRecord.read returned error code $n")
+                return false
+            }
         }
         return filled == totalShorts
     }
@@ -371,20 +412,29 @@ class SystemAudioMixer {
         val decoded = ScreenAudioCodec.decodePcm16(packet) ?: return
         if (decoded.pcm24k.isEmpty()) return
 
+        val nowMs = System.currentTimeMillis()
         synchronized(playbackControlLock) {
-            // Drop stale out-of-order packets while allowing fresh session seq resets
-            if (lastQueuedSeq >= 0 && decoded.seq < lastQueuedSeq && (lastQueuedSeq - decoded.seq) < 60) {
+            val gapMs = nowMs - lastPacketReceivedAtMs
+            val isNewSessionSeq = lastQueuedSeq < 0 ||
+                gapMs > SEQ_RESET_GAP_MS ||
+                (decoded.seq <= 2 && lastQueuedSeq > 0)
+            if (!isNewSessionSeq && decoded.seq < lastQueuedSeq && (lastQueuedSeq - decoded.seq) < 60) {
                 return
             }
             lastQueuedSeq = decoded.seq
+            lastPacketReceivedAtMs = nowMs
             ensurePlaybackLoopStarted()
         }
 
-        // Keep latency tight: if burst queues > 200ms, drop oldest frames down to ~80ms
         while (playbackQueue.size >= MAX_LATENCY_FRAMES) {
             playbackQueue.poll()
         }
         playbackQueue.offer(decoded.pcm24k)
+    }
+
+    fun hasRecentIncomingAudio(windowMs: Long = 1_500L): Boolean {
+        val last = lastPacketReceivedAtMs
+        return last > 0L && (System.currentTimeMillis() - last) < windowMs
     }
 
     private fun ensurePlaybackLoopStarted() {
@@ -396,80 +446,137 @@ class SystemAudioMixer {
             var prevSample24k = 0
             var currentGain = playbackVolume
             var isTrackPlaying = false
+            var idleSinceMs = 0L
+            var consecutiveWriteErrors = 0
 
             try {
                 while (isActive && playbackActive) {
                     if (!isTrackPlaying) {
-                        // Wait for first frame
                         val first = playbackQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
-                        // Pre-buffer up to PREBUFFER_FRAMES (60ms) so jitter never starves AudioTrack
                         val prebuffer = ArrayList<ShortArray>(PREBUFFER_FRAMES + 1)
                         prebuffer.add(first)
-                        val deadline = System.currentTimeMillis() + 65L
-                        while (prebuffer.size < PREBUFFER_FRAMES &&
-                            playbackActive &&
-                            System.currentTimeMillis() < deadline
-                        ) {
-                            val next = playbackQueue.poll(20, TimeUnit.MILLISECONDS)
-                            if (next != null) prebuffer.add(next)
+                        if (PREBUFFER_FRAMES > 1) {
+                            val deadline = System.currentTimeMillis() + 25L
+                            while (prebuffer.size < PREBUFFER_FRAMES &&
+                                playbackActive &&
+                                System.currentTimeMillis() < deadline
+                            ) {
+                                val next = playbackQueue.poll(10, TimeUnit.MILLISECONDS)
+                                if (next != null) prebuffer.add(next)
+                            }
                         }
 
                         val track = ensurePlaybackTrack() ?: continue
-                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                            try {
-                                track.play()
-                            } catch (_: Exception) {
-                                continue
+                        val started = synchronized(playbackTrackLock) {
+                            if (track !== playbackTrack || track.state != AudioTrack.STATE_INITIALIZED) {
+                                false
+                            } else {
+                                try {
+                                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                        track.play()
+                                    }
+                                    true
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Screen audio track.play failed: ${e.message}")
+                                    false
+                                }
                             }
                         }
+                        if (!started) {
+                            recreatePlaybackTrack()
+                            continue
+                        }
+
                         isTrackPlaying = true
+                        idleSinceMs = 0L
+                        consecutiveWriteErrors = 0
                         prevSample24k = 0
                         currentGain = playbackVolume
 
                         for (frame in prebuffer) {
                             if (!playbackActive) break
-                            prevSample24k = writeUpsampledFrame(
-                                track = track,
+                            val writeRes = writeUpsampledFrame(
                                 pcm24k = frame,
                                 out48k = upsampled48k,
                                 prevSample = prevSample24k,
                                 startGain = currentGain,
                                 targetGain = playbackVolume
                             )
+                            prevSample24k = writeRes.first
                             currentGain = playbackVolume
+                            if (!writeRes.second) {
+                                consecutiveWriteErrors++
+                                if (consecutiveWriteErrors >= 3) {
+                                    recreatePlaybackTrack()
+                                    isTrackPlaying = false
+                                    break
+                                }
+                            } else {
+                                consecutiveWriteErrors = 0
+                            }
                         }
                     } else {
-                        val frame = playbackQueue.poll(95, TimeUnit.MILLISECONDS)
-                        val track = playbackTrack
-                        if (frame != null && track != null && track.state == AudioTrack.STATE_INITIALIZED) {
-                            prevSample24k = writeUpsampledFrame(
-                                track = track,
+                        val frame = playbackQueue.poll(PACKET_GAP_WAIT_MS, TimeUnit.MILLISECONDS)
+                        if (frame != null) {
+                            idleSinceMs = 0L
+                            val writeRes = writeUpsampledFrame(
                                 pcm24k = frame,
                                 out48k = upsampled48k,
                                 prevSample = prevSample24k,
                                 startGain = currentGain,
                                 targetGain = playbackVolume
                             )
+                            prevSample24k = writeRes.first
                             currentGain = playbackVolume
-                        } else {
-                            // Stream paused or ended: write smooth fade-to-zero tail and pause cleanly
-                            if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
-                                val fadeSamples = 192.coerceAtMost(silenceTail.size)
-                                for (i in 0 until fadeSamples) {
-                                    val factor = 1f - (i.toFloat() / fadeSamples.toFloat())
-                                    silenceTail[i] = softClipShort(prevSample24k * currentGain * factor)
+                            if (!writeRes.second) {
+                                consecutiveWriteErrors++
+                                if (consecutiveWriteErrors >= 3) {
+                                    Log.w(TAG, "Recreating screen audio AudioTrack after write errors")
+                                    recreatePlaybackTrack()
+                                    isTrackPlaying = false
                                 }
-                                for (i in fadeSamples until silenceTail.size) {
-                                    silenceTail[i] = 0
-                                }
-                                try {
-                                    track.write(silenceTail, 0, silenceTail.size, AudioTrack.WRITE_BLOCKING)
-                                    track.pause()
-                                    track.flush()
-                                } catch (_: Exception) {}
+                            } else {
+                                consecutiveWriteErrors = 0
                             }
-                            prevSample24k = 0
-                            isTrackPlaying = false
+                        } else {
+                            // Stream paused briefly: fade smoothly to zero once, keep AudioTrack warm
+                            // so brief pauses/buffer blips never trigger pause/flush AudioFlinger stalls.
+                            if (idleSinceMs == 0L) {
+                                idleSinceMs = System.currentTimeMillis()
+                                if (prevSample24k != 0) {
+                                    val fadeSamples = 192.coerceAtMost(silenceTail.size)
+                                    for (i in 0 until fadeSamples) {
+                                        val factor = 1f - (i.toFloat() / fadeSamples.toFloat())
+                                        silenceTail[i] = softClipShort(prevSample24k * currentGain * factor)
+                                    }
+                                    for (i in fadeSamples until silenceTail.size) {
+                                        silenceTail[i] = 0
+                                    }
+                                    synchronized(playbackTrackLock) {
+                                        val track = playbackTrack
+                                        if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+                                            try {
+                                                track.write(silenceTail, 0, silenceTail.size, AudioTrack.WRITE_NON_BLOCKING)
+                                            } catch (_: Exception) {
+                                            }
+                                        }
+                                    }
+                                    prevSample24k = 0
+                                }
+                            } else if ((System.currentTimeMillis() - idleSinceMs) >= IDLE_PAUSE_AFTER_MS) {
+                                synchronized(playbackTrackLock) {
+                                    val track = playbackTrack
+                                    if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+                                        try {
+                                            track.pause()
+                                            track.flush()
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                }
+                                isTrackPlaying = false
+                                idleSinceMs = 0L
+                            }
                         }
                     }
                 }
@@ -482,17 +589,16 @@ class SystemAudioMixer {
     }
 
     /**
-     * Linearly upsamples 24kHz PCM16 -> 48kHz native AudioTrack PCM16 with smooth gain ramping
-     * and writes via WRITE_BLOCKING so frames are never partially discarded.
+     * Linearly upsamples 24kHz PCM16 -> 48kHz native AudioTrack PCM16 with smooth gain ramping.
+     * Returns Pair(lastSample, writeSucceeded).
      */
     private fun writeUpsampledFrame(
-        track: AudioTrack,
         pcm24k: ShortArray,
         out48k: ShortArray,
         prevSample: Int,
         startGain: Float,
         targetGain: Float
-    ): Int {
+    ): Pair<Int, Boolean> {
         val count = pcm24k.size
         val needed = count * 2
         val targetBuf = if (needed == out48k.size) out48k else ShortArray(needed)
@@ -511,17 +617,32 @@ class SystemAudioMixer {
             prev = cur
         }
 
-        try {
-            var written = 0
-            while (written < needed && playbackActive) {
-                val res = track.write(targetBuf, written, needed - written, AudioTrack.WRITE_BLOCKING)
-                if (res <= 0) break
-                written += res
+        val ok = synchronized(playbackTrackLock) {
+            val track = playbackTrack ?: return@synchronized false
+            if (track.state != AudioTrack.STATE_INITIALIZED) return@synchronized false
+            try {
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    track.play()
+                }
+                var written = 0
+                while (written < needed && playbackActive) {
+                    val res = track.write(targetBuf, written, needed - written, AudioTrack.WRITE_BLOCKING)
+                    if (res < 0) {
+                        Log.w(TAG, "Screen audio track.write error: $res")
+                        return@synchronized false
+                    }
+                    if (res == 0) {
+                        return@synchronized false
+                    }
+                    written += res
+                }
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Screen audio playback write warning: ${e.message}")
+                false
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Screen audio playback write warning: ${e.message}")
         }
-        return prev
+        return prev to ok
     }
 
     private fun softClipShort(value: Float): Short {
@@ -532,10 +653,33 @@ class SystemAudioMixer {
         }
     }
 
+    private fun recreatePlaybackTrack() {
+        synchronized(playbackTrackLock) {
+            releasePlaybackTrackLocked()
+        }
+    }
+
+    private fun releasePlaybackTrackLocked() {
+        val old = playbackTrack
+        playbackTrack = null
+        if (old != null) {
+            try { old.pause() } catch (_: Exception) {}
+            try { old.flush() } catch (_: Exception) {}
+            try { old.stop() } catch (_: Exception) {}
+            try { old.release() } catch (_: Exception) {}
+        }
+    }
+
     private fun ensurePlaybackTrack(): AudioTrack? {
-        synchronized(playbackControlLock) {
+        synchronized(playbackTrackLock) {
             playbackTrack?.let {
-                if (it.state == AudioTrack.STATE_INITIALIZED) return it
+                if (it.state == AudioTrack.STATE_INITIALIZED) {
+                    preferredOutputDevice?.let { dev ->
+                        try { it.setPreferredDevice(dev) } catch (_: Exception) {}
+                    }
+                    return it
+                }
+                releasePlaybackTrackLocked()
             }
             return try {
                 val minBuf = AudioTrack.getMinBufferSize(
@@ -544,11 +688,12 @@ class SystemAudioMixer {
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(3840)
 
-                // Generous 200ms streaming buffer eliminates hardware underrun static
-                val bufferBytes = (minBuf * 4).coerceAtLeast(19_200)
+                val bufferBytes = minBuf.coerceAtLeast(7_680)
 
+                // CRITICAL: Use USAGE_MEDIA instead of a second competing USAGE_VOICE_COMMUNICATION track
+                // so screen-share audio NEVER stalls or tears down WebRTC's voice call HAL audio path!
                 val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
 
@@ -558,17 +703,23 @@ class SystemAudioMixer {
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .build()
 
-                val builder = AudioTrack.Builder()
+                val trackBuilder = AudioTrack.Builder()
                     .setAudioAttributes(attrs)
                     .setAudioFormat(fmt)
                     .setBufferSizeInBytes(bufferBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                val track = builder.build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
+                val track = trackBuilder.build()
                 if (track.state != AudioTrack.STATE_INITIALIZED) {
                     track.release()
                     return null
                 }
                 track.setVolume(1.0f)
+                preferredOutputDevice?.let { dev ->
+                    try { track.setPreferredDevice(dev) } catch (_: Exception) {}
+                }
                 playbackTrack = track
                 track
             } catch (e: Exception) {
@@ -580,25 +731,33 @@ class SystemAudioMixer {
 
     fun stopCapture() {
         _isCapturingSystemAudio.value = false
-        captureJob?.cancel()
+        val job = captureJob
         captureJob = null
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        try { audioRecord?.release() } catch (_: Exception) {}
+        job?.cancel()
+        val rec = audioRecord
         audioRecord = null
+        if (rec != null) {
+            try { rec.stop() } catch (_: Exception) {}
+            try { rec.release() } catch (_: Exception) {}
+        }
     }
 
     fun stopPlayback() {
+        val jobToCancel: Job?
         synchronized(playbackControlLock) {
             playbackActive = false
             lastQueuedSeq = -1
+            lastPacketReceivedAtMs = 0L
             playbackQueue.clear()
-            playbackJob?.cancel()
+            jobToCancel = playbackJob
             playbackJob = null
+        }
+        jobToCancel?.cancel()
+        // Wake any blocked WRITE_BLOCKING call safely before releasing native AudioTrack
+        synchronized(playbackTrackLock) {
             try { playbackTrack?.pause() } catch (_: Exception) {}
             try { playbackTrack?.flush() } catch (_: Exception) {}
-            try { playbackTrack?.stop() } catch (_: Exception) {}
-            try { playbackTrack?.release() } catch (_: Exception) {}
-            playbackTrack = null
+            releasePlaybackTrackLocked()
         }
     }
 

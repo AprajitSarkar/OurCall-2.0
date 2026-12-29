@@ -67,7 +67,7 @@ interface PulseCallDao {
     suspend fun upsertCallRecord(record: CallRecordEntity)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertCallRecords(records: List<CallRecordEntity>)
+    suspend fun insertCallRecords(records: List<CallRecordEntity>): List<Long>
 
     @Query("DELETE FROM call_records WHERE friendDeviceId = :friendDeviceId")
     suspend fun deleteCallsForFriend(friendDeviceId: String)
@@ -137,16 +137,34 @@ interface PulseCallDao {
     suspend fun upsertChatMessage(message: ChatMessageEntity)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertChatMessagesIfAbsent(messages: List<ChatMessageEntity>)
+    suspend fun insertChatMessagesIfAbsent(messages: List<ChatMessageEntity>): List<Long>
 
     @Query("UPDATE chat_messages SET deliveryStatus = :status WHERE messageId = :messageId")
     suspend fun updateChatDeliveryStatus(messageId: String, status: String)
 
+    @Query("UPDATE chat_messages SET deliveryStatus = 'DELIVERED' WHERE messageId = :messageId AND deliveryStatus != 'READ'")
+    suspend fun markChatDeliveredIfNotRead(messageId: String)
+
+    @Query(
+        """
+        UPDATE chat_messages
+        SET deliveryStatus = 'READ'
+        WHERE peerDeviceId = :peerDeviceId
+          AND isOutgoing = 1
+          AND createdAt <= :upToCreatedAt
+          AND deliveryStatus IN ('SENT', 'DELIVERED')
+        """
+    )
+    suspend fun markOutgoingMessagesReadUpTo(peerDeviceId: String, upToCreatedAt: Long): Int
+
     @Query("UPDATE chat_messages SET isUnread = 0 WHERE peerDeviceId = :peerDeviceId AND isUnread = 1")
-    suspend fun markPeerMessagesRead(peerDeviceId: String)
+    suspend fun markPeerMessagesRead(peerDeviceId: String): Int
 
     @Query("UPDATE chat_messages SET isViewed = 1, mediaPath = NULL WHERE messageId = :messageId")
     suspend fun markViewOnceConsumed(messageId: String)
+
+    @Query("UPDATE chat_messages SET reactionsJson = :reactionsJson WHERE messageId = :messageId")
+    suspend fun updateChatReactions(messageId: String, reactionsJson: String?)
 
     @Query("DELETE FROM chat_messages WHERE messageId = :messageId")
     suspend fun deleteChatMessage(messageId: String)
@@ -171,4 +189,25 @@ interface PulseCallDao {
 
     @Query("DELETE FROM chat_messages WHERE peerDeviceId = :peerDeviceId")
     suspend fun deleteChatMessagesForPeer(peerDeviceId: String)
+
+    @Query("UPDATE call_records SET friendDeviceId = :newId, friendUsername = :username WHERE friendDeviceId = :oldId")
+    suspend fun rebindCallRecordsFriend(oldId: String, newId: String, username: String): Int
+
+    @Query("UPDATE chat_messages SET peerDeviceId = :newId WHERE peerDeviceId = :oldId")
+    suspend fun rebindChatMessagesPeer(oldId: String, newId: String): Int
+
+    @Query("UPDATE chat_messages SET senderDeviceId = :newId WHERE senderDeviceId = :oldId")
+    suspend fun rebindChatMessagesSender(oldId: String, newId: String): Int
+
+    @Query("DELETE FROM local_profile")
+    suspend fun deleteProfile()
+
+    @Query("DELETE FROM chat_messages")
+    suspend fun deleteAllChatMessages()
+
+    @Query("DELETE FROM call_records")
+    suspend fun deleteAllCallRecords()
+
+    @Query("DELETE FROM friends")
+    suspend fun deleteAllFriends()
 }

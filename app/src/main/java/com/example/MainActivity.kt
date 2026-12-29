@@ -69,7 +69,9 @@ import androidx.navigation.navArgument
 import com.example.call.ActiveCallUiState
 import com.example.call.CallNotificationManager
 import com.example.call.CallPhase
+import com.example.call.FrontFlashStyle
 import com.example.data.local.CallType
+import com.example.p2p.PeerPresenceState
 import com.example.ui.PulseCallViewModel
 import com.example.ui.components.ConnectivityStatusBanner
 import com.example.ui.components.DynamicIslandCallOverlay
@@ -112,8 +114,18 @@ class MainActivity : ComponentActivity() {
     private var screenRecordingCallbackRef: Consumer<Int>? = null
     private var lastScreenRecordingVisible: Boolean = false
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
         enableEdgeToEdge()
         configureUniversalCutoutAndCustomStatusBar()
         maxRefreshRateHz = HighRefreshRateHelper.enableMaxRefreshRate(this)
@@ -277,12 +289,14 @@ class MainActivity : ComponentActivity() {
         hideSystemStatusBar()
         applyKeepScreenOn(keepScreenOnActive)
         (application as? PulseCallApp)?.localSignaling?.onAppForegrounded()
+        (application as? PulseCallApp)?.callCoordinator?.onAppForegrounded()
         (application as? PulseCallApp)?.updateManager?.checkIfStale()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
+            maxRefreshRateHz = HighRefreshRateHelper.enableMaxRefreshRate(this)
             applyKeepScreenOn(keepScreenOnActive)
         }
     }
@@ -468,20 +482,30 @@ private fun OurCallRoot(
         }
     }
 
-    // Global front-camera bright white screen flash on THIS phone when peer captures our front camera photo
-    DisposableEffect(activeCall.isScreenFlashGlowing) {
+    // Global front-camera bright white screen flash on THIS phone when peer captures photo OR user enables front ring flash
+    val localFrontFlashActive = activeCall.callType == CallType.VIDEO &&
+        activeCall.isFrontCamera &&
+        activeCall.localFrontFlashStyle != FrontFlashStyle.OFF &&
+        activeCall.phase != CallPhase.IDLE &&
+        activeCall.phase != CallPhase.ENDED
+    val targetBrightnessBoost = when {
+        activeCall.isScreenFlashGlowing -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+        localFrontFlashActive -> activeCall.localFrontFlashBrightness.coerceIn(0.25f, 1.0f)
+        else -> null
+    }
+    DisposableEffect(targetBrightnessBoost != null, targetBrightnessBoost) {
         val activity = context.findActivity()
         val window = activity?.window
         val previousBrightness = window?.attributes?.screenBrightness
             ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-        if (activeCall.isScreenFlashGlowing && window != null) {
+        if (targetBrightnessBoost != null && window != null) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             val lp = window.attributes
-            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+            lp.screenBrightness = targetBrightnessBoost
             window.attributes = lp
         }
         onDispose {
-            if (activeCall.isScreenFlashGlowing && window != null) {
+            if (targetBrightnessBoost != null && window != null) {
                 val lp = window.attributes
                 lp.screenBrightness = previousBrightness
                 window.attributes = lp
@@ -511,7 +535,8 @@ private fun OurCallRoot(
             }
             CallPhase.INCOMING_RINGING -> {
                 if (previousPhase == CallPhase.IDLE) {
-                    isCallInDynamicIsland = true
+                    // Always pop up full-screen incoming call screen directly inside the app
+                    isCallInDynamicIsland = false
                     isIslandExpandedControls = false
                 }
             }
@@ -542,19 +567,36 @@ private fun OurCallRoot(
         }
     }
 
+    val callActionScope = rememberCoroutineScope()
     var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingCallNeedsCamera by remember { mutableStateOf(false) }
 
     val callPermissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        val actionToRun = pendingCallAction
+        val needsCamera = pendingCallNeedsCamera
+        pendingCallAction = null
+        pendingCallNeedsCamera = false
+
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (micGranted) {
-            pendingCallAction?.invoke()
-        } else {
+        val cameraGranted = !needsCamera ||
+            results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        if (!micGranted) {
             showModernToast("Microphone permission is needed to place encrypted calls.")
+        } else if (!cameraGranted) {
+            showModernToast("Camera permission is needed to start a video call.")
+        } else if (actionToRun != null) {
+            // Brief settle window lets the system permission dialog finish dismissing before
+            // Camera2, AudioRecord, and foreground service camera types initialize on first grant.
+            callActionScope.launch {
+                delay(200L)
+                actionToRun()
+            }
         }
-        pendingCallAction = null
     }
 
     fun runWithCallPermissions(needsCamera: Boolean, action: () -> Unit) {
@@ -572,6 +614,7 @@ private fun OurCallRoot(
         if (missing.isEmpty()) {
             action()
         } else {
+            pendingCallNeedsCamera = needsCamera
             pendingCallAction = action
             callPermissionsLauncher.launch(missing.toTypedArray())
         }
@@ -715,12 +758,21 @@ private fun OurCallRoot(
             }
 
             composable(ROUTE_HOME) {
+                var showFullScreenPrompt by remember { mutableStateOf(false) }
                 val notificationPermLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
-                ) { _ -> }
+                ) { granted ->
+                    if (granted &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                        !CallNotificationManager.canUseFullScreenIntentCompat(context)
+                    ) {
+                        showFullScreenPrompt = true
+                    }
+                }
                 LaunchedEffect(profile?.deviceId) {
                     if (profile != null) {
-                        com.example.p2p.OurCallSyncService.startIfPossible(context)
+                        com.example.p2p.OurCallSyncService.stop(context)
+                        com.example.p2p.OurCallInboxJobService.scheduleAll(context)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             ContextCompat.checkSelfPermission(
                                 context,
@@ -728,8 +780,63 @@ private fun OurCallRoot(
                             ) != PackageManager.PERMISSION_GRANTED
                         ) {
                             notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                            !CallNotificationManager.canUseFullScreenIntentCompat(context)
+                        ) {
+                            val prefs = context.getSharedPreferences("ourcall_notif_prefs", Context.MODE_PRIVATE)
+                            if (!prefs.getBoolean("fsi_prompt_dismissed", false)) {
+                                showFullScreenPrompt = true
+                            }
                         }
                     }
+                }
+                if (showFullScreenPrompt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            context.getSharedPreferences("ourcall_notif_prefs", Context.MODE_PRIVATE)
+                                .edit().putBoolean("fsi_prompt_dismissed", true).apply()
+                            showFullScreenPrompt = false
+                        },
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        title = { Text("Enable Pop-Up Call Alerts") },
+                        text = {
+                            Text(
+                                "To pop up incoming calls over your lock screen and other apps like WhatsApp, turn on Full-screen notifications for OurCall.",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    context.getSharedPreferences("ourcall_notif_prefs", Context.MODE_PRIVATE)
+                                        .edit().putBoolean("fsi_prompt_dismissed", true).apply()
+                                    showFullScreenPrompt = false
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                                android.net.Uri.parse("package:${context.packageName}")
+                                            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.testTag("enable_fullscreen_call_alerts_button")
+                            ) {
+                                Text("Turn On")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    context.getSharedPreferences("ourcall_notif_prefs", Context.MODE_PRIVATE)
+                                        .edit().putBoolean("fsi_prompt_dismissed", true).apply()
+                                    showFullScreenPrompt = false
+                                }
+                            ) {
+                                Text("Later")
+                            }
+                        }
+                    )
                 }
                 HomeScreen(
                     profile = profile,
@@ -806,10 +913,12 @@ private fun OurCallRoot(
                         onDispose { viewModel.closeChat(peerId) }
                     }
 
+                    val peerPresenceState = discoveredPeers[peerId]?.presenceState ?: PeerPresenceState.OFFLINE
                     ChatScreen(
                         friend = friend,
-                        isOnline = discoveredPeers.containsKey(peerId),
+                        isOnline = peerPresenceState != PeerPresenceState.OFFLINE,
                         isPeerTyping = typingPeers.contains(peerId),
+                        peerPresenceState = peerPresenceState,
                         messages = messages,
                         sharedMedia = sharedMedia,
                         transferProgress = transferProgress,
@@ -825,7 +934,9 @@ private fun OurCallRoot(
                             }
                         },
                         onTypingChanged = { typing -> viewModel.sendTypingStatus(peerId, typing) },
-                        onSendText = { text -> viewModel.sendChatText(peerId, text) },
+                        onSendText = { text, replyId, replySender, replyPreview ->
+                            viewModel.sendChatText(peerId, text, replyId, replySender, replyPreview)
+                        },
                         onSendMedia = { file, type, mime, caption, viewOnce, duration, viewOnceTimer ->
                             viewModel.sendChatMedia(
                                 peerDeviceId = peerId,
@@ -855,6 +966,20 @@ private fun OurCallRoot(
                             viewModel.startLiveLocationShare(peerId, durationMins, lat, lng, acc, caption)
                         },
                         onStopLiveLocation = viewModel::stopLiveLocationShare,
+                        backupState = backupState,
+                        onInspectBackupZip = viewModel::inspectBackupZip,
+                        onStartPeerChatBackup = { password, lockToDevice ->
+                            viewModel.startPeerChatBackup(friend, password, lockToDevice)
+                        },
+                        onStartPeerChatRestore = { uri, password ->
+                            viewModel.startPeerChatRestore(friend, uri, password)
+                        },
+                        onCancelBackupOperation = viewModel::cancelBackupOperation,
+                        onResetBackupState = viewModel::resetBackupState,
+                        onOpenBackupFolder = { viewModel.openBackupFolder(context) },
+                        onShareBackupZip = { uri, name -> viewModel.shareBackupZip(context, uri, name) },
+                        myDeviceId = profile?.deviceId.orEmpty(),
+                        onToggleReaction = { msgId, emoji -> viewModel.toggleMessageReaction(peerId, msgId, emoji) },
                         onShowMessage = { msg -> showModernToast(msg) }
                     )
                 } else {
@@ -920,6 +1045,7 @@ private fun OurCallRoot(
                     onOpenUpdateScreen = viewModel::openUpdateScreen,
                     onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
                     onProfilePhotoSelected = { uri -> viewModel.updateMyProfileAvatar(context, uri) },
+                    onProfilePhotoBitmapSelected = { bitmap -> viewModel.updateMyProfileAvatarBitmap(context, bitmap) },
                     onRemoveProfilePhoto = { viewModel.removeMyProfileAvatar(context) },
                     backupState = backupState,
                     onInspectBackupZip = viewModel::inspectBackupZip,
@@ -931,7 +1057,24 @@ private fun OurCallRoot(
                     onShareBackupZip = { uri, name -> viewModel.shareBackupZip(context, uri, name) },
                     onTriggerRecoveryScan = viewModel::triggerRecoveryScan,
                     rtdbStatus = rtdbStatus,
-                    onRetryRtdbSync = viewModel::retryRtdbSync
+                    onRetryRtdbSync = viewModel::retryRtdbSync,
+                    onDeleteAllMessages = { viewModel.deleteAllMessages(context) },
+                    onLogout = {
+                        viewModel.logout(context) {
+                            navController.navigate(ROUTE_ONBOARDING) {
+                                popUpTo(0) { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        }
+                    },
+                    onDeleteAccount = {
+                        viewModel.deleteAccount(context) {
+                            navController.navigate(ROUTE_ONBOARDING) {
+                                popUpTo(0) { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        }
+                    }
                 )
             }
 
@@ -978,6 +1121,8 @@ private fun OurCallRoot(
                 onToggleMute = viewModel.callCoordinator::toggleMute,
                 onToggleVideo = viewModel.callCoordinator::toggleVideo,
                 onSwitchCamera = viewModel.callCoordinator::switchCamera,
+                onSelectFaceFilter = viewModel.callCoordinator::setFaceFilter,
+                onSelectVoiceFilter = viewModel.callCoordinator::setVoiceFilter,
                 onSelectAudioEndpoint = viewModel.callCoordinator::selectAudioEndpoint,
                 onCallAudioVolumeChange = viewModel.callCoordinator::setCallAudioVolume,
                 onScreenShareAudioVolumeChange = viewModel.callCoordinator::setScreenShareAudioVolume,
@@ -996,6 +1141,13 @@ private fun OurCallRoot(
                 onRemoteToggleCameraPower = viewModel.callCoordinator::sendRemoteToggleCameraPower,
                 onRemoteToggleMic = viewModel.callCoordinator::sendRemoteToggleMic,
                 onRemoteToggleBackFlash = viewModel.callCoordinator::sendRemoteSetBackFlash,
+                onToggleLocalBackTorch = viewModel.callCoordinator::toggleLocalBackTorch,
+                onSetLocalFrontFlash = { style, widthDp, brightness ->
+                    viewModel.callCoordinator.setLocalFrontFlash(style, widthDp, brightness)
+                },
+                onRemoteSetFrontFlash = { style, widthDp, brightness ->
+                    viewModel.callCoordinator.sendRemoteSetFrontFlash(style, widthDp, brightness)
+                },
                 onTogglePrivacyShield = viewModel.callCoordinator::togglePrivacyShield,
                 onSelectScreenshotCaptureMode = viewModel.callCoordinator::setScreenshotCaptureMode,
                 onEnterPipMode = onEnterPipMode,
@@ -1046,7 +1198,8 @@ private fun OurCallRoot(
                     isCallInDynamicIsland = true
                     isIslandExpandedControls = false
                 },
-                onEndCall = viewModel.callCoordinator::endActiveCall
+                onEndCall = viewModel.callCoordinator::endActiveCall,
+                onDismissCallEnded = viewModel.callCoordinator::dismissCallEnded
             )
         }
 

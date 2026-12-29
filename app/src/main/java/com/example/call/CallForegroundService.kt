@@ -219,7 +219,7 @@ class CallForegroundService : Service() {
                     val hasProj = (typeMask and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) != 0
                     _isMediaProjectionReady.value = includeProjection && hasProj
                     return true
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     Log.w(TAG, "startForeground(typeMask=$typeMask) failed: ${e.message}")
                 }
             }

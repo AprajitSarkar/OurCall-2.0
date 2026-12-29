@@ -119,6 +119,7 @@ class PulseCallViewModel(
     val discoveredPeers: StateFlow<Map<String, DiscoveredPeer>> = localSignaling.discoveredPeers
     val isLocalDiscoveryActive: StateFlow<Boolean> = localSignaling.isLocalActive
     val incomingFriendRequests: StateFlow<List<IncomingFriendRequest>> = localSignaling.incomingFriendRequests
+    val incomingChatBanners = localSignaling.incomingChatBanners
     val typingPeers: StateFlow<Set<String>> = localSignaling.typingPeers
     val transferProgress: StateFlow<Map<String, Float>> = localSignaling.transferProgress
     val myPairCode: StateFlow<String> = localSignaling.myPairCode
@@ -392,13 +393,19 @@ class PulseCallViewModel(
         localSignaling.activeOpenChatPeerId = peerDeviceId
         localSignaling.pingPeerAndFlush(peerDeviceId)
         viewModelScope.launch {
-            repository.markPeerMessagesRead(peerDeviceId)
+            val cleared = repository.markPeerMessagesRead(peerDeviceId)
+            if (cleared > 0) {
+                localSignaling.sendChatReadReceipt(peerDeviceId)
+            }
         }
     }
 
     fun markPeerMessagesRead(peerDeviceId: String) {
         viewModelScope.launch {
-            repository.markPeerMessagesRead(peerDeviceId)
+            val cleared = repository.markPeerMessagesRead(peerDeviceId)
+            if (cleared > 0) {
+                localSignaling.sendChatReadReceipt(peerDeviceId)
+            }
         }
     }
 
@@ -412,6 +419,22 @@ class PulseCallViewModel(
                 _snackbarMessages.tryEmit("Profile photo updated — syncing to online friends")
             } else {
                 _snackbarMessages.tryEmit("Could not read that photo. Please try another image.")
+            }
+        }
+    }
+
+    fun updateMyProfileAvatarBitmap(context: Context, bitmap: android.graphics.Bitmap) {
+        viewModelScope.launch {
+            val savedHash = withContext(Dispatchers.IO) {
+                AvatarStore.saveMyAvatarFromBitmap(context, bitmap).also {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+            }
+            if (!savedHash.isNullOrBlank()) {
+                localSignaling.broadcastMyAvatarToOnlinePeers()
+                _snackbarMessages.tryEmit("Profile photo updated — syncing to online friends")
+            } else {
+                _snackbarMessages.tryEmit("Could not save that photo. Please try again.")
             }
         }
     }
@@ -435,8 +458,28 @@ class PulseCallViewModel(
         localSignaling.sendTypingStatus(peerDeviceId, isTyping)
     }
 
-    fun sendChatText(peerDeviceId: String, text: String) {
-        localSignaling.sendChatText(peerDeviceId, text)
+    fun sendChatText(
+        peerDeviceId: String,
+        text: String,
+        replyToMessageId: String? = null,
+        replyToSender: String? = null,
+        replyToPreview: String? = null
+    ) {
+        localSignaling.sendChatText(
+            peerDeviceId = peerDeviceId,
+            text = text,
+            replyToMessageId = replyToMessageId,
+            replyToSender = replyToSender,
+            replyToPreview = replyToPreview
+        )
+    }
+
+    fun toggleMessageReaction(peerDeviceId: String, messageId: String, emoji: String) {
+        viewModelScope.launch {
+            val myDeviceId = repository.getProfileOnce()?.deviceId ?: repository.getPersistentDeviceId()
+            val nextEmoji = repository.toggleMessageReaction(messageId, myDeviceId, emoji)
+            localSignaling.sendMessageReaction(peerDeviceId, messageId, nextEmoji)
+        }
     }
 
     fun hasLocationPermission(): Boolean = liveLocationManager.hasLocationPermission()
@@ -905,6 +948,26 @@ class PulseCallViewModel(
         }
     }
 
+    fun startPeerChatBackup(peer: FriendEntity, password: String, lockToThisDevice: Boolean) {
+        backupManager.startPeerChatBackup(
+            peer = peer,
+            password = password,
+            lockToThisDevice = lockToThisDevice
+        ) { _, msg ->
+            _snackbarMessages.tryEmit(msg)
+        }
+    }
+
+    fun startPeerChatRestore(peer: FriendEntity, uri: Uri, password: String) {
+        backupManager.startPeerChatRestore(
+            targetPeer = peer,
+            zipUri = uri,
+            password = password
+        ) { _, msg ->
+            _snackbarMessages.tryEmit(msg)
+        }
+    }
+
     fun cancelBackupOperation() {
         backupManager.cancelActiveOperation()
     }
@@ -922,6 +985,54 @@ class PulseCallViewModel(
     fun shareBackupZip(context: Context, uri: Uri, fileName: String) {
         if (!backupManager.shareBackupZip(context, uri, fileName)) {
             _snackbarMessages.tryEmit("Saved in Downloads/OurCall Backup/$fileName")
+        }
+    }
+
+    fun deleteAllMessages(context: Context) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.deleteAllMessages()
+            }
+            com.example.call.CallNotificationManager.cancelAllChatNotifications(context)
+            _snackbarMessages.tryEmit("All messages deleted")
+        }
+    }
+
+    fun logout(context: Context, onComplete: () -> Unit) {
+        viewModelScope.launch {
+            val currentProfile = withContext(Dispatchers.IO) { repository.getProfileOnce() }
+            runCatching { callCoordinator.endActiveCall() }
+            withContext(Dispatchers.IO) {
+                if (currentProfile != null) {
+                    localSignaling.markOfflineAndStop(currentProfile.username, currentProfile.deviceId)
+                } else {
+                    localSignaling.stop()
+                }
+                repository.deleteProfileOnly()
+            }
+            com.example.call.CallNotificationManager.cancelAllChatNotifications(context)
+            com.example.call.CallNotificationManager.cancelAllCallNotifications(context)
+            _snackbarMessages.tryEmit("Logged out")
+            onComplete()
+        }
+    }
+
+    fun deleteAccount(context: Context, onComplete: () -> Unit) {
+        viewModelScope.launch {
+            val currentProfile = withContext(Dispatchers.IO) { repository.getProfileOnce() }
+            runCatching { callCoordinator.endActiveCall() }
+            withContext(Dispatchers.IO) {
+                if (currentProfile != null) {
+                    localSignaling.deleteAccountAndStop(currentProfile.username, currentProfile.deviceId)
+                } else {
+                    localSignaling.stop()
+                }
+                repository.wipeAllAccountData()
+            }
+            com.example.call.CallNotificationManager.cancelAllChatNotifications(context)
+            com.example.call.CallNotificationManager.cancelAllCallNotifications(context)
+            _snackbarMessages.tryEmit("Account and all data deleted")
+            onComplete()
         }
     }
 

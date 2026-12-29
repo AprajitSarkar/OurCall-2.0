@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.animation.core.LinearEasing
@@ -26,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -78,13 +80,13 @@ enum class FreeMapLayer(
     val overlayKey: String? = null,
     val maxNativeZoom: Int = 19
 ) {
-    SATELLITE("Satellite", "sat", "sat_labels", 19),
-    PURE_SATELLITE("Earth", "sat", null, 19),
+    SATELLITE("Satellite", "sat", "sat_labels", 17),
+    PURE_SATELLITE("Earth", "sat", null, 17),
     STREET("Street", "osm", null, 19),
     DARK("Dark", "carto_dark", null, 19),
     LIGHT("Minimal", "carto_light", null, 19),
-    TERRAIN("Terrain", "topo", null, 18),
-    ROAD("Roads", "road", null, 19)
+    TERRAIN("Terrain", "topo", null, 17),
+    ROAD("Roads", "road", null, 17)
 }
 
 data class MapPinMarker(
@@ -128,6 +130,40 @@ object FreeMapTileCache {
         else -> "https://tile.openstreetmap.org/$z/$x/$y.png"
     }
 
+    fun isFailedTile(layerKey: String, z: Int, x: Int, y: Int): Boolean =
+        failedTiles.contains("${layerKey}_${z}_${x}_${y}")
+
+    /**
+     * Detects Esri's grey "Map data not yet available" HTTP-200 placeholder tile so we never
+     * cache or render it and instead cleanly upscale the sharpest real ancestor tile.
+     */
+    private fun isEsriPlaceholderTile(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 64 || h < 64) return false
+        val grid = 6
+        var neutralCount = 0
+        var bgGrayCount = 0
+        var maxChroma = 0
+        val totalSamples = grid * grid
+        for (gy in 0 until grid) {
+            val py = ((gy + 0.5) * h / grid).toInt().coerceIn(0, h - 1)
+            for (gx in 0 until grid) {
+                val px = ((gx + 0.5) * w / grid).toInt().coerceIn(0, w - 1)
+                val pixel = bitmap.getPixel(px, py)
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                val chroma = maxOf(r, g, b) - minOf(r, g, b)
+                if (chroma > maxChroma) maxChroma = chroma
+                if (chroma <= 4) neutralCount++
+                val luma = (r + g + b) / 3
+                if (chroma <= 4 && luma in 188..222) bgGrayCount++
+            }
+        }
+        return maxChroma <= 6 && neutralCount >= totalSamples - 1 && bgGrayCount >= (totalSamples * 3) / 4
+    }
+
     suspend fun fetchTileIfNeeded(
         context: Context,
         layerKey: String,
@@ -145,27 +181,42 @@ object FreeMapTileCache {
                 withContext(Dispatchers.IO) {
                     val cacheDir = File(context.cacheDir, "free_map_tiles/$layerKey/$z/$x")
                     val cacheFile = File(cacheDir, "$y.png")
-                    val bytes = if (cacheFile.exists() && cacheFile.length() > 64L) {
+                    val fromDisk = cacheFile.exists() && cacheFile.length() > 64L
+                    val bytes = if (fromDisk) {
                         runCatching { cacheFile.readBytes() }.getOrNull()
                     } else {
-                        downloadTileBytes(buildTileUrl(layerKey, z, x, y))?.also { fetched ->
-                            runCatching {
-                                cacheDir.mkdirs()
-                                cacheFile.writeBytes(fetched)
-                            }
-                        }
+                        downloadTileBytes(buildTileUrl(layerKey, z, x, y))
                     }
                     if (bytes != null && bytes.isNotEmpty()) {
-                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                        if (bmp != null) {
+                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (decoded != null) {
+                            // Reject Esri "Map data not yet available" grey tiles (including old cached ones)
+                            if ((layerKey == "sat" || layerKey == "topo" || layerKey == "road") &&
+                                z >= 13 &&
+                                isEsriPlaceholderTile(decoded)
+                            ) {
+                                decoded.recycle()
+                                failedTiles.add(key)
+                                if (fromDisk) runCatching { cacheFile.delete() }
+                                return@withContext false
+                            }
+                            if (!fromDisk) {
+                                runCatching {
+                                    cacheDir.mkdirs()
+                                    cacheFile.writeBytes(bytes)
+                                }
+                            }
+                            val bmp = decoded.asImageBitmap()
                             synchronized(memoryCache) {
                                 memoryCache.put(key, bmp)
                             }
                             return@withContext true
+                        } else if (fromDisk) {
+                            runCatching { cacheFile.delete() }
                         }
                     } else {
-                        // Remember 404/unavailable high-zoom tiles briefly so we fall back cleanly to parent tile
-                        if (z >= 17) failedTiles.add(key)
+                        // Remember 404/unavailable high-zoom tiles so we fall back cleanly to parent tile
+                        if (z >= 15) failedTiles.add(key)
                     }
                     false
                 }
@@ -337,8 +388,28 @@ fun FreeSlippyMap(
         try {
             orderedCoords.forEach { (tx, ty, _) ->
                 launch {
-                    if (FreeMapTileCache.fetchTileIfNeeded(context, primaryLayerKey, tileZoom, tx, ty)) {
+                    val loaded = FreeMapTileCache.fetchTileIfNeeded(context, primaryLayerKey, tileZoom, tx, ty)
+                    if (loaded) {
                         pendingRedraw = true
+                    } else if (FreeMapTileCache.isFailedTile(primaryLayerKey, tileZoom, tx, ty)) {
+                        // Automatically climb up parent zoom levels so rural deep-zoom spots always show real imagery
+                        for (delta in 1..4) {
+                            val pz = tileZoom - delta
+                            if (pz < 2) break
+                            val pxTile = tx shr delta
+                            val pyTile = ty shr delta
+                            if (FreeMapTileCache.getMemoryTile("${primaryLayerKey}_${pz}_${pxTile}_${pyTile}") != null) {
+                                break
+                            }
+                            val pLoaded = FreeMapTileCache.fetchTileIfNeeded(context, primaryLayerKey, pz, pxTile, pyTile)
+                            if (pLoaded) {
+                                pendingRedraw = true
+                                break
+                            }
+                            if (!FreeMapTileCache.isFailedTile(primaryLayerKey, pz, pxTile, pyTile)) {
+                                break
+                            }
+                        }
                     }
                 }
                 if (overlayLayerKey != null) {
@@ -499,11 +570,12 @@ fun FreeSlippyMap(
                         drawImage(
                             image = baseTile,
                             dstOffset = IntOffset(dstLeft, dstTop),
-                            dstSize = IntSize(dstW, dstH)
+                            dstSize = IntSize(dstW, dstH),
+                            filterQuality = FilterQuality.Medium
                         )
                     } else {
-                        // Search up to 4 parent zoom levels for a cached ancestor tile so zooming/panning never flashes blank!
-                        for (delta in 1..4) {
+                        // Search up to 8 parent zoom levels for a cached ancestor tile so deep zoom never shows grey blanks!
+                        for (delta in 1..8) {
                             val pz = tileZoom - delta
                             if (pz < 2) break
                             val shift = 1 shl delta
@@ -524,7 +596,8 @@ fun FreeSlippyMap(
                                     srcOffset = IntOffset(srcL, srcT),
                                     srcSize = IntSize(srcW, srcH),
                                     dstOffset = IntOffset(dstLeft, dstTop),
-                                    dstSize = IntSize(dstW, dstH)
+                                    dstSize = IntSize(dstW, dstH),
+                                    filterQuality = FilterQuality.Medium
                                 )
                                 break
                             }
@@ -537,7 +610,8 @@ fun FreeSlippyMap(
                             drawImage(
                                 image = labelTile,
                                 dstOffset = IntOffset(dstLeft, dstTop),
-                                dstSize = IntSize(dstW, dstH)
+                                dstSize = IntSize(dstW, dstH),
+                                filterQuality = FilterQuality.Medium
                             )
                         }
                     }

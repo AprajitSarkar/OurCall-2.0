@@ -100,7 +100,10 @@ data class InspectedBackupHeader(
     val sizeBytes: Long,
     val formatVersion: Int,
     val isDeviceLocked: Boolean,
-    val matchesCurrentDevice: Boolean
+    val matchesCurrentDevice: Boolean,
+    val backupScope: String = "FULL",
+    val peerUsername: String = "",
+    val peerDeviceId: String = ""
 )
 
 data class BackupUiState(
@@ -352,7 +355,10 @@ class EncryptedBackupManager(
                     sizeBytes = sizeBytes,
                     formatVersion = formatVersion,
                     isDeviceLocked = deviceLocked,
-                    matchesCurrentDevice = matchesDevice
+                    matchesCurrentDevice = matchesDevice,
+                    backupScope = headerJson.optString("backupScope", "FULL").ifBlank { "FULL" },
+                    peerUsername = headerJson.optString("peerUsername", ""),
+                    peerDeviceId = headerJson.optString("peerDeviceId", "")
                 )
             )
         } catch (e: Exception) {
@@ -364,9 +370,22 @@ class EncryptedBackupManager(
      * Starts creating a full encrypted password-protected backup ZIP saved inside
      * `Downloads/OurCall Backup/OurCall_Backup_YYYYMMDD_HHMMSS.zip`.
      */
+    fun startPeerChatBackup(
+        peer: FriendEntity,
+        password: String,
+        lockToThisDevice: Boolean,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) = startEncryptedBackup(
+        password = password,
+        lockToThisDevice = lockToThisDevice,
+        targetPeer = peer,
+        onComplete = onComplete
+    )
+
     fun startEncryptedBackup(
         password: String,
         lockToThisDevice: Boolean,
+        targetPeer: FriendEntity? = null,
         onComplete: ((Boolean, String) -> Unit)? = null
     ) {
         if (_state.value.isRunning) return
@@ -388,21 +407,38 @@ class EncryptedBackupManager(
             var legacyDestFile: File? = null
 
             try {
+                val isSingleChat = targetPeer != null
                 _state.value = BackupUiState(
                     isRunning = true,
                     mode = BackupMode.BACKUP,
                     phase = BackupOperationPhase.PREPARING,
                     progress = 0.04f,
-                    statusText = "Gathering chats, friends, calls & media…",
+                    statusText = if (isSingleChat) {
+                        "Gathering chat & media with ${targetPeer.username}…"
+                    } else {
+                        "Gathering chats, friends, calls & media…"
+                    },
                     detailText = "Scanning local encrypted vault",
                     isDeviceLocked = lockToThisDevice
                 )
 
                 val profile = repository.getProfileOnce()
                 val currentDeviceId = profile?.deviceId ?: repository.getPersistentDeviceId()
-                val friends = repository.getFriendsOnce()
-                val callRecords = repository.getAllCallRecordsOnce()
-                val chatMessages = repository.getAllChatMessagesOnce()
+                val friends = if (isSingleChat) {
+                    listOf(targetPeer)
+                } else {
+                    repository.getFriendsOnce()
+                }
+                val callRecords = if (isSingleChat) {
+                    emptyList()
+                } else {
+                    repository.getAllCallRecordsOnce()
+                }
+                val chatMessages = if (isSingleChat) {
+                    repository.getAllChatMessagesOnce().filter { it.peerDeviceId == targetPeer.friendDeviceId }
+                } else {
+                    repository.getAllChatMessagesOnce()
+                }
                 val settings = repository.settingsFlow.first()
 
                 // Collect media files & avatars to encrypt into blobs/
@@ -428,10 +464,10 @@ class EncryptedBackupManager(
                     }
                 }
 
-                // My avatar
+                // My avatar (only included in full backups)
                 val myAvatarFile = AvatarStore.getMyAvatarFile(context)
-                val myAvatarHash = AvatarStore.getMyAvatarHash(context)
-                val myAvatarBlobId = if (myAvatarFile.exists() && myAvatarFile.length() > 0L) {
+                val myAvatarHash = if (isSingleChat) "" else AvatarStore.getMyAvatarHash(context)
+                val myAvatarBlobId = if (!isSingleChat && myAvatarFile.exists() && myAvatarFile.length() > 0L) {
                     val id = String.format(Locale.US, "%06d", nextBlobNumber++)
                     mediaTasks.add(MediaBlobTask(id, myAvatarFile, "Profile avatar"))
                     id
@@ -481,8 +517,16 @@ class EncryptedBackupManager(
                     it.copy(
                         phase = BackupOperationPhase.ENCRYPTING_DATA,
                         progress = 0.24f,
-                        statusText = "Encrypting messages, friends, calls & settings…",
-                        detailText = "${chatMessages.size} messages • ${friends.size} friends • ${callRecords.size} calls"
+                        statusText = if (isSingleChat) {
+                            "Encrypting chat with ${targetPeer.username}…"
+                        } else {
+                            "Encrypting messages, friends, calls & settings…"
+                        },
+                        detailText = if (isSingleChat) {
+                            "${chatMessages.size} messages • ${mediaTasks.size} media/avatar files"
+                        } else {
+                            "${chatMessages.size} messages • ${friends.size} friends • ${callRecords.size} calls"
+                        }
                     )
                 }
 
@@ -527,6 +571,11 @@ class EncryptedBackupManager(
                 val headerJson = JSONObject().apply {
                     put("formatVersion", FORMAT_VERSION)
                     put("app", "OurCall")
+                    put("backupScope", if (isSingleChat) "PEER_CHAT" else "FULL")
+                    if (isSingleChat) {
+                        put("peerUsername", targetPeer.username)
+                        put("peerDeviceId", targetPeer.friendDeviceId)
+                    }
                     put("kdf", "PBKDF2WithHmacSHA256")
                     put("iterations", PBKDF2_ITERATIONS)
                     put("saltBase64", Base64.encodeToString(salt, Base64.NO_WRAP))
@@ -539,7 +588,12 @@ class EncryptedBackupManager(
                 }
 
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(createdAt))
-                val zipFileName = "OurCall_Backup_$timestamp.zip"
+                val zipFileName = if (isSingleChat) {
+                    val safeName = targetPeer.username.replace(Regex("[^A-Za-z0-9._-]"), "_").take(24).ifBlank { "Peer" }
+                    "OurCall_Chat_${safeName}_$timestamp.zip"
+                } else {
+                    "OurCall_Backup_$timestamp.zip"
+                }
                 tempZipFile = File(context.cacheDir, "tmp_$zipFileName")
 
                 ZipOutputStream(BufferedOutputStream(FileOutputStream(tempZipFile))).use { zos ->
@@ -658,9 +712,22 @@ class EncryptedBackupManager(
      * Automatically unzips, decrypts every message, friend, call record, setting, avatar, and media file,
      * and re-encrypts everything into this device's hardware-backed local vault!
      */
+    fun startPeerChatRestore(
+        targetPeer: FriendEntity,
+        zipUri: Uri,
+        password: String,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) = startEncryptedRestore(
+        zipUri = zipUri,
+        password = password,
+        targetPeer = targetPeer,
+        onComplete = onComplete
+    )
+
     fun startEncryptedRestore(
         zipUri: Uri,
         password: String,
+        targetPeer: FriendEntity? = null,
         onComplete: ((Boolean, String) -> Unit)? = null
     ) {
         if (_state.value.isRunning) return
@@ -850,6 +917,21 @@ class EncryptedBackupManager(
                     )
                 }
 
+                val archiveScope = headerJson.optString("backupScope", "FULL").ifBlank { "FULL" }
+                val isSingleChatRestore = targetPeer != null
+
+                // For single-chat restore from a FULL backup, resolve matching peer deviceId(s) by ID or username
+                val matchingPeerIdsForFilter: Set<String> = if (isSingleChatRestore && archiveScope != "PEER_CHAT") {
+                    val matched = mutableSetOf(targetPeer.friendDeviceId)
+                    restoredFriends.filter {
+                        it.friendDeviceId == targetPeer.friendDeviceId ||
+                            it.username.equals(targetPeer.username, ignoreCase = true)
+                    }.forEach { matched.add(it.friendDeviceId) }
+                    matched
+                } else {
+                    emptySet()
+                }
+
                 // Restore encrypted media files into this device's hardware-backed Local Vault
                 val totalBlobs = blobFiles.size
                 var restoredMediaCount = 0
@@ -860,9 +942,19 @@ class EncryptedBackupManager(
                 for (i in 0 until msgsArr.length()) {
                     if (!isActive) throw CancellationException("Restore cancelled")
                     val m = msgsArr.getJSONObject(i)
-                    val peerId = m.getString("peerDeviceId")
+                    val rawPeerId = m.getString("peerDeviceId")
+                    if (isSingleChatRestore && archiveScope != "PEER_CHAT" && rawPeerId !in matchingPeerIdsForFilter) {
+                        continue
+                    }
+                    val peerId = if (isSingleChatRestore) targetPeer.friendDeviceId else rawPeerId
                     val isOutgoing = m.optBoolean("isOutgoing", false)
-                    val senderId = if (isOutgoing) currentDeviceId else m.optString("senderDeviceId", peerId)
+                    val senderId = if (isOutgoing) {
+                        currentDeviceId
+                    } else if (isSingleChatRestore) {
+                        targetPeer.friendDeviceId
+                    } else {
+                        m.optString("senderDeviceId", peerId)
+                    }
                     val fileName = m.optString("fileName", "").ifBlank { null }
                     val mime = m.optString("mediaMime", "").ifBlank { null }
                     val blobId = m.optString("mediaBlobId", "").ifBlank { null }
@@ -939,38 +1031,48 @@ class EncryptedBackupManager(
                             callType = m.optString("callType", "").ifBlank { null },
                             callEndAt = m.optLong("callEndAt", 0L),
                             isVoiceNote = m.optBoolean("isVoiceNote", false),
-                            viewOnceDurationSeconds = m.optLong("viewOnceDurationSeconds", 0L)
+                            viewOnceDurationSeconds = m.optLong("viewOnceDurationSeconds", 0L),
+                            replyToMessageId = m.optString("replyToMessageId", "").ifBlank { null },
+                            replyToSender = m.optString("replyToSender", "").ifBlank { null },
+                            replyToPreview = m.optString("replyToPreview", "").ifBlank { null },
+                            reactionsJson = m.optString("reactionsJson", "").ifBlank { null }
                         )
                     )
                 }
 
-                // Restore avatars
+                // Restore avatars (single-chat restore only updates this peer's avatar, never my avatar or other friends)
                 if (avatarsObj != null) {
-                    val myBlobId = avatarsObj.optString("myAvatarBlobId", "").ifBlank { null }
-                    val myHash = avatarsObj.optString("myAvatarHash", "")
-                    if (myBlobId != null) {
-                        blobFiles[myBlobId]?.let { encBlob ->
-                            val baos = ByteArrayOutputStream()
-                            FileInputStream(encBlob).use { fis ->
-                                LocalVaultCrypto.decryptStreamWithKey(
-                                    input = fis,
-                                    output = baos,
-                                    aesKey = keys.mediaKey,
-                                    aadPrefix = "backup-blob:$myBlobId"
-                                )
-                            }
-                            if (AvatarStore.restoreMyAvatarBytes(context, baos.toByteArray(), myHash)) {
-                                restoredAvatarCount++
+                    if (!isSingleChatRestore) {
+                        val myBlobId = avatarsObj.optString("myAvatarBlobId", "").ifBlank { null }
+                        val myHash = avatarsObj.optString("myAvatarHash", "")
+                        if (myBlobId != null) {
+                            blobFiles[myBlobId]?.let { encBlob ->
+                                val baos = ByteArrayOutputStream()
+                                FileInputStream(encBlob).use { fis ->
+                                    LocalVaultCrypto.decryptStreamWithKey(
+                                        input = fis,
+                                        output = baos,
+                                        aesKey = keys.mediaKey,
+                                        aadPrefix = "backup-blob:$myBlobId"
+                                    )
+                                }
+                                if (AvatarStore.restoreMyAvatarBytes(context, baos.toByteArray(), myHash)) {
+                                    restoredAvatarCount++
+                                }
                             }
                         }
                     }
                     val peersArr = avatarsObj.optJSONArray("peerAvatars") ?: JSONArray()
                     for (i in 0 until peersArr.length()) {
                         val p = peersArr.getJSONObject(i)
-                        val pId = p.optString("peerDeviceId", "")
+                        val rawPId = p.optString("peerDeviceId", "")
                         val pHash = p.optString("hash", "")
                         val bId = p.optString("blobId", "")
-                        if (pId.isNotBlank() && bId.isNotBlank()) {
+                        if (isSingleChatRestore && archiveScope != "PEER_CHAT" && rawPId !in matchingPeerIdsForFilter) {
+                            continue
+                        }
+                        val targetPeerId = if (isSingleChatRestore) targetPeer.friendDeviceId else rawPId
+                        if (targetPeerId.isNotBlank() && bId.isNotBlank()) {
                             blobFiles[bId]?.let { encBlob ->
                                 val baos = ByteArrayOutputStream()
                                 FileInputStream(encBlob).use { fis ->
@@ -981,7 +1083,7 @@ class EncryptedBackupManager(
                                         aadPrefix = "backup-blob:$bId"
                                     )
                                 }
-                                if (AvatarStore.savePeerAvatarBytes(context, pId, pHash, baos.toByteArray())) {
+                                if (AvatarStore.savePeerAvatarBytes(context, targetPeerId, pHash, baos.toByteArray())) {
                                     restoredAvatarCount++
                                 }
                             }
@@ -993,25 +1095,40 @@ class EncryptedBackupManager(
                     it.copy(
                         phase = BackupOperationPhase.WRITING_ARCHIVE,
                         progress = 0.92f,
-                        statusText = "Importing into encrypted local database…",
-                        detailText = "${restoredMessages.size} messages • ${restoredFriends.size} friends • ${restoredCalls.size} calls"
+                        statusText = if (isSingleChatRestore) {
+                            "Importing chat with ${targetPeer.username}…"
+                        } else {
+                            "Importing into encrypted local database…"
+                        },
+                        detailText = if (isSingleChatRestore) {
+                            "${restoredMessages.size} messages • $restoredMediaCount media files"
+                        } else {
+                            "${restoredMessages.size} messages • ${restoredFriends.size} friends • ${restoredCalls.size} calls"
+                        }
                     )
                 }
 
-                repository.restoreBackupData(
-                    friends = restoredFriends,
-                    callRecords = restoredCalls,
-                    chatMessages = restoredMessages
-                )
-
-                if (settingsObj != null) {
-                    restoreSettings(settingsObj)
+                if (isSingleChatRestore) {
+                    repository.restoreBackupData(
+                        friends = emptyList(),
+                        callRecords = emptyList(),
+                        chatMessages = restoredMessages
+                    )
+                } else {
+                    repository.restoreBackupData(
+                        friends = restoredFriends,
+                        callRecords = restoredCalls,
+                        chatMessages = restoredMessages
+                    )
+                    if (settingsObj != null) {
+                        restoreSettings(settingsObj)
+                    }
                 }
 
                 val summary = RestoredBackupSummary(
-                    friendsRestored = restoredFriends.size,
+                    friendsRestored = if (isSingleChatRestore) 0 else restoredFriends.size,
                     messagesRestored = restoredMessages.size,
-                    callRecordsRestored = restoredCalls.size,
+                    callRecordsRestored = if (isSingleChatRestore) 0 else restoredCalls.size,
                     mediaFilesRestored = restoredMediaCount,
                     avatarsRestored = restoredAvatarCount
                 )
@@ -1021,8 +1138,16 @@ class EncryptedBackupManager(
                     mode = BackupMode.RESTORE,
                     phase = BackupOperationPhase.COMPLETED,
                     progress = 1f,
-                    statusText = "Backup restored & encrypted locally!",
-                    detailText = "${summary.messagesRestored} messages • ${summary.friendsRestored} friends • ${summary.mediaFilesRestored} media files",
+                    statusText = if (isSingleChatRestore) {
+                        "Chat with ${targetPeer.username} restored!"
+                    } else {
+                        "Backup restored & encrypted locally!"
+                    },
+                    detailText = if (isSingleChatRestore) {
+                        "${summary.messagesRestored} messages • ${summary.mediaFilesRestored} media files"
+                    } else {
+                        "${summary.messagesRestored} messages • ${summary.friendsRestored} friends • ${summary.mediaFilesRestored} media files"
+                    },
                     processedItems = totalBlobs,
                     totalItems = totalBlobs,
                     isDeviceLocked = deviceLocked,
@@ -1030,7 +1155,11 @@ class EncryptedBackupManager(
                 )
                 onComplete?.invoke(
                     true,
-                    "Restored ${summary.messagesRestored} messages, ${summary.friendsRestored} friends & ${summary.mediaFilesRestored} media files"
+                    if (isSingleChatRestore) {
+                        "Restored ${summary.messagesRestored} messages & ${summary.mediaFilesRestored} media files for ${targetPeer.username}"
+                    } else {
+                        "Restored ${summary.messagesRestored} messages, ${summary.friendsRestored} friends & ${summary.mediaFilesRestored} media files"
+                    }
                 )
             } catch (ce: CancellationException) {
                 _state.value = BackupUiState(
@@ -1253,6 +1382,10 @@ class EncryptedBackupManager(
                     put("callEndAt", m.callEndAt)
                     put("isVoiceNote", m.isVoiceNote)
                     put("viewOnceDurationSeconds", m.viewOnceDurationSeconds)
+                    put("replyToMessageId", m.replyToMessageId.orEmpty())
+                    put("replyToSender", m.replyToSender.orEmpty())
+                    put("replyToPreview", m.replyToPreview.orEmpty())
+                    put("reactionsJson", m.reactionsJson.orEmpty())
                 }
             )
         }

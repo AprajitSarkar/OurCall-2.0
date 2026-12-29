@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -47,6 +48,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.p2p.InviteCodeCodec
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Bold, razor-sharp QR code container (`FilterQuality.None` on pure white quiet zone) that pops up
@@ -62,13 +65,21 @@ fun TappableQrCode(
     modifier: Modifier = Modifier
 ) {
     var showEnlarged by remember { mutableStateOf(false) }
-    val bitmap: Bitmap? = remember(content) {
-        if (content.isNotBlank()) InviteCodeCodec.generateQrBitmap(content, 768) else null
+    val bitmap: Bitmap? by produceState<Bitmap?>(initialValue = null, key1 = content) {
+        value = if (content.isNotBlank()) {
+            withContext(Dispatchers.Default) {
+                InviteCodeCodec.generateQrBitmap(content, 768)
+            }
+        } else {
+            null
+        }
     }
+    val qrImageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
 
-    if (showEnlarged && bitmap != null) {
+    val currentBitmap = bitmap
+    if (showEnlarged && currentBitmap != null) {
         EnlargedQrPopupDialog(
-            bitmap = bitmap,
+            bitmap = currentBitmap,
             title = title,
             subtitle = "Point your friend's OurCall scanner at this code",
             onDismiss = { showEnlarged = false }
@@ -80,7 +91,7 @@ fun TappableQrCode(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (bitmap != null) {
+        if (qrImageBitmap != null) {
             Surface(
                 color = Color.White,
                 shape = RoundedCornerShape(22.dp),
@@ -92,7 +103,7 @@ fun TappableQrCode(
                     .testTag("tappable_qr_code")
             ) {
                 Image(
-                    bitmap = bitmap.asImageBitmap(),
+                    bitmap = qrImageBitmap,
                     contentDescription = title,
                     contentScale = ContentScale.Fit,
                     filterQuality = FilterQuality.None,

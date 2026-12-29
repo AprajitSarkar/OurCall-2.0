@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/ic_pulsecall_emblem"
+        android:drawable="@drawable/ourcall_app_icon_pro_1797689296570"
         android:gravity="center" />
 </layer-list>

@@ -21,15 +21,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -77,8 +82,11 @@ import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatMessageType
 import com.example.location.LocationGeoUtils
 import com.example.location.LocationMessagePayload
+import com.example.ui.components.LinkifiedChatText
+import com.example.ui.components.rememberChatLinkColor
 import com.example.ui.theme.CallHudGlassBorder
 import com.example.ui.theme.OnlinePulseGreen
+import com.example.ui.theme.ReadReceiptBlue
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -126,55 +134,74 @@ fun InCallSilentChatOverlay(
         }
     }
 
-    LaunchedEffect(sessionMessages.size, isPeerTyping) {
+    val reversedSessionMessages = remember(sessionMessages) { sessionMessages.asReversed() }
+
+    LaunchedEffect(sessionMessages.size) {
         onMarkRead()
-        val total = sessionMessages.size + if (isPeerTyping) 1 else 0
-        if (total > 0) {
-            listState.animateScrollToItem((total - 1).coerceAtLeast(0))
-        }
     }
+
+    val bottomInsets = WindowInsets.navigationBars
+        .union(WindowInsets.ime)
+        .only(WindowInsetsSides.Bottom)
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Transparent)
             .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
+            .windowInsetsPadding(bottomInsets)
             .testTag("in_call_silent_chat_overlay"),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // 100% Clear Live Video + Current-Session Messages ONLY (left-side incoming, right-side outgoing)
-        LazyColumn(
-            state = listState,
+        // 100% Clear Live Video + Current-Session Messages ONLY (floating typing pill never shifts messages!)
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(Color.Transparent)
-                .pointerInput(Unit) {
-                    detectTapGestures(onTap = {
-                        if (showAttachStrip) {
-                            showAttachStrip = false
-                        } else {
-                            onTapBackground()
-                        }
-                    })
-                },
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 74.dp, bottom = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom)
         ) {
-            items(sessionMessages, key = { it.messageId }) { msg ->
-                SilentChatBubble(
-                    msg = msg,
-                    timeFmt = timeFmt,
-                    onOpenLocation = { onOpenLocationMessage(msg) }
-                )
+            LazyColumn(
+                state = listState,
+                reverseLayout = true,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Transparent)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = {
+                            if (showAttachStrip) {
+                                showAttachStrip = false
+                            } else {
+                                onTapBackground()
+                            }
+                        })
+                    },
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 56.dp, bottom = 34.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom)
+            ) {
+                items(reversedSessionMessages, key = { it.messageId }) { msg ->
+                    SilentChatBubble(
+                        msg = msg,
+                        timeFmt = timeFmt,
+                        onOpenLocation = { onOpenLocationMessage(msg) },
+                        onTapPlainText = {
+                            if (showAttachStrip) {
+                                showAttachStrip = false
+                            } else {
+                                onTapBackground()
+                            }
+                        }
+                    )
+                }
             }
 
-            if (isPeerTyping) {
-                item(key = "silent_typing_dots") {
-                    SilentTypingIndicatorBubble()
-                }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isPeerTyping,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 12.dp, bottom = 4.dp)
+            ) {
+                SilentTypingIndicatorBubble()
             }
         }
 
@@ -412,7 +439,8 @@ private fun SilentAttachActionItem(
 private fun SilentChatBubble(
     msg: ChatMessageEntity,
     timeFmt: SimpleDateFormat,
-    onOpenLocation: () -> Unit
+    onOpenLocation: () -> Unit,
+    onTapPlainText: () -> Unit
 ) {
     val isLocationMsg = msg.messageType == ChatMessageType.LOCATION.name ||
         msg.messageType == ChatMessageType.LIVE_LOCATION.name
@@ -507,10 +535,12 @@ private fun SilentChatBubble(
                         )
                     }
                 } else {
-                    Text(
+                    LinkifiedChatText(
                         text = displayText,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = textColor
+                        color = textColor,
+                        linkColor = rememberChatLinkColor(onTranslucentDarkBubble = true),
+                        onPlainTextClick = onTapPlainText
                     )
                 }
 
@@ -526,7 +556,8 @@ private fun SilentChatBubble(
                     )
                     if (msg.isOutgoing) {
                         val (tickIcon, tickTint) = when (msg.deliveryStatus) {
-                            ChatDeliveryStatus.DELIVERED.name -> Icons.Filled.DoneAll to OnlinePulseGreen
+                            ChatDeliveryStatus.READ.name -> Icons.Filled.DoneAll to ReadReceiptBlue
+                            ChatDeliveryStatus.DELIVERED.name -> Icons.Filled.DoneAll to textColor.copy(alpha = 0.72f)
                             ChatDeliveryStatus.SENT.name -> Icons.Filled.Done to textColor.copy(alpha = 0.75f)
                             else -> Icons.Filled.Schedule to textColor.copy(alpha = 0.65f)
                         }

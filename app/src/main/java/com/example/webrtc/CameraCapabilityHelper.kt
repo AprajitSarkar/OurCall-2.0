@@ -154,6 +154,71 @@ object CameraCapabilityHelper {
         }
     }
 
+    /**
+     * Selects the primary wide-angle camera lens for the requested facing direction,
+     * avoiding macro/depth/auxiliary rear sensors that cap at low resolution or 30 FPS.
+     */
+    fun selectPrimaryCameraId(
+        context: Context,
+        candidateIds: List<String>,
+        isFront: Boolean
+    ): String? {
+        if (candidateIds.isEmpty()) return null
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return candidateIds.first()
+        val desiredFacing = if (isFront) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        return try {
+            val matching = candidateIds.filter { id ->
+                try {
+                    val chars = manager.getCameraCharacteristics(id)
+                    chars.get(CameraCharacteristics.LENS_FACING) == desiredFacing
+                } catch (_: Exception) {
+                    false
+                }
+            }.ifEmpty { candidateIds }
+
+            matching.maxByOrNull { id ->
+                try {
+                    val chars = manager.getCameraCharacteristics(id)
+                    val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
+                    val has1080p16x9 = sizes.any { maxOf(it.width, it.height) >= 1920 && minOf(it.width, it.height) >= 1080 }
+                    val has720p = sizes.any { maxOf(it.width, it.height) >= 1280 && minOf(it.width, it.height) >= 720 }
+                    val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                    val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+                    val maxFps = fpsRanges.maxOfOrNull { normalizeFps(it.upper) }?.coerceIn(15, 120) ?: 30
+                    val maxAreaScore = sizes
+                        .filter { maxOf(it.width, it.height) <= 3840 && minOf(it.width, it.height) <= 2160 }
+                        .maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+                    // Strongly prefer main lens with flash (on back), 1080p support, high FPS, and largest standard video size
+                    val flashScore = if (!isFront && hasFlash) 1_000_000_000L else 0L
+                    val resScore = when {
+                        has1080p16x9 -> 500_000_000L
+                        has720p -> 200_000_000L
+                        else -> 0L
+                    }
+                    val fpsScore = maxFps.toLong() * 1_000_000L
+                    val areaTie = (maxAreaScore / 1000L).coerceAtMost(900_000L)
+                    // Slight preference for cameraId "0"/"1" (standard primary logical sensors)
+                    val idBonus = when (id) {
+                        "0" -> if (!isFront) 50_000L else 0L
+                        "1" -> if (isFront) 50_000L else 0L
+                        else -> 0L
+                    }
+                    flashScore + resScore + fpsScore + areaTie + idBonus
+                } catch (_: Exception) {
+                    0L
+                }
+            } ?: matching.first()
+        } catch (_: Exception) {
+            candidateIds.first()
+        }
+    }
+
     fun selectProfileForOptions(
         context: Context,
         cameraId: String?,
@@ -185,22 +250,55 @@ object CameraCapabilityHelper {
             val chosenSize = when (resolution) {
                 ResolutionOption.DEVICE_MAX -> {
                     supportedSizes
-                        .filter { it.width <= 3840 && it.height <= 2160 && it.width >= 640 }
-                        .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                        .filter { maxOf(it.width, it.height) <= 3840 && minOf(it.width, it.height) <= 2160 && maxOf(it.width, it.height) >= 640 }
+                        .maxWithOrNull(
+                            compareBy<Size> { it.width.toLong() * it.height.toLong() }
+                                .thenBy { aspectPenalty(it, 16.0 / 9.0) * -1.0 }
+                        )
                         ?: Size(1920, 1080)
                 }
                 ResolutionOption.AUTO -> {
-                    // Start AUTO at crisp 1280x720 so 30/60 FPS stays fluid even on weak mobile connections
-                    supportedSizes
-                        .filter { it.width <= 1280 && it.width >= 640 && it.height >= 360 }
-                        .minByOrNull { kotlin.math.abs(it.width - 1280) + kotlin.math.abs(it.height - 720) }
+                    // Start AUTO smoothly at crisp 720p so Wi-Fi P2P calls stay stutter-free across all routers
+                    val exact720 = supportedSizes.firstOrNull {
+                        maxOf(it.width, it.height) == 1280 && minOf(it.width, it.height) == 720
+                    }
+                    exact720
+                        ?: supportedSizes
+                            .filter { minOf(it.width, it.height) in 720..1088 && maxOf(it.width, it.height) <= 1920 }
+                            .minByOrNull { kotlin.math.abs(minOf(it.width, it.height) - 720) + aspectPenalty(it, 16.0 / 9.0) * 600.0 }
+                        ?: supportedSizes
+                            .filter { maxOf(it.width, it.height) <= 1920 && maxOf(it.width, it.height) >= 640 && minOf(it.width, it.height) >= 360 }
+                            .minByOrNull { kotlin.math.abs(maxOf(it.width, it.height) - 1280) + kotlin.math.abs(minOf(it.width, it.height) - 720) }
                         ?: Size(1280, 720)
                 }
                 else -> {
-                    supportedSizes
-                        .filter { it.width <= targetW && it.width >= 640 && it.height >= 360 }
-                        .minByOrNull { kotlin.math.abs(it.width - targetW) + kotlin.math.abs(it.height - targetH) }
-                        ?: Size(targetW, targetH)
+                    val wantLong = maxOf(targetW, targetH)
+                    val wantShort = minOf(targetW, targetH)
+                    // 1. Exact match first (e.g. 1920x1080 or 1280x720)
+                    val exact = supportedSizes.firstOrNull {
+                        maxOf(it.width, it.height) == wantLong && minOf(it.width, it.height) == wantShort
+                    }
+                    // 2. Otherwise allow slightly taller/wider aligned sizes (e.g. 1920x1088, 2340x1080) before falling back lower
+                    exact
+                        ?: supportedSizes
+                            .filter {
+                                val l = maxOf(it.width, it.height)
+                                val s = minOf(it.width, it.height)
+                                s >= wantShort && s <= wantShort + 64 && l <= wantLong + 520
+                            }
+                            .minByOrNull {
+                                val l = maxOf(it.width, it.height)
+                                val s = minOf(it.width, it.height)
+                                kotlin.math.abs(l - wantLong) + kotlin.math.abs(s - wantShort) * 2 + aspectPenalty(it, wantLong.toDouble() / wantShort.toDouble()) * 500.0
+                            }
+                        ?: supportedSizes
+                            .filter { maxOf(it.width, it.height) <= wantLong + 64 && maxOf(it.width, it.height) >= 640 && minOf(it.width, it.height) >= 360 }
+                            .minByOrNull {
+                                val l = maxOf(it.width, it.height)
+                                val s = minOf(it.width, it.height)
+                                kotlin.math.abs(l - wantLong) + kotlin.math.abs(s - wantShort) * 2 + aspectPenalty(it, 16.0 / 9.0) * 350.0
+                            }
+                        ?: Size(wantLong, wantShort)
                 }
             }
 
@@ -250,10 +348,8 @@ object CameraCapabilityHelper {
         val nativeShort = minOf(nativeW, nativeH)
         val isPortrait = nativeH >= nativeW
 
-        // Video resolution standards (480p, 720p, 1080p, 1440p, 4K) define the SHORT edge,
-        // NOT the long edge — clamping long edge to 1920 on a 20:9 phone wrongly produced 864p!
         val targetShort = when (resolution) {
-            ResolutionOption.AUTO -> nativeShort.coerceAtMost(1080)
+            ResolutionOption.AUTO -> nativeShort.coerceAtMost(720)
             ResolutionOption.P480 -> 480
             ResolutionOption.P720 -> 720
             ResolutionOption.P1080 -> 1080
@@ -262,12 +358,21 @@ object CameraCapabilityHelper {
             ResolutionOption.DEVICE_MAX -> nativeShort.coerceAtMost(2160)
         }
 
-        // Allow exact target scaling; cap long edge at 3840 to stay within hardware H.264/HEVC encoder bounds
+        // Keep long edge within hardware H.264/HEVC encoder level bounds on tall 20:9 displays
+        // so phones never fall back to slow software encoding (which drops screen share to 1-2 FPS).
+        val maxLongEdgeForTier = when (resolution) {
+            ResolutionOption.AUTO -> 1600f
+            ResolutionOption.P480 -> 1088f
+            ResolutionOption.P720 -> 1600f
+            ResolutionOption.P1080 -> 1920f
+            ResolutionOption.P1440 -> 2560f
+            ResolutionOption.UHD_4K, ResolutionOption.DEVICE_MAX -> 3840f
+        }
         val rawScale = targetShort.toFloat() / nativeShort.toFloat()
-        val maxScaleForLongEdge = 3840f / maxOf(nativeW, nativeH).toFloat()
-        val scale = rawScale.coerceAtMost(maxScaleForLongEdge)
+        val maxScaleForLongEdge = maxLongEdgeForTier / maxOf(nativeW, nativeH).toFloat()
+        val scale = rawScale.coerceAtMost(maxScaleForLongEdge).coerceAtMost(1.0f)
 
-        // Align to 16-pixel macroblocks so hardware encoders never crop or rescale
+        // Align to 16-pixel macroblocks so hardware encoders never crop or stall
         val alignedW = (((nativeW * scale).toInt() + 8) / 16) * 16
         val alignedH = (((nativeH * scale).toInt() + 8) / 16) * 16
         val finalW = alignedW.coerceAtLeast(if (isPortrait) 480 else 640)
@@ -295,18 +400,24 @@ object CameraCapabilityHelper {
         return bitrateForShortEdge(approxShort, fps)
     }
 
+    private fun aspectPenalty(size: Size, targetAspect: Double): Double {
+        val l = maxOf(size.width, size.height).toDouble()
+        val s = minOf(size.width, size.height).coerceAtLeast(1).toDouble()
+        return kotlin.math.abs((l / s) - targetAspect)
+    }
+
     private fun bitrateForShortEdge(shortEdge: Int, fps: Int): Int {
         val fpsMultiplier = when {
-            fps >= 120 -> 1.65
-            fps >= 60 -> 1.35
+            fps >= 120 -> 1.35
+            fps >= 60 -> 1.20
             else -> 1.0
         }
         val base = when {
-            shortEdge >= 2160 -> 16_000_000
-            shortEdge >= 1440 -> 11_000_000
+            shortEdge >= 2160 -> 14_000_000
+            shortEdge >= 1440 -> 10_500_000
             shortEdge >= 1080 -> 7_500_000
-            shortEdge >= 720 -> 4_000_000
-            else -> 2_000_000
+            shortEdge >= 720 -> 4_500_000
+            else -> 2_200_000
         }
         return (base * fpsMultiplier).toInt()
     }

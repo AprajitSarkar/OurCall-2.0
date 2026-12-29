@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CallRecordEntity::class,
         ChatMessageEntity::class
     ],
-    version = 6,
+    version = 8,
     exportSchema = false
 )
 abstract class PulseCallDatabase : RoomDatabase() {
@@ -85,6 +85,20 @@ abstract class PulseCallDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN replyToMessageId TEXT")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN replyToSender TEXT")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN replyToPreview TEXT")
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN reactionsJson TEXT")
+            }
+        }
+
         fun getInstance(context: Context): PulseCallDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -92,7 +106,15 @@ abstract class PulseCallDatabase : RoomDatabase() {
                     PulseCallDatabase::class.java,
                     "pulsecall_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    )
                     .build()
                     .also { INSTANCE = it }
             }

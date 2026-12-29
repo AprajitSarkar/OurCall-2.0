@@ -26,6 +26,8 @@ import com.example.data.local.FriendEntity
 import com.example.data.local.ResolutionOption
 import com.example.data.local.ScreenshotCaptureMode
 import com.example.diagnostics.AppDiagnosticsLogger
+import com.example.filters.FaceFilterId
+import com.example.filters.VoiceFilterId
 import com.example.p2p.IncomingLanCallOffer
 import com.example.p2p.InviteCodeCodec
 import com.example.p2p.InviteKind
@@ -78,6 +80,19 @@ enum class InCallMediaKind(val label: String) {
     FILE("File")
 }
 
+enum class FrontFlashStyle(val label: String) {
+    OFF("Off"),
+    BORDER("Border"),
+    CIRCLE("Circle"),
+    SOFTBOX("Softbox");
+
+    companion object {
+        fun fromWire(value: String?): FrontFlashStyle {
+            return entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: OFF
+        }
+    }
+}
+
 data class PeerTelemetry(
     val networkType: String = "Direct P2P",
     val batteryPercent: Int = -1,
@@ -86,6 +101,9 @@ data class PeerTelemetry(
     val isCameraEnabled: Boolean = true,
     val isFrontCamera: Boolean = true,
     val isTorchEnabled: Boolean = false,
+    val frontFlashStyle: FrontFlashStyle = FrontFlashStyle.OFF,
+    val frontFlashWidthDp: Float = 22f,
+    val frontFlashBrightness: Float = 1.0f,
     val isMicMuted: Boolean = false,
     val isScreenSharing: Boolean = false,
     val maxCameraFps: Int = 30,
@@ -170,11 +188,16 @@ data class ActiveCallUiState(
     val screenshotCaptureMode: ScreenshotCaptureMode = ScreenshotCaptureMode.VIDEO_STREAM,
     val screenshotFlashEnabled: Boolean = false,
     val isLocalTorchEnabled: Boolean = false,
+    val localFrontFlashStyle: FrontFlashStyle = FrontFlashStyle.OFF,
+    val localFrontFlashWidthDp: Float = 22f,
+    val localFrontFlashBrightness: Float = 1.0f,
     val isScreenFlashGlowing: Boolean = false,
     val isSilentModeEnabled: Boolean = false,
     val silentSessionStartedAtMillis: Long = 0L,
     val incomingSilentMessageTick: Int = 0,
     val isPeerScreenRecordingAdminAlert: Boolean = false,
+    val activeFaceFilter: FaceFilterId = FaceFilterId.NONE,
+    val activeVoiceFilter: VoiceFilterId = VoiceFilterId.NONE,
     val errorMessage: String? = null
 )
 
@@ -241,6 +264,7 @@ class CallSessionCoordinator(
     private var timerJob: Job? = null
     private var telemetryJob: Job? = null
     private var reconnectJob: Job? = null
+    private var disconnectDebounceJob: Job? = null
     private var outgoingTransferJob: Job? = null
     private var hasSyncedRecoveryOverDc = false
     private var localInPipMode = false
@@ -407,9 +431,18 @@ class CallSessionCoordinator(
                     screenshotCaptureMode = settings.screenshotCaptureMode,
                     screenshotFlashEnabled = settings.screenshotFlashEnabled
                 )
-                CallNotificationManager.acquireWakeLockBriefly(context, 15_000L)
-                audioRouteManager.startIncomingRinging()
-                CallNotificationManager.showIncomingNotification(context, offer.callerUsername, offer.callType)
+                CallNotificationManager.acquireWakeLockBriefly(context, 15_000L, wakeScreen = true)
+                CallNotificationManager.showIncomingNotification(
+                    context = context,
+                    peerUsername = offer.callerUsername,
+                    callType = offer.callType,
+                    peerDeviceId = offer.callerDeviceId
+                )
+                if (!CallNotificationManager.isIncomingCallNotificationAudible(context)) {
+                    audioRouteManager.startIncomingRinging()
+                } else if (localSignaling.isAppInForeground) {
+                    audioRouteManager.startIncomingVibrationOnly()
+                }
             }
         }
 
@@ -420,14 +453,25 @@ class CallSessionCoordinator(
                 if (cur.callId == callId && (cur.phase == CallPhase.OUTGOING_RINGING || cur.phase == CallPhase.CONNECTING || cur.phase == CallPhase.RECONNECTING)) {
                     _callState.update { it.copy(phase = CallPhase.CONNECTING) }
                     try {
-                        val ok = webRtcEngine.setRemoteAnswer(answerSdp)
-                        if (ok) {
-                            flushPendingRemoteIce(callId)
-                            recomputeSafetyCodeWithDtls()
-                        } else {
-                            AppDiagnosticsLogger.logError("Call", "DTLS fingerprint mismatch on remote answer", details = "callId=$callId")
-                            _events.tryEmit("Security alert: DTLS fingerprint mismatch. Call aborted.")
-                            endActiveCall()
+                        when (webRtcEngine.setRemoteAnswerDetailed(answerSdp)) {
+                            WebRtcCallEngine.SetAnswerResult.APPLIED -> {
+                                flushPendingRemoteIce(callId)
+                                recomputeSafetyCodeWithDtls()
+                            }
+                            WebRtcCallEngine.SetAnswerResult.ALREADY_APPLIED -> {
+                                flushPendingRemoteIce(callId)
+                            }
+                            WebRtcCallEngine.SetAnswerResult.DTLS_MISMATCH -> {
+                                AppDiagnosticsLogger.logError("Call", "DTLS fingerprint mismatch on remote answer", details = "callId=$callId")
+                                _events.tryEmit("Security alert: DTLS fingerprint mismatch. Call aborted.")
+                                endActiveCall()
+                            }
+                            WebRtcCallEngine.SetAnswerResult.FAILED -> {
+                                AppDiagnosticsLogger.logError("Call", "Failed applying remote answer SDP", details = "callId=$callId")
+                                if (_callState.value.phase != CallPhase.CONNECTED) {
+                                    _events.tryEmit("Could not apply call answer. Retrying…")
+                                }
+                            }
                         }
                     } catch (ce: CancellationException) {
                         throw ce
@@ -478,7 +522,6 @@ class CallSessionCoordinator(
                         isRejected -> "Call rejected by @$remoteHandle"
                         else -> "Ended by @$remoteHandle"
                     }
-                    _events.tryEmit(notice)
                     finalizeCall(
                         status = if (isRejected) CallStatus.DECLINED else if (cur.phase == CallPhase.CONNECTED || cur.phase == CallPhase.RECONNECTING) CallStatus.COMPLETED else CallStatus.MISSED,
                         notifyRemote = false,
@@ -516,6 +559,8 @@ class CallSessionCoordinator(
                 if (cur.phase == CallPhase.IDLE || cur.phase == CallPhase.ENDED) return@collect
                 when (pcState) {
                     PeerConnection.PeerConnectionState.CONNECTED -> {
+                        disconnectDebounceJob?.cancel()
+                        disconnectDebounceJob = null
                         reconnectJob?.cancel()
                         reconnectJob = null
                         audioRouteManager.ensureActiveRoute()
@@ -538,11 +583,33 @@ class CallSessionCoordinator(
                             }
                         }
                     }
-                    PeerConnection.PeerConnectionState.FAILED,
                     PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                        if (cur.phase == CallPhase.CONNECTED && disconnectDebounceJob?.isActive != true) {
+                            val gen = sessionGeneration.get()
+                            disconnectDebounceJob = scope.launch {
+                                // Brief mobile/Wi-Fi packet blips self-recover without needing UI churn or teardown
+                                delay(1500L)
+                                if (sessionGeneration.get() != gen || _callState.value.phase != CallPhase.CONNECTED) return@launch
+                                if (webRtcEngine.connectionState.value != PeerConnection.PeerConnectionState.CONNECTED) {
+                                    webRtcEngine.restartIce()
+                                }
+                                delay(2000L)
+                                if (sessionGeneration.get() != gen || _callState.value.phase != CallPhase.CONNECTED) return@launch
+                                if (webRtcEngine.connectionState.value != PeerConnection.PeerConnectionState.CONNECTED) {
+                                    if (_callState.value.isServerlessQrSession) {
+                                        finalizeCall(CallStatus.COMPLETED, notifyRemote = false, endNotice = "Connection lost")
+                                    } else {
+                                        beginReconnectGraceWindow()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PeerConnection.PeerConnectionState.FAILED -> {
+                        disconnectDebounceJob?.cancel()
+                        disconnectDebounceJob = null
                         if (cur.phase == CallPhase.CONNECTED) {
                             if (cur.isServerlessQrSession) {
-                                _events.tryEmit("Direct link disconnected")
                                 finalizeCall(CallStatus.COMPLETED, notifyRemote = false, endNotice = "Connection lost")
                             } else {
                                 beginReconnectGraceWindow()
@@ -567,7 +634,12 @@ class CallSessionCoordinator(
         }
         scope.launch {
             webRtcEngine.isFrontCamera.collect { isFront ->
-                _callState.update { it.copy(isFrontCamera = isFront) }
+                _callState.update { st ->
+                    st.copy(
+                        isFrontCamera = isFront,
+                        localFrontFlashStyle = if (!isFront) FrontFlashStyle.OFF else st.localFrontFlashStyle
+                    )
+                }
                 scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
             }
         }
@@ -592,9 +664,22 @@ class CallSessionCoordinator(
                 _callState.update { it.copy(telemetry = telemetry) }
             }
         }
+        audioRouteManager.onAudioFocusRestored = {
+            val ph = _callState.value.phase
+            if (ph == CallPhase.CONNECTED || ph == CallPhase.CONNECTING || ph == CallPhase.RECONNECTING) {
+                webRtcEngine.restoreRemoteAudioPlayback()
+                webRtcEngine.systemAudioMixer.setPreferredOutputDevice(
+                    audioRouteManager.getPreferredMediaOutputDevice()
+                )
+            }
+        }
+
         scope.launch {
             audioRouteManager.state.collect { route ->
                 _callState.update { it.copy(audioRoute = route) }
+                webRtcEngine.systemAudioMixer.setPreferredOutputDevice(
+                    audioRouteManager.getPreferredMediaOutputDevice()
+                )
                 if (_callState.value.phase == CallPhase.CONNECTED || _callState.value.phase == CallPhase.OUTGOING_RINGING) {
                     syncOngoingNotification()
                 }
@@ -643,10 +728,12 @@ class CallSessionCoordinator(
             callStartedAtMillis = System.currentTimeMillis()
             hasSyncedRecoveryOverDc = false
 
-            audioRouteManager.startForCall(
-                defaultToSpeaker = callType == CallType.VIDEO,
-                preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
-            )
+            runCatching {
+                audioRouteManager.startForCall(
+                    defaultToSpeaker = callType == CallType.VIDEO,
+                    preferredOutputType = AudioEndpointType.entries.firstOrNull { it.name == settings.preferredAudioOutputType }
+                )
+            }
             val baseSafety = CryptoManager.computeSafetyCode(myProfile.publicKeyBase64, friend.publicKeyBase64)
             _callState.value = ActiveCallUiState(
                 phase = CallPhase.OUTGOING_RINGING,
@@ -1087,6 +1174,7 @@ class CallSessionCoordinator(
 
     fun toggleMute() {
         val nextMuted = !_callState.value.isMuted
+        audioRouteManager.setUserMicMuted(nextMuted)
         webRtcEngine.setAudioMuted(nextMuted)
         _callState.update { it.copy(isMuted = nextMuted) }
         syncOngoingNotification()
@@ -1159,6 +1247,16 @@ class CallSessionCoordinator(
 
     fun switchCamera() {
         webRtcEngine.switchCamera()
+    }
+
+    fun setFaceFilter(filter: FaceFilterId) {
+        webRtcEngine.setFaceFilter(filter)
+        _callState.update { it.copy(activeFaceFilter = filter) }
+    }
+
+    fun setVoiceFilter(filter: VoiceFilterId) {
+        webRtcEngine.setVoiceFilter(filter)
+        _callState.update { it.copy(activeVoiceFilter = filter) }
     }
 
     fun togglePrivacyShield() {
@@ -1265,9 +1363,16 @@ class CallSessionCoordinator(
         }
     }
 
+    fun onAppForegrounded() {
+        webRtcEngine.ensureCameraActiveOnForeground()
+    }
+
     fun setLocalPipMode(inPip: Boolean) {
         if (localInPipMode != inPip) {
             localInPipMode = inPip
+            if (!inPip) {
+                webRtcEngine.ensureCameraActiveOnForeground()
+            }
             scope.launch(Dispatchers.IO) {
                 pushTelemetryOnce()
             }
@@ -1375,6 +1480,8 @@ class CallSessionCoordinator(
                         scope.launch {
                             isStartingScreenShare = false
                             _callState.update { it.copy(isLocalScreenSharing = false) }
+                            audioRouteManager.ensureActiveRoute()
+                            webRtcEngine.restoreRemoteAudioPlayback()
                             syncOngoingNotification(includeMediaProjection = false)
                             pushTelemetryOnce()
                         }
@@ -1390,17 +1497,23 @@ class CallSessionCoordinator(
                             activeFps = settings.screenShareFps
                         )
                     }
+                    audioRouteManager.ensureActiveRoute()
+                    webRtcEngine.restoreRemoteAudioPlayback()
                     pushTelemetryOnce()
-                    // Re-sync telemetry briefly after start so peer binds remote screen track reliably
+                    // Re-sync telemetry & audio route briefly after start so both video & call audio stay locked
                     scope.launch {
                         delay(600L)
                         if (_callState.value.isLocalScreenSharing) {
+                            audioRouteManager.ensureActiveRoute()
+                            webRtcEngine.restoreRemoteAudioPlayback()
                             pushTelemetryOnce()
                         }
                     }
                     _events.tryEmit("Screen sharing started (${settings.screenShareResolution.label} • ${settings.screenShareFps.label})")
                 } else {
                     isStartingScreenShare = false
+                    audioRouteManager.ensureActiveRoute()
+                    webRtcEngine.restoreRemoteAudioPlayback()
                     syncOngoingNotification(includeMediaProjection = false)
                     val errDetail = webRtcEngine.lastScreenShareError
                     if (!errDetail.isNullOrBlank()) {
@@ -1427,6 +1540,8 @@ class CallSessionCoordinator(
                     activeFps = settings.cameraFps
                 )
             }
+            audioRouteManager.ensureActiveRoute()
+            webRtcEngine.restoreRemoteAudioPlayback()
             syncOngoingNotification(includeMediaProjection = false)
             pushTelemetryOnce()
         }
@@ -1459,6 +1574,59 @@ class CallSessionCoordinator(
                 if (peerWillMute) "Muted @${_callState.value.peerUsername}'s mic"
                 else "Unmuted @${_callState.value.peerUsername}'s mic"
             )
+        }
+    }
+
+    fun toggleLocalBackTorch() {
+        if (_callState.value.isFrontCamera) return
+        val next = !_callState.value.isLocalTorchEnabled
+        val ok = webRtcEngine.setBackCameraTorch(next)
+        if (ok) {
+            _callState.update { it.copy(isLocalTorchEnabled = next, localFrontFlashStyle = FrontFlashStyle.OFF) }
+            scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
+        } else {
+            _events.tryEmit("Back flash is unavailable on this camera")
+        }
+    }
+
+    fun setLocalFrontFlash(style: FrontFlashStyle, widthDp: Float? = null, brightness: Float? = null) {
+        val cur = _callState.value
+        val nextStyle = if (cur.isFrontCamera) style else FrontFlashStyle.OFF
+        val nextWidth = (widthDp ?: cur.localFrontFlashWidthDp).coerceIn(8f, 56f)
+        val nextBrightness = (brightness ?: cur.localFrontFlashBrightness).coerceIn(0.25f, 1.0f)
+        if (nextStyle != FrontFlashStyle.OFF && cur.isLocalTorchEnabled) {
+            webRtcEngine.setBackCameraTorch(false)
+        }
+        _callState.update {
+            it.copy(
+                localFrontFlashStyle = nextStyle,
+                localFrontFlashWidthDp = nextWidth,
+                localFrontFlashBrightness = nextBrightness
+            )
+        }
+        scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
+    }
+
+    fun sendRemoteSetFrontFlash(style: FrontFlashStyle, widthDp: Float, brightness: Float) {
+        val clampedWidth = widthDp.coerceIn(8f, 56f)
+        val clampedBrightness = brightness.coerceIn(0.25f, 1.0f)
+        val sent = sendEncryptedJson(JSONObject().apply {
+            put("kind", "CONTROL_COMMAND")
+            put("cmd", "SET_FRONT_FLASH")
+            put("style", style.name)
+            put("widthDp", clampedWidth.toDouble())
+            put("brightness", clampedBrightness.toDouble())
+        })
+        if (sent) {
+            _callState.update { st ->
+                st.copy(
+                    peerTelemetry = st.peerTelemetry.copy(
+                        frontFlashStyle = style,
+                        frontFlashWidthDp = clampedWidth,
+                        frontFlashBrightness = clampedBrightness
+                    )
+                )
+            }
         }
     }
 
@@ -2044,14 +2212,16 @@ class CallSessionCoordinator(
         }
         syncOngoingNotification()
         persistActiveRecoverySnapshot()
-        _events.tryEmit("Connection interrupted — reconnecting for ${initialSeconds}s…")
 
         reconnectJob = scope.launch {
             var remaining = initialSeconds
             while (remaining > 0 && isActive && sessionGeneration.get() == gen &&
                 _callState.value.phase == CallPhase.RECONNECTING
             ) {
-                if ((sendInitialOffer && remaining == initialSeconds) || (remaining < initialSeconds && remaining % 10 == 0)) {
+                val elapsed = initialSeconds - remaining
+                if (elapsed == 0 || elapsed == 5) {
+                    webRtcEngine.restartIce()
+                } else if (sendInitialOffer && elapsed >= 12 && elapsed % 12 == 0) {
                     attemptSilentRejoinOffer()
                 }
                 delay(1000L)
@@ -2144,6 +2314,8 @@ class CallSessionCoordinator(
         telemetryJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        disconnectDebounceJob?.cancel()
+        disconnectDebounceJob = null
         outgoingTransferJob?.cancel()
         outgoingTransferJob = null
         incomingInCallBuffers.clear()
@@ -2163,19 +2335,29 @@ class CallSessionCoordinator(
 
         // Transition phase to ENDED / IDLE *BEFORE* stopping audio routes & WebRTC so no collector
         // (such as audioRouteManager.state) can ever re-trigger syncOngoingNotification() after call end!
-        if (!endNotice.isNullOrBlank()) {
+        val shouldShowEndedScreen = cur.phase != CallPhase.IDLE &&
+            cur.phase != CallPhase.ENDED &&
+            cur.peerUsername.isNotBlank() &&
+            !cur.isServerlessQrSession
+        if (shouldShowEndedScreen || !endNotice.isNullOrBlank()) {
+            val resolvedNotice = endNotice?.takeIf { it.isNotBlank() } ?: when (status) {
+                CallStatus.COMPLETED -> "Call ended"
+                CallStatus.DECLINED -> if (cur.direction == CallDirection.INCOMING) "Declined" else "Call declined"
+                CallStatus.MISSED -> if (cur.direction == CallDirection.INCOMING) "Missed call" else "No answer"
+            }
             _callState.value = cur.copy(
                 phase = CallPhase.ENDED,
-                endReasonMessage = endNotice,
+                endReasonMessage = resolvedNotice,
                 reconnectSecondsRemaining = 0,
                 isLocalScreenSharing = false,
                 activeInCallTransfer = null,
                 pendingFileOffer = null,
                 inCallPopupMedia = null,
+                localFrontFlashStyle = FrontFlashStyle.OFF,
                 isPeerScreenRecordingAdminAlert = false
             )
             scope.launch {
-                delay(2600L)
+                delay(2800L)
                 if (sessionGeneration.get() == gen && _callState.value.phase == CallPhase.ENDED) {
                     _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
                 }
@@ -2234,6 +2416,13 @@ class CallSessionCoordinator(
         hasSyncedRecoveryOverDc = false
     }
 
+    fun dismissCallEnded() {
+        if (_callState.value.phase == CallPhase.ENDED) {
+            sessionGeneration.incrementAndGet()
+            _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
+        }
+    }
+
     private fun startTimer() {
         timerJob?.cancel()
         timerJob = scope.launch {
@@ -2273,6 +2462,9 @@ class CallSessionCoordinator(
             put("cam", cur.isVideoEnabled)
             put("frontCam", cur.isFrontCamera)
             put("torch", cur.isLocalTorchEnabled)
+            put("frontFlashStyle", cur.localFrontFlashStyle.name)
+            put("frontFlashWidthDp", cur.localFrontFlashWidthDp.toDouble())
+            put("frontFlashBrightness", cur.localFrontFlashBrightness.toDouble())
             put("muted", cur.isMuted)
             put("screen", cur.isLocalScreenSharing)
             put("maxCamFps", webRtcEngine.getActiveCameraMaxFps())
@@ -2445,10 +2637,31 @@ class CallSessionCoordinator(
                         scope.launch(Dispatchers.Main.immediate) {
                             val ok = webRtcEngine.setBackCameraTorch(enabled)
                             if (ok) {
+                                _callState.update { it.copy(isLocalTorchEnabled = enabled) }
+                                scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
                                 _events.tryEmit(
                                     if (enabled) "${_callState.value.peerUsername} turned ON your flash"
                                     else "${_callState.value.peerUsername} turned OFF your flash"
                                 )
+                            }
+                        }
+                    }
+                    "SET_FRONT_FLASH" -> {
+                        val style = FrontFlashStyle.fromWire(obj.optString("style", "OFF"))
+                        val widthDp = obj.optDouble("widthDp", 22.0).toFloat().coerceIn(8f, 56f)
+                        val brightness = obj.optDouble("brightness", 1.0).toFloat().coerceIn(0.25f, 1.0f)
+                        scope.launch(Dispatchers.Main.immediate) {
+                            if (_callState.value.isFrontCamera) {
+                                setLocalFrontFlash(style, widthDp, brightness)
+                            } else {
+                                _callState.update {
+                                    it.copy(
+                                        localFrontFlashStyle = FrontFlashStyle.OFF,
+                                        localFrontFlashWidthDp = widthDp,
+                                        localFrontFlashBrightness = brightness
+                                    )
+                                }
+                                scope.launch(Dispatchers.IO) { pushTelemetryOnce() }
                             }
                         }
                     }
@@ -2727,6 +2940,9 @@ class CallSessionCoordinator(
                     isCameraEnabled = obj.optBoolean("cam", true),
                     isFrontCamera = obj.optBoolean("frontCam", true),
                     isTorchEnabled = obj.optBoolean("torch", false),
+                    frontFlashStyle = FrontFlashStyle.fromWire(obj.optString("frontFlashStyle", "OFF")),
+                    frontFlashWidthDp = obj.optDouble("frontFlashWidthDp", 22.0).toFloat().coerceIn(8f, 56f),
+                    frontFlashBrightness = obj.optDouble("frontFlashBrightness", 1.0).toFloat().coerceIn(0.25f, 1.0f),
                     isMicMuted = obj.optBoolean("muted", false),
                     isScreenSharing = obj.optBoolean("screen", false),
                     maxCameraFps = obj.optInt("maxCamFps", 30).coerceIn(15, 120),

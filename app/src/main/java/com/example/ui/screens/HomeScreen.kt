@@ -132,6 +132,7 @@ import com.example.data.local.LocalProfileEntity
 import com.example.data.local.UserSettings
 import com.example.p2p.DiscoveredPeer
 import com.example.p2p.IncomingFriendRequest
+import com.example.p2p.PeerPresenceState
 import com.example.p2p.RtdbPresenceStatus
 import com.example.ui.InviteSessionUiState
 import com.example.ui.components.CustomAppStatusRow
@@ -143,6 +144,8 @@ import com.example.ui.components.springPressScale
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.OnlinePulseGreen
 import com.example.ui.theme.OurCallWallpaperCanvas
+import com.example.ui.theme.PresenceAwayAmber
+import com.example.ui.theme.ReadReceiptBlue
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -285,10 +288,12 @@ fun HomeScreen(
                             }
                             .testTag("friend_profile_card_avatar_${friend.username}")
                     ) {
+                        val cardPresence = discoveredPeers[friend.friendDeviceId]?.presenceState ?: PeerPresenceState.OFFLINE
                         OurCallAvatar(
                             username = friend.username,
                             deviceId = friend.friendDeviceId,
-                            isOnline = friend.friendDeviceId in discoveredPeers,
+                            isOnline = cardPresence == PeerPresenceState.ONLINE,
+                            presenceState = cardPresence,
                             size = 76.dp
                         )
                     }
@@ -416,7 +421,7 @@ fun HomeScreen(
             topBar = {
                 Column(
                     modifier = Modifier
-                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.88f))
+                        .background(MaterialTheme.colorScheme.background)
                         .windowInsetsPadding(horizontalSafeInsets)
                 ) {
                     if (!isLandscape) {
@@ -566,8 +571,10 @@ fun HomeScreen(
                         )
                     }
 
+                    val discoveredPeersList = remember(discoveredPeers) { discoveredPeers.values.toList() }
                     HorizontalPager(
                         state = pagerState,
+                        beyondViewportPageCount = 2,
                         modifier = Modifier.weight(1f)
                     ) { page ->
                     when (page) {
@@ -596,7 +603,7 @@ fun HomeScreen(
                             onShowMessage = onShowMessage
                         )
                         else -> ConnectPeerPane(
-                            discoveredPeers = discoveredPeers.values.toList(),
+                            discoveredPeers = discoveredPeersList,
                             friends = friends,
                             isLocalActive = isLocalDiscoveryActive,
                             myUsername = profile?.username.orEmpty(),
@@ -866,7 +873,8 @@ private fun WhatsAppFriendsPane(
                 }
             } else if (filteredFriends.isNotEmpty()) {
                 itemsIndexed(filteredFriends, key = { _, f -> f.friendDeviceId }) { idx, friend ->
-                    val isOnline = friend.friendDeviceId in discoveredPeers
+                    val peerPresence = discoveredPeers[friend.friendDeviceId]?.presenceState ?: PeerPresenceState.OFFLINE
+                    val isOnline = peerPresence != PeerPresenceState.OFFLINE
                     val isTyping = friend.friendDeviceId in typingPeers
                     val latestMsg = latestChatByPeer[friend.friendDeviceId]
                     val unreadCount = unreadCounts[friend.friendDeviceId] ?: 0
@@ -874,6 +882,7 @@ private fun WhatsAppFriendsPane(
                     PeerRow(
                         friend = friend,
                         isOnline = isOnline,
+                        presenceState = peerPresence,
                         isTyping = isTyping,
                         latestMessage = latestMsg,
                         unreadCount = unreadCount,
@@ -894,6 +903,7 @@ private fun WhatsAppFriendsPane(
 private fun PeerRow(
     friend: FriendEntity,
     isOnline: Boolean,
+    presenceState: PeerPresenceState,
     isTyping: Boolean,
     latestMessage: ChatMessageEntity?,
     unreadCount: Int,
@@ -923,6 +933,7 @@ private fun PeerRow(
                 username = friend.username,
                 deviceId = friend.friendDeviceId,
                 isOnline = isOnline,
+                presenceState = presenceState,
                 size = 52.dp
             )
         }
@@ -997,11 +1008,19 @@ private fun PeerRow(
                                     modifier = Modifier.size(14.dp)
                                 )
                             }
+                            ChatDeliveryStatus.READ.name -> {
+                                Icon(
+                                    imageVector = Icons.Filled.DoneAll,
+                                    contentDescription = "Read",
+                                    tint = ReadReceiptBlue,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                             ChatDeliveryStatus.DELIVERED.name -> {
                                 Icon(
                                     imageVector = Icons.Filled.DoneAll,
                                     contentDescription = "Delivered",
-                                    tint = OnlinePulseGreen,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(15.dp)
                                 )
                             }
@@ -1080,12 +1099,16 @@ private fun PeerRow(
                     }
                     Text(
                         text = when {
-                            isOnline -> "Online • Tap to chat"
+                            presenceState == PeerPresenceState.ONLINE -> "Online • Tap to chat"
                             isPendingOfflinePair -> "Waiting for online to pair"
                             else -> "Last seen ${timeFormatter.format(Date(friend.lastSeenAt))}"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isOnline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (presenceState == PeerPresenceState.ONLINE) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)

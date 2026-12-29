@@ -52,6 +52,8 @@ val CallHudGlass = Color(0xBA101820)
 val CallHudGlassBorder = Color(0x2EFFFFFF)
 val CallAcceptGreen = Color(0xFF25D366)
 val OnlinePulseGreen = Color(0xFF25D366)
+val PresenceAwayAmber = Color(0xFFF59E0B)
+val ReadReceiptBlue = Color(0xFF38BDF8)
 
 // Curated Signal/Telegram-inspired deterministic peer avatar gradients
 val PeerAvatarPalettes: List<Pair<Color, Color>> = listOf(
